@@ -2,6 +2,7 @@
 //! and its history; the single ListView shows the active tab. Loads run on worker threads that post WM_ENUM_DONE.
 
 use super::*;
+use crate::places;
 use crate::source::Source;
 use crate::ui::{Entry, hinted};
 use rexplorer_core::i18n::{tr, trf};
@@ -317,7 +318,12 @@ pub(crate) unsafe fn navigate(app: *mut App, t: usize, target: Target, history: 
     // The shell's FTP folder lists nothing from the multi-threaded apartment (EnumObjects fails with E_UNEXPECTED;
     // seen 2026-11-13), and the embedded Explorer view shows a web page for it that never reaches the server: an
     // `ftp://` load gets a single-threaded apartment of its own.
-    let sta = crate::connect::is_ftp(&destination(&target).1);
+    let parsing = destination(&target).1;
+    let sta = crate::connect::is_ftp(&parsing);
+    // Network's devices are collected from here on.
+    if places::is_network(&parsing) {
+        places::on_shown(hwnd, history == History::Refresh);
+    }
     std::thread::spawn(move || {
         let _com = if sta { ComInit::sta() } else { ComInit::mta() };
         let superseded = || latest.load(Ordering::Relaxed) != generation;
@@ -391,7 +397,9 @@ fn load(target: Target, show_hidden: bool, sort: Option<(u32, bool, Option<u32>)
     let icon = folder_icon(&folder.pidl);
     // A filesystem folder Windows refuses to read (C:\System Volume Information): why, for the status bar.
     let why = || ui::is_fs_path(&folder.parsing_name).then(|| std::fs::read_dir(&folder.parsing_name).err()).flatten().filter(|e| e.kind() == std::io::ErrorKind::PermissionDenied).map(|e| e.to_string());
-    let (mut items, mut denied) = match folder.enumerate() {
+    // Listing Network can block for half a minute: the collector does it, and what it has found so far is shown.
+    let listed = if places::is_network(&folder.parsing_name) { Ok(places::devices(&folder)) } else { folder.enumerate() };
+    let (mut items, mut denied) = match listed {
         Ok(items) => (items, None),
         Err(e) => match why() {
             // An empty listing that says why: the embedded Explorer view could not read it either.
@@ -420,10 +428,15 @@ fn load(target: Target, show_hidden: bool, sort: Option<(u32, bool, Option<u32>)
         }
         None => folder.columns(),
     };
-    let sort = sort.or_else(|| fv.map(|f| (f.sort.0, f.sort.1, f.group))).unwrap_or_else(|| default_sort(&folder.parsing_name, &columns));
+    // No memory of the folder: This PC and Network open grouped, as Explorer shows them.
+    let sort = sort.or_else(|| fv.map(|f| (f.sort.0, f.sort.1, f.group))).unwrap_or_else(|| {
+        let (col, desc, group) = default_sort(&folder.parsing_name, &columns);
+        (col, desc, group.or_else(|| places::default_group(&folder, &columns)))
+    });
+    let view = fv.map(|f| views::View::parse(&f.view)).or_else(|| places::default_view(&folder.parsing_name));
     let icons = vec![ICON_UNKNOWN; items.len()];
     let cells = vec![std::cell::OnceCell::new(); items.len()];
-    let mut l = Listing { folder, items, columns, icons, cells, sort_col: sort.0, sort_desc: sort.1, group: sort.2, groups: Vec::new(), layout: fv.map_or(Vec::new(), |f| f.cols.clone()), view: fv.map(|f| views::View::parse(&f.view)), home: None, denied };
+    let mut l = Listing { folder, items, columns, icons, cells, sort_col: sort.0, sort_desc: sort.1, group: sort.2, groups: Vec::new(), layout: fv.map_or(Vec::new(), |f| f.cols.clone()), view, home: None, denied };
     if is_home(&l) {
         l.home = Some(home::build(&l.folder, &l.items));
     }
@@ -680,6 +693,12 @@ pub(crate) unsafe fn on_enum_done(app: *mut App, done: Box<EnumDone>) {
     // After `show`: a crash while the listing goes on screen still leaves the place recorded.
     note_loading(app);
     crate::instance::signal_loaded(hwnd);
+    let tabs = &(*app).tabs;
+    if let Some(Source::Shell(l)) = tabs.get(t).and_then(|x| x.source.as_ref())
+        && places::is_this_pc(&l.folder.parsing_name)
+    {
+        places::read_space(app, &l.items);
+    }
     let pending_search = if shell { (&mut (*app).tabs)[t].search_after.take() } else { None };
     if let Some(q) = pending_search {
         source::start_search(app, t, &q, true);
@@ -1035,6 +1054,11 @@ fn groups_lowest_first(same_col: bool, sort_desc: bool, desc_first: bool) -> boo
 
 /// (rank per item, labels by rank) for grouping `items` by column `c`; None when the column has no usable key.
 unsafe fn group_ranks(folder: &ShellFolder, c: &Column, items: &[ShellItem]) -> Option<(Vec<usize>, Vec<String>)> {
+    // This PC by item type is Explorer's three groups, decided from the drive and not from the type's text.
+    if places::is_drive_grouping(folder, c.index) {
+        let ranks = items.iter().map(|it| places::group_of(it) as usize).collect();
+        return Some((ranks, places::PC_GROUP_LABELS.iter().map(|s| tr(s).to_string()).collect()));
+    }
     if c.kind == SHCOLSTATE_TYPE_DATE {
         let key = folder.column_key(c.index)?;
         let (today, week) = (local_day(GetSystemTimeAsFileTime()).unwrap_or_default(), week_start());
@@ -1047,7 +1071,8 @@ unsafe fn group_ranks(folder: &ShellFolder, c: &Column, items: &[ShellItem]) -> 
         return Some((ranks, SIZE_GROUPS.iter().map(|s| tr(s).to_string()).collect()));
     }
     // shortcut: text groups read every row's cell on the UI thread; move to the worker if a big folder stalls
-    Some(text_ranks(items.iter().map(|it| if c.index == 0 { name_group(&it.display_name()) } else { it.detail(c.index) }).collect()))
+    let other = places::is_category_grouping(folder, c.index);
+    Some(text_ranks(items.iter().map(|it| if c.index == 0 { name_group(&it.display_name()) } else { it.detail(c.index) }).map(|l| if other && l.is_empty() { tr("group.other").to_string() } else { l }).collect()))
 }
 
 /// Stable-sorts the sorted `items` by group `rank`, the lowest rank first when `desc` (newest first), so a
@@ -1079,7 +1104,10 @@ pub(crate) unsafe fn sort_listing(l: &mut Listing) {
             let mut paired: Vec<(usize, ShellItem)> = ranks.into_iter().zip(l.items.drain(..)).collect();
             let groups = group_rows(&mut paired, |p| p.0, first);
             l.items.extend(paired.into_iter().map(|p| p.1));
-            groups.into_iter().map(|(r, f)| (table[r].clone(), f)).collect()
+            let counted = places::is_drive_grouping(folder, c.index);
+            let rows = l.items.len();
+            let ends: Vec<usize> = groups.iter().skip(1).map(|g| g.1).chain([rows]).collect();
+            groups.iter().zip(ends).map(|(&(r, f), end)| (if counted { format!("{} ({})", table[r], end - f) } else { table[r].clone() }, f)).collect()
         }
         None => Vec::new(),
     };
@@ -1218,7 +1246,7 @@ pub(crate) unsafe fn refresh(app: *mut App) {
     // A reload would end a rename in progress (a new item's, right after its creation): wait for it, unless its item
     // is gone from the disk (deleted or renamed elsewhere): that edit ends unsaved (on_end_edit drops it too).
     if SendMessageW((*app).list, LVM_GETEDITCONTROL, None, None).0 != 0 {
-        if (*app).renaming.as_deref().is_some_and(|p| ui::is_fs_path(p) && std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)) {
+        if (*app).renaming.as_ref().map(|r| r.item.as_str()).is_some_and(|p| ui::is_fs_path(p) && std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)) {
             // Forgotten first: the cancel still ends the edit with its text, and that commit must find nothing to rename.
             (*app).renaming = None;
             SendMessageW((*app).list, LVM_CANCELEDITLABEL, None, None);
@@ -2029,6 +2057,22 @@ mod tests {
             Ok(Loaded { source: Source::Shell(l), .. }) => l,
             _ => panic!("a shell listing"),
         }
+    }
+
+    #[test]
+    fn this_pc_with_no_memory_opens_in_tiles_grouped_with_counts() {
+        let _com = ComInit::mta();
+        let loaded = load(Target::Name("shell:MyComputerFolder".into()), false, None, &[], 0, &|| false);
+        let Ok(Loaded { source: Source::Shell(l), .. }) = loaded else { panic!("This PC lists") };
+        assert!(matches!(l.view, Some(views::View::Tiles)));
+        assert!(l.group.is_some(), "grouped by item type");
+        let first = format!("{} (", tr("group.pc.devices"));
+        assert!(l.groups.first().is_some_and(|g| g.0.starts_with(&first) && g.0.ends_with(')') && g.1 == 0), "{:?}", l.groups);
+        // What the user chose for the folder wins.
+        let kept = [(l.folder.parsing_name.clone(), session::FolderView { view: "details".into(), sort: (0, false), group: None, cols: Vec::new() })];
+        let loaded = load(Target::Name("shell:MyComputerFolder".into()), false, None, &kept, 0, &|| false);
+        let Ok(Loaded { source: Source::Shell(l), .. }) = loaded else { panic!("This PC lists") };
+        assert!(matches!(l.view, Some(views::View::Details)) && l.group.is_none() && l.groups.is_empty());
     }
 
     #[test]

@@ -264,7 +264,9 @@ path as text.
 
 The sidebar's Favorites lists your bookmarks, then the folders pinned to Home (each marked with a pin), then the
 folders you use most. Right-click a pinned folder to unpin it. Right-click a frequent one to pin it or to remove it
-from the list. Only folders are listed: a `.zip` you opened is a recent file, and Home shows those.
+from the list. Every row has a menu on right-click (Shift+F10 or the Menu key too): Open, Open in new tab and Open in
+new window, then the row's own entry, then the shell's menu for it (Properties, Eject, Map network drive...); hold
+Shift for the extra verbs. Only folders are listed: a `.zip` you opened is a recent file, and Home shows those.
 
 ### Tabs and windows
 
@@ -283,7 +285,7 @@ from the list. Only folders are listed: a `.zip` you opened is a recent file, an
 | Keys | Action |
 |---|---|
 | F2, Delete, Shift+Delete, Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+A, Alt+Enter | The usual verbs on the selection (Alt+Enter is Properties) |
-| F2, or click the name of a selected item again | Rename (the name is selected without its extension). Tab and Shift+Tab rename the next or previous item |
+| F2, or click the name of a selected item again | Rename (the name is selected without its extension). Tab and Shift+Tab rename the next or previous item. With several items selected, every one gets the name you type followed by (1), (2)... in list order, each keeping its own extension (a folder has none); a name that is taken is skipped, and one Ctrl+Z undoes them all |
 | Ctrl+Shift+N | New folder, then rename it |
 | Right-click the background, New | The shell's New submenu. A new text document or folder opens its rename. A new shortcut is only selected, because the shortcut wizard asks for its name |
 | Ctrl+Shift+Enter | Run the selected program as administrator |
@@ -292,6 +294,27 @@ from the list. Only folders are listed: a `.zip` you opened is a recent file, an
 | Ctrl+Shift+C | Copy the selected paths as text |
 | Ctrl+` | Terminal in this folder |
 | Right-click, Shift+F10, Menu key | The full shell context menu (Shift adds extended verbs) |
+
+### Search
+
+Type in the search box and press Enter. Words must all be in the name, in any case. Beyond that:
+
+| Write | Finds |
+|---|---|
+| `*.pdf`, `repo*`, `??.txt` | `*` stands for any text and `?` for one character; with either, the pattern must fit the whole name (with its extension, shown or not) |
+| `a OR b` | `OR` (capitals) joins the words around it: `invoice pdf OR docx` is `invoice` and (`pdf` or `docx`). `AND` (capitals) is the same as a space |
+| `NOT word`, `-word` | Names without that word. Works on filters too: `-ext:pdf`, `NOT kind:picture` |
+| `"two words"` | Quotes keep spaces in a word, and make `-` and `OR` ordinary text |
+| `name:report*` | Only the name (`filename:`, `nombre:`) |
+| `content:budget`, `content:"terms of"` | Files whose text holds it (`contents:`, `contenido:`) |
+| `kind:`, `date:`, `size:`, `ext:` | Filters (`tipo:`, `fecha:`, `tamaño:` in Spanish) |
+
+In a folder the Windows Search index covers, plain words match file contents too (the index reads Office files, PDFs
+and text), and `content:` always does. Outside the index, `content:` reads the files themselves: text files only
+(UTF-8, UTF-16 or the system code page such as Windows-1252, up to 16 MB). Cloud placeholders that are not on this PC
+are never opened, so searching does not download them. Office and PDF files outside the index are not searched by
+content. To look in contents for plain words outside the index too, turn on **Always search file names and contents**
+in More > Folder options... > Search; it can take several minutes.
 
 ### View and panes
 
@@ -305,6 +328,14 @@ from the list. Only folders are listed: a `.zip` you opened is a recent file, an
 | Ctrl+numpad Plus | Fit every column to its content |
 
 The Thumbnails view is in the **View** menu of the command bar and has no default key.
+
+**This PC** opens in Tiles, grouped as Explorer groups it: Devices and drives, Network locations (mapped drives and
+network places), Folders, each title with its item count. Under every drive that answers, a bar shows how full it is
+(red below 10 % free) and a line says how much is free of the total, so a drive that has no media or does not answer
+has no bar. The folders Windows 11 hides in This PC (Documents, Music and the rest) are not listed; Home and the
+sidebar have them. **Network** opens in Tiles too, grouped by category. It finds its devices while you look: the status
+bar says "Searching for devices..." and the list grows as they answer, which can take up to half a minute; F5 searches
+again. The view and grouping you choose for either folder are remembered.
 
 ### Change a key
 
@@ -387,6 +418,7 @@ and one `[profile <name>]` section per profile.
 | `item_checkboxes` | true or false | `false` | Check boxes for selecting items. |
 | `search_system` | true or false | `true` | Searches of folders that are not indexed include system folders. |
 | `search_archives` | true or false | `false` | Those searches also look inside ZIP, CAB and similar files. |
+| `search_contents` | true or false | `false` | Outside the Windows Search index, plain words also match file contents (text files, read from disk: slow). `content:` does this whatever the setting. |
 | `check_updates` | true or false | `false` | Opt-in. At most once a day, one HTTPS request to GitHub asks for the latest release. A newer one shows a notice. Nothing is downloaded or run. |
 | `bookmark.<label>` | path | none | A bookmark: shown under Favorites, in the palette and in More > Quick access. |
 
@@ -524,7 +556,8 @@ the fallback. Inside a .rar, rename is not possible (archives are read-only) and
 replaced or re-created since, it is left alone on purpose.
 
 **Search is slow or misses files.** Searches of non-indexed folders walk the disk. Turn off
-**Include system folders** or **Include compressed files (ZIP, CAB...)** in More > Folder options... > Search. A
+**Include system folders**, **Include compressed files (ZIP, CAB...)** or **Always search file names and contents** in
+More > Folder options... > Search. A
 search of a whole drive started from rexplorer with `--elevated` uses the drive's index instead.
 
 **rexplorer starts unelevated even though I ran it as administrator.** On purpose: Explorer never shows an

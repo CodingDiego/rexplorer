@@ -3,12 +3,12 @@ use std::ptr;
 
 use windows::Win32::Foundation::{HWND, LPARAM, PROPERTYKEY, RPC_E_WRONG_THREAD};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_DWORD, RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
 };
 use windows::Win32::UI::Shell::Common::{ITEMIDLIST, SHCOLSTATE, SHCOLSTATE_HIDDEN, SHCOLSTATE_ONBYDEFAULT, SHCOLSTATE_SECONDARYUI, SHCOLSTATE_TYPEMASK, SHCOLSTATE_TYPE_DATE, SHCOLSTATE_TYPE_INT, SHELLDETAILS, STRRET};
 use windows::Win32::UI::Shell::{
     BHID_SFObject, CSIDL_DESKTOP, IEnumIDList, SHGetDesktopFolder, SHGetFolderLocation, ILClone, ILCombine, ILFindLastID, ILRemoveLastID, IShellFolder,
-    IShellFolder2, IShellItem, SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN, SHCONTF_NONFOLDERS,
+    IShellFolder2, IShellItem, SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN, SHCONTF_NAVIGATION_ENUM, SHCONTF_NONFOLDERS,
     SHCreateItemFromIDList, SHCreateItemFromParsingName, SHGDN_INFOLDER, SHGDN_NORMAL, SHGDNF, SHGetIDListFromObject,
     SHParseDisplayName, SIGDN_DESKTOPABSOLUTEEDITING, SIGDN_DESKTOPABSOLUTEPARSING,
     SIGDN_NORMALDISPLAY,
@@ -94,6 +94,22 @@ impl ShellFolder {
         unsafe { ILRemoveLastID(Some(p.as_mut_ptr())) }.as_bool().then_some(p)
     }
 
+    /// An absolute PIDL as its parent folder and the item in it; None at the desktop root or when the parent will not
+    /// open.
+    pub fn split_pidl(pidl: &Pidl) -> Option<(ShellFolder, ShellItem)> {
+        let mut up = pidl.clone();
+        if up.is_empty() || !unsafe { ILRemoveLastID(Some(up.as_mut_ptr())) }.as_bool() {
+            return None;
+        }
+        let parent = ShellFolder::from_pidl(&up).ok()?;
+        let last = unsafe { ILClone(ILFindLastID(pidl.as_ptr())) };
+        if last.is_null() {
+            return None;
+        }
+        let item = ShellItem { parent: parent.folder.clone(), pidl: unsafe { Pidl::from_raw(last) } };
+        Some((parent, item))
+    }
+
     /// Opens a child of this folder.
     pub fn child(&self, item: &ShellItem) -> Result<ShellFolder> {
         Self::from_pidl(&self.child_pidl(item))
@@ -107,6 +123,25 @@ impl ShellFolder {
     /// Lists folders and files, hidden ones included (the UI decides what to show).
     pub fn enumerate(&self) -> Result<Vec<ShellItem>> {
         self.enumerate_with(SHCONTF_FOLDERS.0 | SHCONTF_NONFOLDERS.0, usize::MAX)
+    }
+
+    /// Lists the folder as Explorer's navigation does (`SHCONTF_NAVIGATION_ENUM`: Network then yields its devices as they
+    /// answer, the last one up to 30 s on) and hands each item to `each` the moment the shell returns it; `each`
+    /// says whether to go on. Blocks until the shell is done, so not for a window thread.
+    pub fn enumerate_navigation(&self, mut each: impl FnMut(ShellItem) -> bool) -> Result<()> {
+        let flags = (SHCONTF_FOLDERS.0 | SHCONTF_NONFOLDERS.0 | SHCONTF_INCLUDEHIDDEN.0 | SHCONTF_NAVIGATION_ENUM.0) as u32;
+        let mut e: Option<IEnumIDList> = None;
+        unsafe { self.folder.EnumObjects(HWND::default(), flags, &mut e).ok()? };
+        let Some(e) = e else { return Ok(()) };
+        loop {
+            let (mut one, mut fetched) = ([ptr::null_mut::<ITEMIDLIST>(); 1], 0u32);
+            if unsafe { e.Next(&mut one, Some(&mut fetched)) }.is_err() || fetched == 0 {
+                return Ok(());
+            }
+            if !each(ShellItem { parent: self.folder.clone(), pidl: unsafe { Pidl::from_raw(one[0]) } }) {
+                return Ok(());
+            }
+        }
     }
 
     /// Makes this folder and its `items`, bound on another thread, callable from this one. An apartment-threaded
@@ -195,25 +230,12 @@ impl ShellFolder {
     }
 
     /// shortcut: EnumObjects on This PC returns drives only; Explorer adds the folders registered under
-    /// MyComputer\NameSpace itself. Drop this if a Windows build starts enumerating them.
+    /// MyComputer\NameSpace itself, except the ones Windows 11 marks `HiddenByDefault`. Drop this if a Windows build
+    /// starts enumerating them.
     fn append_known_folders(&self, out: &mut Vec<ShellItem>) {
-        let mut key = HKEY::default();
-        let path = w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\MyComputer\NameSpace");
-        if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, None, KEY_READ, &mut key) }.is_err() {
-            return;
-        }
         let mut seen: HashSet<String> = out.iter().map(|i| i.parsing_name()).collect();
-        for index in 0.. {
-            let mut name = [0u16; 128];
-            let mut len = name.len() as u32;
-            let hr = unsafe { RegEnumKeyExW(key, index, Some(PWSTR(name.as_mut_ptr())), &mut len, None, None, None, None) };
-            if hr.is_err() {
-                break;
-            }
-            let guid = String::from_utf16_lossy(&name[..len as usize]);
-            if !guid.starts_with('{') {
-                continue;
-            }
+        let path = w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\MyComputer\NameSpace");
+        for guid in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER].into_iter().flat_map(|root| visible_namespace_keys(root, path)) {
             let full = HSTRING::from(format!("{THIS_PC}\\::{guid}"));
             let mut abs = ptr::null_mut();
             if unsafe { SHParseDisplayName(PCWSTR(full.as_ptr()), None, &mut abs, 0, None) }.is_err() {
@@ -226,7 +248,6 @@ impl ShellFolder {
                 out.push(item);
             }
         }
-        let _ = unsafe { RegCloseKey(key) };
     }
 
     /// The columns this folder shows by default (Name, Date modified, Type, Size for filesystem folders).
@@ -278,6 +299,35 @@ impl ShellFolder {
         // The low 16 bits of the HRESULT hold the signed comparison result.
         ((hr.0 & 0xFFFF) as i16).cmp(&0)
     }
+}
+
+/// The `{GUID}` subkeys of `root\path` with whether each is `HiddenByDefault` (Windows 11 hides Documents, Music and
+/// the like in This PC that way).
+fn namespace_keys(root: HKEY, path: PCWSTR) -> Vec<(String, bool)> {
+    let mut key = HKEY::default();
+    if unsafe { RegOpenKeyExW(root, path, None, KEY_READ, &mut key) }.is_err() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for index in 0.. {
+        let mut name = [0u16; 128];
+        let mut len = name.len() as u32;
+        if unsafe { RegEnumKeyExW(key, index, Some(PWSTR(name.as_mut_ptr())), &mut len, None, None, None, None) }.is_err() {
+            break;
+        }
+        let guid = String::from_utf16_lossy(&name[..len as usize]);
+        let (mut hidden, mut cb) = (0u32, 4u32);
+        let read = unsafe { RegGetValueW(key, &HSTRING::from(guid.as_str()), w!("HiddenByDefault"), RRF_RT_REG_DWORD, None, Some((&mut hidden as *mut u32).cast()), Some(&mut cb)) };
+        if guid.starts_with('{') {
+            out.push((guid, read.is_ok() && hidden == 1));
+        }
+    }
+    let _ = unsafe { RegCloseKey(key) };
+    out
+}
+
+fn visible_namespace_keys(root: HKEY, path: PCWSTR) -> Vec<String> {
+    namespace_keys(root, path).into_iter().filter(|k| !k.1).map(|k| k.0).collect()
 }
 
 /// Whether the header menu offers a column: Name, the defaults, and any not hidden or kept for the "More..." dialog.
@@ -488,13 +538,68 @@ mod tests {
     }
 
     #[test]
-    fn this_pc_lists_drives_and_user_folders() {
+    fn this_pc_lists_drives_and_no_hidden_by_default_folders() {
         let _c = ComInit::sta();
         let (_, items) = list("shell:MyComputerFolder").unwrap();
         let names: Vec<String> = items.iter().map(|i| i.display_name()).collect();
         assert!(items.iter().any(|i| i.parsing_name() == r"C:\"), "{names:?}");
-        assert!(items.iter().filter(|i| !i.is_hidden()).count() >= 2, "{names:?}");
+        // The folders Windows 11 marks HiddenByDefault stay out; where the keys are absent there is nothing to check.
+        let all = namespace_keys(HKEY_LOCAL_MACHINE, w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\MyComputer\NameSpace"));
+        for (guid, _) in all.iter().filter(|k| k.1) {
+            assert!(items.iter().all(|i| !i.parsing_name().eq_ignore_ascii_case(&format!("::{guid}"))), "{guid} is hidden by default: {names:?}");
+        }
         assert!(items.iter().all(|i| i.is_folder()), "{names:?}");
+    }
+
+    #[test]
+    fn hidden_by_default_keys_are_skipped() {
+        use windows::Win32::System::Registry::{REG_DWORD, REG_OPTION_VOLATILE, RegCreateKeyExW, RegDeleteKeyW, RegSetValueExW};
+        // Not below Software\rexplorer-test: a volatile key there would refuse the keys the install checks make.
+        let base = format!(r"Software\rexplorer-hidden-keys-{}", std::process::id());
+        let make = |name: &str, hidden: Option<u32>| unsafe {
+            let mut k = HKEY::default();
+            let sub = HSTRING::from(format!(r"{base}\{name}"));
+            RegCreateKeyExW(HKEY_CURRENT_USER, &sub, None, PCWSTR::null(), REG_OPTION_VOLATILE, KEY_READ | windows::Win32::System::Registry::KEY_WRITE, None, &mut k, None).ok().unwrap();
+            if let Some(v) = hidden {
+                RegSetValueExW(k, w!("HiddenByDefault"), None, REG_DWORD, Some(&v.to_le_bytes())).ok().unwrap();
+            }
+            let _ = RegCloseKey(k);
+        };
+        make("{A}", Some(1));
+        make("{B}", Some(0));
+        make("{C}", None);
+        make("NotAGuid", None);
+        let wbase = HSTRING::from(base.as_str());
+        let mut seen = visible_namespace_keys(HKEY_CURRENT_USER, PCWSTR(wbase.as_ptr()));
+        seen.sort();
+        for sub in ["{A}", "{B}", "{C}", "NotAGuid", ""] {
+            let _ = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, &HSTRING::from(format!(r"{base}\{sub}").trim_end_matches('\\'))) };
+        }
+        assert_eq!(seen, ["{B}", "{C}"]);
+    }
+
+    #[test]
+    fn this_pc_details_show_total_and_free_space_of_c_by_default() {
+        use windows::Win32::Foundation::PROPERTYKEY;
+        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        use windows::core::GUID;
+        let _c = ComInit::sta();
+        let (pc, items) = list("shell:MyComputerFolder").unwrap();
+        let c = items.iter().find(|i| i.parsing_name() == r"C:\").expect("C: listed");
+        let fmtid = GUID::from_u128(0x9B174B35_40FF_11D2_A27E_00C04FC30871);
+        let shown = pc.columns();
+        // System.Capacity is pid 3, System.FreeSpace pid 2.
+        let of = |pid| shown.iter().find(|col| pc.column_key(col.index).is_some_and(|k: PROPERTYKEY| k.fmtid == fmtid && k.pid == pid)).expect("on by default");
+        let gb = |text: String| {
+            let digits: String = text.chars().take_while(|ch| ch.is_ascii_digit() || *ch == '.' || *ch == ',').collect();
+            let n: f64 = digits.replace(',', ".").parse().expect(&text);
+            n * match text.trim_start_matches(|ch: char| ch.is_ascii_digit() || ch == '.' || ch == ',').trim() { "TB" => 1024.0, "GB" => 1.0, "MB" => 1.0 / 1024.0, u => panic!("{u}") }
+        };
+        let (total, free) = (gb(c.detail(of(3).index)), gb(c.detail(of(2).index)));
+        let (mut t, mut f) = (0u64, 0u64);
+        unsafe { GetDiskFreeSpaceExW(w!(r"C:\"), None, Some(&mut t), Some(&mut f)).unwrap() };
+        let g = |b: u64| b as f64 / (1u64 << 30) as f64;
+        assert!((total - g(t)).abs() < 1.0 && (free - g(f)).abs() < 1.0, "shell {total}/{free} GB, system {}/{}", g(t), g(f));
     }
 
     #[test]

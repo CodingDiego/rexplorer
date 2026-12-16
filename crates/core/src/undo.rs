@@ -3,23 +3,24 @@
 //! drop, a name that was not there before holding what the source held. Such an item goes to the Recycle Bin as a copy
 //! only while the source is still there as planned; the source itself (same id) is only ever moved back.
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 use std::time::SystemTime;
 
-use windows::Win32::Foundation::{HANDLE, HWND};
+use windows::Win32::Foundation::{ERROR_CANCELLED, ERROR_FILENAME_EXCED_RANGE, ERROR_INVALID_NAME, HANDLE, HWND};
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Shell::{
-    COPYENGINE_E_USER_CANCELLED, FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NO_UI, FOF_WANTNUKEWARNING, FOFX_RECYCLEONDELETE, FileOperation, IFileOperation,
-    IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem, SHCreateItemFromParsingName, SHELLSTATEA, SHGetSetSettings,
+    COPYENGINE_E_USER_CANCELLED, FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NO_UI, FOF_RENAMEONCOLLISION, FOF_WANTNUKEWARNING, FOFX_RECYCLEONDELETE, FileOperation, IFileOperation,
+    IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellFolder, IShellItem, SHCreateItemFromParsingName, SHCreateItemWithParent, SHELLSTATEA, SHGetSetSettings,
     SIGDN_DESKTOPABSOLUTEPARSING, SSF_NOCONFIRMRECYCLE,
 };
-use windows::core::{HRESULT, HSTRING, PCWSTR, Ref, Result, implement};
+use windows::core::{Error, HRESULT, HSTRING, PCWSTR, Ref, Result, implement};
 
-use crate::com::take_cotaskmem_string;
+use crate::com::{Pidl, take_cotaskmem_string};
 use crate::folder::ShellFolder;
 use crate::item::ShellItem;
 use crate::menu::ContextMenu;
@@ -136,11 +137,17 @@ impl Op {
 
 impl Log {
     pub fn record(&mut self, op: Op) {
+        self.record_all(vec![op]);
+    }
+
+    /// One entry of several ops (a rename of many items): one Ctrl+Z reverses them all.
+    pub fn record_all(&mut self, ops: Vec<Op>) {
+        let ops: Vec<Op> = ops.into_iter().filter(Op::recordable).collect();
         // While a reversal runs its shell UI pumps messages: an entry recorded then would land out of order.
-        if self.busy || !op.recordable() {
+        if self.busy || ops.is_empty() {
             return;
         }
-        self.undo.push(vec![op]);
+        self.undo.push(ops);
         if self.undo.len() > MAX_ENTRIES {
             self.undo.remove(0);
         }
@@ -296,6 +303,28 @@ fn item(path: &str) -> Result<IShellItem> {
     unsafe { SHCreateItemFromParsingName(&HSTRING::from(path), None) }
 }
 
+/// Folders opened by `item_in`, by path as given: `Docs` and `docs` can be two folders.
+pub type Folders = HashMap<String, Option<IShellFolder>>;
+
+/// The item at file system `path` as its folder and its child, each folder opened once in `folders`: a whole path
+/// parsed costs about 2 ms (every folder on the way is read), a name in an open folder about 40 us.
+pub fn item_in(folders: &mut Folders, path: &str) -> Option<ShellItem> {
+    let p = Path::new(path);
+    let (dir, name) = (p.parent()?.to_string_lossy(), p.file_name()?);
+    let folder = folders.entry(dir.to_string()).or_insert_with(|| ShellFolder::parse(&dir).ok().map(|f| f.folder)).clone()?;
+    let mut child = std::ptr::null_mut();
+    unsafe { folder.ParseDisplayName(HWND::default(), None, &HSTRING::from(name), None, &mut child, std::ptr::null_mut()) }.ok()?;
+    Some(ShellItem { parent: folder, pidl: unsafe { Pidl::from_raw(child) } })
+}
+
+/// `item`, through `item_in`'s open folders.
+fn shell_item(folders: &mut Folders, path: &str) -> Result<IShellItem> {
+    match item_in(folders, path) {
+        Some(i) => unsafe { SHCreateItemWithParent(None, &i.parent, i.pidl.as_ptr()) },
+        None => item(path),
+    }
+}
+
 fn name_of(i: &IShellItem) -> String {
     unsafe { i.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING) }.map(|p| unsafe { take_cotaskmem_string(p) }).unwrap_or_default()
 }
@@ -306,11 +335,18 @@ fn file_name(p: &str) -> String {
 
 type Pairs = Rc<RefCell<Vec<(String, String)>>>;
 
-/// Collects (original, Recycle Bin item) of every successful delete, and refuses to rename, move or delete an item
-/// listed in `expect` (path, id) that is no longer that item: the shell's confirmation leaves time to swap it.
+/// Each rename the shell reported, in the order it ran: the item as queued (its shell name), its id read right then
+/// (a later rename of its folder leaves the new path stale), its new file name, and the result.
+type Ran = Rc<RefCell<Vec<(String, Option<Id>, String, HRESULT)>>>;
+
+/// Collects (original, Recycle Bin item) of every successful delete and each rename in `ran`, and refuses to rename,
+/// move or delete an item listed in `expect` (path, id) that is no longer that item: the shell's confirmation leaves
+/// time to swap it.
 #[implement(IFileOperationProgressSink)]
+#[derive(Default)]
 struct Sink {
     got: Pairs,
+    ran: Ran,
     expect: Vec<(String, Id)>,
 }
 
@@ -351,7 +387,11 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
     fn PreRenameItem(&self, _: u32, item: Ref<IShellItem>, name: &PCWSTR) -> Result<()> {
         self.check_to(item, None, name)
     }
-    fn PostRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> Result<()> {
+    fn PostRenameItem(&self, _: u32, item: Ref<IShellItem>, _: &PCWSTR, hr: HRESULT, created: Ref<IShellItem>) -> Result<()> {
+        // `created` is the renamed item under the name it really got.
+        let to = created.as_ref().map(name_of).unwrap_or_default();
+        let id = if hr.is_ok() && !to.is_empty() { id_of(&to) } else { None };
+        self.ran.borrow_mut().push((item.as_ref().map(name_of).unwrap_or_default(), id, file_name(&to), hr));
         Ok(())
     }
     fn PreMoveItem(&self, _: u32, item: Ref<IShellItem>, folder: Ref<IShellItem>, name: &PCWSTR) -> Result<()> {
@@ -418,7 +458,7 @@ fn recycle_expecting(hwnd: HWND, paths: &[String], expect: Vec<(String, Id)>, qu
             if !hwnd.is_invalid() {
                 op.SetOwnerWindow(hwnd)?;
             }
-            let sink: IFileOperationProgressSink = Sink { got: got.clone(), expect }.into();
+            let sink: IFileOperationProgressSink = Sink { got: got.clone(), expect, ..Default::default() }.into();
             let cookie = op.Advise(&sink)?;
             // A path gone meanwhile (a stale search result) is skipped, not a reason to delete none of the rest.
             let queued = paths.iter().filter_map(|p| item(p).ok()).try_for_each(|i| op.DeleteItem(&i, None::<&IFileOperationProgressSink>));
@@ -431,6 +471,147 @@ fn recycle_expecting(hwnd: HWND, paths: &[String], expect: Vec<(String, Id)>, qu
     };
     let _ = go();
     got.borrow().iter().filter(|(o, _)| paths.iter().any(|p| p.eq_ignore_ascii_case(o))).cloned().collect()
+}
+
+/// The new file name of each of `items` (path, is a folder), in order, for a rename of all of them to `stem`:
+/// `stem (1).ext`, `stem (2).ext`... Each item keeps its own extension (a folder has none; the extension starts at
+/// the last dot, never a leading one). A number whose name is taken in the item's folder (`taken` lists the
+/// lowercase names there, read once per folder) or already given to another item is skipped; an item's own name is
+/// not taken for itself.
+pub fn rename_names(items: &[(String, bool)], stem: &str, taken: impl Fn(&str) -> HashSet<String>) -> Vec<String> {
+    let mut folders: std::collections::HashMap<String, HashSet<String>> = Default::default();
+    let mut given: HashSet<(String, String)> = Default::default();
+    let mut n = 0;
+    items
+        .iter()
+        .map(|(path, folder)| {
+            let own = file_name(path);
+            let dir = Path::new(path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            let key = dir.to_lowercase();
+            let ext = match own.rfind('.') {
+                Some(i) if i > 0 && !folder => &own[i..],
+                _ => "",
+            };
+            let names = folders.entry(key.clone()).or_insert_with(|| taken(&dir));
+            loop {
+                n += 1;
+                let name = format!("{stem} ({n}){ext}");
+                let low = name.to_lowercase();
+                let free = !names.contains(&low) || low == own.to_lowercase();
+                if free && given.insert((key.clone(), low)) {
+                    break name;
+                }
+            }
+        })
+        .collect()
+}
+
+/// What `rename_batch` did. `done`: (from, to) of each rename in the order the shell ran them, `to` where the item is
+/// now (a child renamed before its folder is under the folder's new name). `ops`: one undo entry, each op with the
+/// paths it ran on. `why`: why the shell did nothing or stopped, None for the user's own cancel and for what the shell
+/// already said in its own dialog.
+#[derive(Debug, Default)]
+pub struct Renamed {
+    pub done: Vec<(String, String)>,
+    pub ops: Vec<Op>,
+    pub why: Option<Error>,
+}
+
+/// Renames `items` (path, new file name) in one IFileOperation, so one undo entry can hold them all. `quiet` shows no
+/// UI (tests). Renames none when any new name is not a plain file name (RenameItem takes `..\x` or `sub\x` as a
+/// move), is a device name (`con.x (1).txt` is CON to Windows 10), or is too long.
+pub fn rename_batch(hwnd: HWND, items: &[(String, String)], quiet: bool) -> Renamed {
+    let mut r = Renamed::default();
+    if items.is_empty() || !items.iter().all(|(_, n)| crate::item::is_file_name(n)) {
+        return r;
+    }
+    if items.iter().any(|(_, n)| crate::archive::is_device_name(n)) {
+        r.why = Some(ERROR_INVALID_NAME.to_hresult().into());
+        return r;
+    }
+    // RenameItem refuses a name over the file system's 255 units with a misleading "data area too small".
+    if items.iter().any(|(_, n)| n.encode_utf16().count() > 255) {
+        r.why = Some(ERROR_FILENAME_EXCED_RANGE.to_hresult().into());
+        return r;
+    }
+    // Deepest first, list order kept within a depth: a child goes while its folder still has the name it was queued
+    // under.
+    let depth = |p: &str| Path::new(p).components().count();
+    let mut plan: Vec<&(String, String)> = items.iter().collect();
+    plan.sort_by_key(|(p, _)| std::cmp::Reverse(depth(p)));
+    // All in one folder (or one depth): no item is inside another.
+    let flat = plan.first().zip(plan.last()).is_none_or(|(a, b)| depth(&a.0) == depth(&b.0));
+    let ran: Ran = Rc::default();
+    // The shell's name of each queued item (lowercase) to its path as given: it reports long paths in another form.
+    let mut queued_as: HashMap<String, &str> = HashMap::new();
+    let mut aborted = false;
+    let mut go = || -> Result<()> {
+        unsafe {
+            let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+            // FOF_RENAMEONCOLLISION is what keeps a name taken since it was planned from being replaced.
+            op.SetOperationFlags(if quiet { FOF_NO_UI | FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION } else { FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION })?;
+            if !hwnd.is_invalid() {
+                op.SetOwnerWindow(hwnd)?;
+            }
+            // `expect` stays empty: with it set the sink cancels every item after a name that is taken.
+            let sink: IFileOperationProgressSink = Sink { ran: ran.clone(), ..Default::default() }.into();
+            let cookie = op.Advise(&sink)?;
+            let mut folders = Folders::new();
+            let queued = plan.iter().filter_map(|(p, n)| shell_item(&mut folders, p).ok().map(|i| (i, p, n))).try_for_each(|(i, p, n)| {
+                queued_as.insert(name_of(&i).to_lowercase(), p);
+                op.RenameItem(&i, &HSTRING::from(n.as_str()), None::<&IFileOperationProgressSink>)
+            });
+            before_perform();
+            let done = queued.and_then(|_| {
+                let done = op.PerformOperations();
+                aborted = op.GetAnyOperationsAborted().is_ok_and(|a| a.as_bool());
+                done
+            });
+            let _ = op.Unadvise(cookie);
+            done
+        }
+    };
+    let result = go();
+    let ran = ran.take();
+    r.why = why_not(result, aborted || ran.iter().any(|x| x.3.is_err()));
+    // Only the queued items reach the sink, so what it saw is what happened.
+    for (shell, id, name, hr) in ran {
+        if hr.is_err() || name.is_empty() {
+            continue;
+        }
+        let from = queued_as.get(&shell.to_lowercase()).map_or(shell, |p| p.to_string());
+        let to = Path::new(&from).with_file_name(&name).to_string_lossy().into_owned();
+        r.ops.extend(id.map(|id| Op::Rename { from: from.clone(), to: to.clone(), id }));
+        r.done.push((from, to));
+    }
+    // shortcut: quadratic over items of mixed depths (search results), upgrade to a sorted pass if that ever gets slow.
+    for i in (0..r.done.len()).filter(|_| !flat) {
+        for j in i + 1..r.done.len() {
+            if let Some(p) = under(&r.done[i].1, &r.done[j].0, &r.done[j].1) {
+                r.done[i].1 = p;
+            }
+        }
+    }
+    r
+}
+
+/// `rename_batch`'s (from, to) pairs.
+#[cfg(test)]
+fn rename_all(hwnd: HWND, items: &[(String, String)], quiet: bool) -> Vec<(String, String)> {
+    rename_batch(hwnd, items, quiet).done
+}
+
+/// Why a rename did nothing or stopped, worth a message: None when it ran, for the user's own cancel, and when the
+/// shell already showed why in its own dialog (`shown`).
+fn why_not(r: Result<()>, shown: bool) -> Option<Error> {
+    r.err().filter(|e| !shown && e.code() != COPYENGINE_E_USER_CANCELLED && e.code() != ERROR_CANCELLED.to_hresult())
+}
+
+/// `p` with its folder `from` (an ancestor) replaced by `to`; None when `from` is not one of its folders.
+fn under(p: &str, from: &str, to: &str) -> Option<String> {
+    p.get(..from.len()).filter(|h| h.eq_ignore_ascii_case(from))?;
+    let rest = p.get(from.len()..).filter(|r| r.starts_with('\\'))?;
+    Some(format!("{to}{rest}"))
 }
 
 /// Puts Recycle Bin items back with the bin's "undelete" verb; returns the originals invoked. Never onto a name that is taken.
@@ -509,7 +690,7 @@ fn run(hwnd: HWND, quiet: bool, path: &str, id: Id, add: impl FnOnce(&IFileOpera
         if !hwnd.is_invalid() {
             op.SetOwnerWindow(hwnd)?;
         }
-        let sink: IFileOperationProgressSink = Sink { got: Rc::default(), expect: vec![(path.to_string(), id)] }.into();
+        let sink: IFileOperationProgressSink = Sink { expect: vec![(path.to_string(), id)], ..Default::default() }.into();
         let cookie = op.Advise(&sink)?;
         let done = add(&op).and_then(|_| {
             before_perform();
@@ -560,8 +741,15 @@ fn reverse_with(hwnd: HWND, entry: Vec<Op>, quiet: bool) -> Vec<Op> {
 fn reverse_both(hwnd: HWND, entry: Vec<Op>, quiet: bool) -> Reversed {
     let mut r = Reversed::default();
     let taken = entry.clone();
-    for op in entry.into_iter().rev() {
-        let (done, left) = reverse_op(hwnd, op, quiet);
+    let mut ops = entry.into_iter().rev().peekable();
+    while let Some(op) = ops.next() {
+        let (done, left) = match op {
+            Op::Rename { .. } => {
+                let renames = std::iter::once(op).chain(std::iter::from_fn(|| ops.next_if(|o| matches!(o, Op::Rename { .. })))).collect();
+                renames_back(hwnd, renames, quiet)
+            }
+            op => reverse_op(hwnd, op, quiet),
+        };
         r.done.extend(done);
         // Back in the entry's own order, which reverses newest first.
         r.left.splice(0..0, left);
@@ -573,24 +761,84 @@ fn reverse_both(hwnd: HWND, entry: Vec<Op>, quiet: bool) -> Reversed {
     r
 }
 
+/// Renames `ops` (renames, newest first) back to their old names: those in a row whose item is still the one recorded
+/// and whose old name is free go in one IFileOperation; then the next ones are read again, so a child whose folder just
+/// came back is found. (what was done in the order it ran, what is left in the entry's order.)
+fn renames_back(hwnd: HWND, ops: Vec<Op>, quiet: bool) -> (Vec<Op>, Vec<Op>) {
+    // The item recorded is still the one at `to` (a path another item took since is never touched), and its old name
+    // is free.
+    let ready = |op: &Op| matches!(op, Op::Rename { from, to, id } if id_of(to) == Some(*id) && (!Path::new(from).exists() || from.eq_ignore_ascii_case(to)));
+    let (mut done, mut left) = (Vec::new(), Vec::new());
+    let mut ops = ops.into_iter().peekable();
+    while ops.peek().is_some() {
+        let batch: Vec<Op> = std::iter::from_fn(|| ops.next_if(ready)).collect();
+        if batch.is_empty() {
+            // Read again after the batch before it: still taken or swapped, so it stays as it is.
+            ops.next();
+            continue;
+        }
+        let (ran, stopped) = rename_back(hwnd, &batch, quiet);
+        // In the order the shell ran them, each with the paths it ran on.
+        done.extend(ran.iter().filter_map(|i| batch.iter().find_map(|o| match o {
+            Op::Rename { from, to, id } if id == i => Some(Op::Rename { from: to.clone(), to: from.clone(), id: *id }),
+            _ => None,
+        })));
+        // One refused (swapped while the shell ran) or cancelled can still be undone while it is still ours.
+        left.extend(batch.into_iter().filter(|o| matches!(o, Op::Rename { from, to, id } if !ran.contains(id) && id_of(to) == Some(*id) && !Path::new(from).exists())));
+        if stopped {
+            left.extend(ops);
+            break;
+        }
+    }
+    left.reverse();
+    (done.into_iter().filter(Op::recordable).collect(), left.into_iter().filter(Op::recordable).collect())
+}
+
+/// One IFileOperation renaming each of `ops` back, refusing an item that is no longer the one recorded or whose old
+/// name was taken since; the ids the shell renamed, in the order it ran them, and whether it stopped (an error, a
+/// refusal or a cancel). `quiet` shows no UI (tests).
+fn rename_back(hwnd: HWND, ops: &[Op], quiet: bool) -> (Vec<Id>, bool) {
+    let ran: Ran = Rc::default();
+    let go = || -> Result<()> {
+        unsafe {
+            let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+            op.SetOperationFlags(if quiet { FOF_NO_UI } else { FOF_ALLOWUNDO })?;
+            if !hwnd.is_invalid() {
+                op.SetOwnerWindow(hwnd)?;
+            }
+            // Each expected under the shell's own name for it: the sink matches what the shell reports.
+            let (mut expect, mut queue, mut folders) = (Vec::new(), Vec::new(), Folders::new());
+            for o in ops {
+                // One gone since it was read is left out, not a reason to rename none of the rest.
+                if let Op::Rename { from, to, id } = o
+                    && let Ok(i) = shell_item(&mut folders, to)
+                {
+                    expect.push((name_of(&i), *id));
+                    queue.push((i, file_name(from)));
+                }
+            }
+            let sink: IFileOperationProgressSink = Sink { ran: ran.clone(), expect, ..Default::default() }.into();
+            let cookie = op.Advise(&sink)?;
+            let done = queue.iter().try_for_each(|(i, n)| op.RenameItem(i, &HSTRING::from(n.as_str()), None::<&IFileOperationProgressSink>)).and_then(|_| {
+                before_perform();
+                op.PerformOperations()
+            });
+            let _ = op.Unadvise(cookie);
+            done
+        }
+    };
+    let stopped = go().is_err();
+    let ids = ran.take().into_iter().filter(|x| x.3.is_ok()).filter_map(|x| x.1).collect();
+    (ids, stopped)
+}
+
 /// (what was done, what is left to do) for one op.
 fn reverse_op(hwnd: HWND, op: Op, quiet: bool) -> (Vec<Op>, Vec<Op>) {
     let exists = |p: &str| Path::new(p).exists();
     // The item recorded is still the one at `p`: a path another item took since is never touched.
     let is = |p: &str, id: Id| id_of(p) == Some(id);
     let (out, left) = match op {
-        Op::Rename { from, to, id } => {
-            if !is(&to, id) || (exists(&from) && !from.eq_ignore_ascii_case(&to)) {
-                return (Vec::new(), Vec::new());
-            }
-            let _ = run(hwnd, quiet, &to, id, |o| unsafe { o.RenameItem(&item(&to)?, &HSTRING::from(file_name(&from)), None::<&IFileOperationProgressSink>) });
-            // Only a rename that ran leaves `from` holding item `id`; one cancelled in a dialog can still be undone.
-            if id_of(&from) != Some(id) {
-                let left = if is(&to, id) && !exists(&from) { vec![Op::Rename { from, to, id }] } else { Vec::new() };
-                return (Vec::new(), left);
-            }
-            (Op::rename(to, from).into_iter().collect(), Vec::new())
-        }
+        op @ Op::Rename { .. } => return renames_back(hwnd, vec![op], quiet),
         Op::Created(made) => {
             let live: Vec<(String, Id)> = made.into_iter().filter(|(p, id)| is(p, *id)).collect();
             let paths: Vec<String> = live.iter().map(|(p, _)| p.clone()).collect();
@@ -958,6 +1206,307 @@ mod tests {
         assert_eq!(r, vec![Op::rename(b.clone(), a.clone()).unwrap()]);
         reverse_with(HWND::default(), r, true);
         assert!(Path::new(&b).exists() && !Path::new(&a).exists());
+    }
+
+    fn item_at(path: &str, folder: bool) -> (String, bool) {
+        (s(path), folder)
+    }
+
+    #[test]
+    fn rename_names_number_and_keep_extensions() {
+        let items = [
+            item_at("C:\\d\\c.jpg", false),
+            item_at("C:\\d\\a.txt", false),
+            item_at("C:\\d\\e.tar.gz", false),
+            item_at("C:\\d\\noext", false),
+            item_at("C:\\d\\folder.v2", true),
+        ];
+        let names = rename_names(&items, "new", |_| HashSet::new());
+        assert_eq!(names, ["new (1).jpg", "new (2).txt", "new (3).gz", "new (4)", "new (5)"]);
+    }
+
+    #[test]
+    fn rename_names_skip_taken() {
+        let a = item_at("C:\\d\\a.txt", false);
+        let b = item_at("C:\\d\\b.txt", false);
+        // A name taken by a file that is not selected is skipped.
+        assert_eq!(rename_names(&[a.clone(), b.clone()], "new", |_| HashSet::from([s("new (2).txt")])), ["new (1).txt", "new (3).txt"]);
+        // An item already called that keeps its own name when its number comes up; a different case is no other name.
+        let own = item_at("C:\\d\\NEW (1).TXT", false);
+        assert_eq!(rename_names(&[own, b.clone()], "new", |_| HashSet::from([s("new (1).txt")])), ["new (1).TXT", "new (2).txt"]);
+        // Another item's name is taken for this one.
+        assert_eq!(rename_names(&[a, b], "new", |_| HashSet::from([s("new (1).txt")])), ["new (2).txt", "new (3).txt"]);
+        // Each folder is read once, and its names are its own.
+        let items = [item_at("C:\\d\\a.txt", false), item_at("C:\\e\\a.txt", false)];
+        let reads = RefCell::new(Vec::new());
+        let names = rename_names(&items, "n", |d| {
+            reads.borrow_mut().push(s(d));
+            if d == "C:\\d" { HashSet::from([s("n (1).txt")]) } else { HashSet::new() }
+        });
+        assert_eq!(names, ["n (2).txt", "n (3).txt"]);
+        assert_eq!(reads.into_inner(), ["C:\\d", "C:\\e"]);
+    }
+
+    #[test]
+    fn rename_all_never_replaces_and_undoes_as_one() {
+        let _l = SHELL.lock();
+        let _c = ComInit::sta();
+        let (_fx, d) = long_fixture("renameall");
+        let originals = ["a.txt", "b.txt", "c.txt", "d.txt"];
+        for n in originals {
+            std::fs::write(d.join(n), n).unwrap();
+        }
+        let paths: Vec<String> = originals.iter().map(|n| p(&d, n)).collect();
+        let dir = d.to_string_lossy().into_owned();
+        let items: Vec<(String, bool)> = paths.iter().map(|p| (p.clone(), false)).collect();
+        let names = rename_names(&items, "new", |_| names_lower(&dir).into_iter().map(|(_, l)| l).collect());
+        assert_eq!(names, ["new (1).txt", "new (2).txt", "new (3).txt", "new (4).txt"]);
+        // Something takes the second name after the plan was made.
+        let taken = p(&d, "new (2).txt");
+        let t = taken.clone();
+        BEFORE_PERFORM.with(|b| *b.borrow_mut() = Some(Box::new(move || std::fs::write(&t, "colliding").unwrap())));
+        let plan: Vec<(String, String)> = paths.iter().cloned().zip(names).collect();
+        let done = rename_all(HWND::default(), &plan, true);
+        assert_eq!(done.len(), 4, "{done:?}");
+        let contents = |dir: &Path| -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(contents(&d), ["a.txt", "b.txt", "c.txt", "colliding", "d.txt"]);
+        assert_eq!(std::fs::read_to_string(&taken).unwrap(), "colliding");
+        // One entry, one undo, one redo.
+        let mut log = Log::default();
+        log.record_all(done.iter().filter_map(|(f, t)| Op::rename(f.clone(), t.clone())).collect());
+        assert_eq!(log.undo.len(), 1);
+        let back = reverse_with(HWND::default(), log.take(false).unwrap(), true);
+        log.put(false, back);
+        for n in originals {
+            assert_eq!(std::fs::read_to_string(d.join(n)).unwrap(), n);
+        }
+        assert_eq!(std::fs::read_to_string(&taken).unwrap(), "colliding");
+        let again = reverse_with(HWND::default(), log.take(true).unwrap(), true);
+        log.put(true, again);
+        for (_, to) in &done {
+            assert!(Path::new(to).exists(), "{to}");
+        }
+        assert!(!d.join("a.txt").exists());
+    }
+
+    #[test]
+    fn rename_all_refuses_anything_but_a_file_name() {
+        let _l = SHELL.lock();
+        let _c = ComInit::sta();
+        let (_fx, d) = long_fixture("renamebad");
+        let w = d.join("w");
+        std::fs::create_dir_all(w.join("sub")).unwrap();
+        let originals = ["a.txt", "b.txt", "c.txt", "d.txt"];
+        for n in originals {
+            std::fs::write(w.join(n), n).unwrap();
+        }
+        let names = |dir: &Path| -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            v.sort();
+            v
+        };
+        let root_x = Path::new(r"C:\x").exists();
+        for bad in [r"..\x (1).txt", r"sub\y (1).txt", "a/b", "a:b", r"C:\x", "", ".", ".."] {
+            let plan: Vec<(String, String)> =
+                originals.iter().enumerate().map(|(i, n)| (p(&w, n), if i == 1 { s(bad) } else { format!("new ({}).txt", i + 1) })).collect();
+            assert_eq!(rename_all(HWND::default(), &plan, true), [], "{bad:?}");
+            for n in originals {
+                assert_eq!(std::fs::read_to_string(w.join(n)).unwrap(), n, "{bad:?}");
+            }
+            assert_eq!(names(&w), ["a.txt", "b.txt", "c.txt", "d.txt", "sub"], "{bad:?}");
+            assert_eq!(names(&w.join("sub")), Vec::<String>::new(), "{bad:?}");
+            assert_eq!(names(&d), ["w"], "{bad:?}");
+            assert_eq!(Path::new(r"C:\x").exists(), root_x, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn rename_all_changes_only_the_case() {
+        let _l = SHELL.lock();
+        let _c = ComInit::sta();
+        let (_fx, d) = long_fixture("renamecase");
+        std::fs::write(d.join("NEW (1).TXT"), "x").unwrap();
+        let from = p(&d, "NEW (1).TXT");
+        let done = rename_all(HWND::default(), &[(from.clone(), s("new (1).TXT"))], true);
+        let names: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["new (1).TXT"], "{done:?}");
+    }
+
+    /// What `d` holds, sorted: each folder as `path\`, each file as `path=content`, paths relative to `d`.
+    fn tree(d: &Path) -> Vec<String> {
+        let (mut v, mut dirs) = (Vec::new(), vec![d.to_path_buf()]);
+        while let Some(dir) = dirs.pop() {
+            for e in std::fs::read_dir(&dir).unwrap() {
+                let path = e.unwrap().path();
+                let rel = path.strip_prefix(d).unwrap().to_string_lossy().into_owned();
+                if path.is_dir() {
+                    v.push(format!("{rel}\\"));
+                    dirs.push(path);
+                } else {
+                    v.push(format!("{rel}={}", std::fs::read_to_string(&path).unwrap()));
+                }
+            }
+        }
+        v.sort();
+        v
+    }
+
+    /// The newest entry of `log` reversed and finished, as Ctrl+Z (or Ctrl+Y) does.
+    fn ctrl_z(log: &mut Log, redo: bool) -> Reversed {
+        let r = reverse_both(HWND::default(), log.take(redo).unwrap(), true);
+        let copy = Reversed { done: r.done.clone(), left: r.left.clone() };
+        log.finish(redo, r);
+        copy
+    }
+
+    #[test]
+    fn a_folder_and_its_file_renamed_together_undo_and_redo_as_one() {
+        let _l = SHELL.lock();
+        let _c = ComInit::sta();
+        for (k, folder_first) in [true, false].into_iter().enumerate() {
+            let (_fx, d) = long_fixture(&format!("nested{k}"));
+            std::fs::create_dir_all(d.join("n1")).unwrap();
+            std::fs::write(d.join("n1\\n1x.txt"), "n1x.txt").unwrap();
+            std::fs::write(d.join("n1y.txt"), "n1y.txt").unwrap();
+            let base = tree(&d);
+            let mut items = vec![item_at(&p(&d, "n1"), true), item_at(&p(&d, "n1y.txt"), false), item_at(&p(&d, "n1\\n1x.txt"), false)];
+            if !folder_first {
+                items.reverse();
+            }
+            let names = rename_names(&items, "p", |dir| names_lower(dir).into_iter().map(|(_, l)| l).collect());
+            let plan: Vec<(String, String)> = items.iter().map(|(p, _)| p.clone()).zip(names).collect();
+            let r = rename_batch(HWND::default(), &plan, true);
+            let renamed = tree(&d);
+            let want = if folder_first {
+                ["p (1)\\", "p (1)\\p (3).txt=n1x.txt", "p (2).txt=n1y.txt"]
+            } else {
+                ["p (2).txt=n1y.txt", "p (3)\\", "p (3)\\p (1).txt=n1x.txt"]
+            };
+            assert_eq!(renamed, want, "folder first: {folder_first}, {r:?}");
+            assert!(r.why.is_none() && r.ops.len() == 3, "{r:?}");
+            // Each row's new path is where its item is now, the child's under its folder's new name.
+            assert!(r.done.iter().all(|(_, to)| Path::new(to).exists()), "{r:?}");
+            let mut log = Log::default();
+            log.record_all(r.ops);
+            let undo = ctrl_z(&mut log, false);
+            assert_eq!(tree(&d), base, "one undo, folder first: {folder_first}, {undo:?}");
+            assert!(undo.left.is_empty() && undo.done.len() == 3, "{undo:?}");
+            let redo = ctrl_z(&mut log, true);
+            assert_eq!(tree(&d), renamed, "redo: {redo:?}");
+            let again = ctrl_z(&mut log, false);
+            assert_eq!(tree(&d), base, "undo again: {again:?}");
+        }
+    }
+
+    #[test]
+    fn undo_of_many_renames_leaves_a_taken_name_and_a_swapped_item() {
+        let _l = SHELL.lock();
+        let _c = ComInit::sta();
+        let (_fx, d) = long_fixture("many");
+        let names: Vec<String> = (0..40).map(|i| format!("f{i:02}.txt")).collect();
+        for n in &names {
+            std::fs::write(d.join(n), n).unwrap();
+        }
+        let items: Vec<(String, bool)> = names.iter().map(|n| item_at(&p(&d, n), false)).collect();
+        let plan: Vec<(String, String)> = items.iter().map(|(p, _)| p.clone()).zip(rename_names(&items, "r", |_| HashSet::new())).collect();
+        let r = rename_batch(HWND::default(), &plan, true);
+        assert_eq!(r.ops.len(), 40, "{:?}", r.why);
+        let renamed = tree(&d);
+        // Meanwhile another file takes f05.txt's old name, and f12.txt (now "r (13).txt") is replaced by another file.
+        std::fs::write(d.join("f05.txt"), "theirs").unwrap();
+        let swapped = d.join("r (13).txt");
+        std::fs::remove_file(&swapped).unwrap();
+        std::fs::write(&swapped, "swapped").unwrap();
+        let mut log = Log::default();
+        log.record_all(r.ops);
+        let undo = ctrl_z(&mut log, false);
+        assert!(undo.done.len() == 38 && undo.left.is_empty(), "{undo:?}");
+        let mut want: Vec<String> = names.iter().filter(|n| !["f05.txt", "f12.txt"].contains(&n.as_str())).map(|n| format!("{n}={n}")).collect();
+        want.extend([s("f05.txt=theirs"), s("r (6).txt=f05.txt"), s("r (13).txt=swapped")]);
+        want.sort();
+        assert_eq!(tree(&d), want);
+        // Redo renames the 38 again; the two that stayed are not touched.
+        let redo = ctrl_z(&mut log, true);
+        assert_eq!(redo.done.len(), 38, "{redo:?}");
+        let mut want: Vec<String> = renamed.iter().filter(|l| !l.starts_with("r (13).txt=")).cloned().collect();
+        want.extend([s("f05.txt=theirs"), s("r (13).txt=swapped")]);
+        want.sort();
+        assert_eq!(tree(&d), want);
+    }
+
+    #[test]
+    fn a_batch_undo_never_renames_an_item_swapped_while_the_shell_runs() {
+        let _l = SHELL.lock();
+        let _c = ComInit::sta();
+        let (_fx, d) = long_fixture("batchswap");
+        let names: Vec<String> = (0..6).map(|i| format!("f{i}.txt")).collect();
+        for n in &names {
+            std::fs::write(d.join(n), n).unwrap();
+        }
+        let plan: Vec<(String, String)> = names.iter().enumerate().map(|(i, n)| (p(&d, n), format!("r ({}).txt", i + 1))).collect();
+        let mut log = Log::default();
+        log.record_all(rename_batch(HWND::default(), &plan, true).ops);
+        swap_before_perform(&p(&d, "r (4).txt"));
+        let undo = ctrl_z(&mut log, false);
+        // The shell cancels what follows a refused item in the same operation: that waits for the next Ctrl+Z.
+        assert_eq!(undo.done.len() + undo.left.len(), 5, "{undo:?}");
+        if !undo.left.is_empty() {
+            let again = ctrl_z(&mut log, false);
+            assert!(again.done.len() == undo.left.len() && again.left.is_empty(), "{again:?}");
+        }
+        let mut want: Vec<String> = names.iter().filter(|n| *n != "f3.txt").map(|n| format!("{n}={n}")).collect();
+        want.push(s("r (4).txt=theirs"));
+        assert_eq!(tree(&d), want);
+    }
+
+    #[test]
+    fn rename_batch_says_why_a_name_is_too_long_and_renames_in_a_deep_folder() {
+        use windows::Win32::Foundation::E_FAIL;
+        let _l = SHELL.lock();
+        let _c = ComInit::sta();
+        let (_fx, d) = long_fixture("toolong");
+        for n in ["a.txt", "b.txt"] {
+            std::fs::write(d.join(n), n).unwrap();
+        }
+        let long = "n".repeat(250);
+        let plan = [(p(&d, "a.txt"), format!("{long} (1).txt")), (p(&d, "b.txt"), format!("{long} (2).txt"))];
+        let r = rename_batch(HWND::default(), &plan, true);
+        assert_eq!(r.why.as_ref().map(|e| e.code()), Some(ERROR_FILENAME_EXCED_RANGE.to_hresult()), "{r:?}");
+        assert!(r.done.is_empty() && r.ops.is_empty(), "{r:?}");
+        let r = rename_batch(HWND::default(), &[(p(&d, "a.txt"), s("con.x (1).txt")), (p(&d, "b.txt"), s("con.x (2).txt"))], true);
+        assert_eq!(r.why.as_ref().map(|e| e.code()), Some(ERROR_INVALID_NAME.to_hresult()), "a device name: {r:?}");
+        assert_eq!(tree(&d), ["a.txt=a.txt", "b.txt=b.txt"]);
+        // A path over MAX_PATH: the shell renames it (reporting short and \\?\ forms), and undo puts back its real
+        // name.
+        let deep = d.join("x".repeat(100)).join("y".repeat(100));
+        std::fs::create_dir_all(&deep).unwrap();
+        let (old, new) = (deep.join("a long file name.txt"), deep.join("renamed (1).txt"));
+        std::fs::write(&old, "deep").unwrap();
+        let old_s = old.to_string_lossy().into_owned();
+        assert!(old_s.len() > 260);
+        let r = rename_batch(HWND::default(), &[(old_s.clone(), s("renamed (1).txt"))], true);
+        assert!(r.why.is_none(), "{r:?}");
+        assert_eq!(r.done, [(old_s, new.to_string_lossy().into_owned())]);
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "deep");
+        let back = reverse_with(HWND::default(), r.ops, true);
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "deep", "{back:?}");
+        // There too, an item swapped while the shell runs is never renamed.
+        let again = reverse_with(HWND::default(), back, true);
+        assert!(new.exists(), "{again:?}");
+        swap_before_perform(&new.to_string_lossy());
+        assert!(reverse_with(HWND::default(), again, true).is_empty());
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "theirs");
+        assert!(!old.exists());
+        // The user's cancel is no error, nor a failure the shell already showed in its own dialog.
+        assert!(why_not(Ok(()), false).is_none());
+        assert!(why_not(Err(COPYENGINE_E_USER_CANCELLED.into()), false).is_none());
+        assert!(why_not(Err(ERROR_CANCELLED.to_hresult().into()), false).is_none());
+        assert!(why_not(Err(E_FAIL.into()), true).is_none());
+        assert_eq!(why_not(Err(E_FAIL.into()), false).map(|e| e.code()), Some(E_FAIL));
     }
 
     #[test]

@@ -6,6 +6,26 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 
 ## Unreleased
 
+- This PC shows each drive's free space as Explorer does: under the name a bar of the used part (red when less than
+  10 % is free) and "120 GB free of 465 GB". A folder with no remembered view opens This PC in Tiles, grouped as
+  Devices and drives, Network locations and Folders, and Network in Tiles grouped by category. The folders Windows 11
+  hides in This PC (Documents, Music...) are no longer listed there. Network finds the devices Explorer finds: they
+  are collected while the window keeps answering, the status bar says it is searching, and F5 searches again.
+- The search box finds text inside files: in a folder the Windows Search index covers, plain words match contents as
+  well as names (names are listed first, contents follow), and `content:word` always looks inside. Outside the index
+  `content:` reads text files (UTF-8, UTF-16 or the system code page such as Windows-1252, up to 16 MB, never a cloud
+  file that is not on the PC). A third check box in Folder options > Search, "Always search file names and contents",
+  makes plain words do that outside the index too.
+- `*` and `?` work in a search (`*.pdf`, `repo*`, `??.txt`; the pattern must fit the whole name), and so do `OR`,
+  `AND`, `NOT` and `-word`, also on filters (`-ext:pdf`). A name hidden by "Hide extensions" is matched by its full
+  file name too, so `report.pdf` finds `report`.
+- F2 with several items selected renames them all: type one name and every item gets it with (1), (2) and so on,
+  each keeping its own extension, and one Ctrl+Z puts every name back, also for a folder renamed with a file inside
+  it, in one quick operation for thousands of items. A name already taken is skipped, so nothing is replaced. A name
+  too long is refused with a message. Tab in that edit opens the next row's edit for that row alone.
+- Right-click any row of the sidebar, including drives, This PC and Network, for the shell's own menu (Properties,
+  Eject, Map network drive...), under Open, Open in new tab and Open in new window.
+
 ## 1.0.0 - 2026-11-14
 
 The first stable release of the 1.x line. Changes since 1.0.0-rc.2. `docs/EXPLORER-PARITY.md` says which behaviours

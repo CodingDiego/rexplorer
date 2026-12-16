@@ -180,6 +180,16 @@ pub(crate) fn rename_stem(e: &ShellItem) -> Option<usize> {
     stem_len(&name_cell(e).0, &e.file_name())
 }
 
+/// The extension of `e` when its Name cell shows it (a file, extensions shown), else empty.
+pub(crate) fn shown_ext(e: &ShellItem) -> String {
+    if named_folder(e) {
+        return String::new();
+    }
+    let file = e.file_name();
+    let ext = &file[strip_ext(&file).len()..];
+    if name_cell(e).0.ends_with(ext) { ext.to_string() } else { String::new() }
+}
+
 /// UTF-16 length of `shown` before the extension of `file` (its file name), when `shown` ends with it: rename
 /// selects only that, as Explorer does.
 pub(crate) fn stem_len(shown: &str, file: &str) -> Option<usize> {
@@ -328,6 +338,9 @@ fn shell_text(e: &ShellItem, column: Option<u32>) -> String {
 /// borrow of the listing held: the shell calls may pump messages, and a reload, a search batch or a tab change may
 /// replace or drop the listing meanwhile. The text is kept only when the row still holds that item.
 pub(crate) unsafe fn row_text(app: *mut App, i: usize, sub: usize) -> String {
+    if let Some(t) = crate::places::tile_text(app, i, sub) {
+        return t;
+    }
     let (item, folder, column) = match source(app) {
         Some(Source::Shell(l)) => {
             let (Some(e), Some(cell)) = (l.items.get(i), cell_of(l, i, sub)) else { return String::new() };
@@ -666,6 +679,7 @@ pub(crate) unsafe fn start_search(app: *mut App, t: usize, needle: &str, push: b
     if query.is_empty() {
         return;
     }
+    let query = query.with_deep((*app).profile.search_contents);
     let (root, root_parsing, root_editing, root_crumbs) = match &tab.source {
         Some(Source::Shell(l)) => (l.folder.pidl.clone(), l.folder.parsing_name.clone(), l.folder.editing_name.clone(), tab.crumbs.clone()),
         Some(Source::Search(s)) => (s.root.clone(), s.root_parsing.clone(), s.root_editing.clone(), s.root_crumbs.clone()),
@@ -733,26 +747,69 @@ pub(crate) unsafe fn start_search(app: *mut App, t: usize, needle: &str, push: b
             }
             post(rows_of(hits), false)
         };
-        let indexed = drive.is_some_and(|d| usn_search(&usn_cache, d, &query, &cancel, &mut sink).is_ok());
-        if !indexed {
-            // When the Windows Search index covers the folder, it answers, and only the folders its rules leave out
-            // below (AppData in a profile) are walked. Archives are walked into, which the index does not do. Any
-            // failure walks the whole folder, as without the index; what the index gave is not listed twice.
-            let mut found = HashSet::new();
-            let index = (ui::is_fs_path(&root_path) && !scope.archives).then(wsearch::Index::open).and_then(|r| r.ok()).filter(|ix| ix.covers(&root_path));
-            let left_out = index.and_then(|ix| {
-                ix.query(&root_path, &query, &cancel, &mut |paths| sink(index_hits(paths, &mut found))).and_then(|()| ix.excluded_below(&root_path)).ok()
-            });
-            let roots = match left_out {
-                Some(dirs) => dirs.iter().filter_map(|d| ShellFolder::parse(d).ok()).map(|f| f.pidl).collect(),
-                None => vec![root],
-            };
-            for r in &roots {
-                let _ = search::walk(r, &query, scope, &cancel, &mut |hits| sink(new_hits(hits, &found)));
+        // The drive's own index knows names only: a `content:` term goes elsewhere, and plain words are never read
+        // there (the Windows index and the walk look in contents).
+        let names_only = query.clone().with_deep(false);
+        let (mut found, track) = (HashSet::new(), wsearch::contents_pass_useful(&query));
+        let indexed = drive.is_some_and(|d| {
+            !query.has_content()
+                && usn_search(&usn_cache, d, &names_only, &cancel, &mut |hits| {
+                    // Only a contents question after this one needs to know what was listed.
+                    if track {
+                        found.extend(hits.iter().map(|h| h.item.parsing_name().to_lowercase()));
+                    }
+                    sink(hits)
+                })
+                .is_ok()
+        });
+        let index = ui::is_fs_path(&root_path).then(wsearch::Index::open).and_then(|r| r.ok()).filter(|ix| ix.covers(&root_path));
+        let walk = match &index {
+            Some(ix) => {
+                let mut ask = |pass| ix.query(&root_path, &query, pass, &cancel, &mut |paths| sink(index_hits(paths, &mut found)));
+                index_part(&query, indexed, scope.archives, &mut ask, &|| ix.excluded_below(&root_path), &cancel)
             }
+            None if indexed || cancel.load(Ordering::Relaxed) => Walk::Folders(Vec::new()),
+            None => Walk::Root,
+        };
+        let roots = match walk {
+            Walk::Root => vec![root],
+            Walk::Folders(dirs) => dirs.iter().filter_map(|d| ShellFolder::parse(d).ok()).map(|f| f.pidl).collect(),
+        };
+        for r in &roots {
+            let _ = search::walk(r, &query, scope, &cancel, &mut |hits| sink(new_hits(hits, &found)));
         }
         post(Vec::new(), true);
     });
+}
+
+/// What a search walks after the indexes: its whole folder, or only these folders (none at all when the indexes
+/// answered for everything).
+#[derive(Clone, Debug, PartialEq)]
+enum Walk {
+    Root,
+    Folders(Vec<String>),
+}
+
+/// The Windows Search index's part of a search of a folder it covers, `indexed` when the drive's own index already gave
+/// the names. `ask` puts one question to it (Err: it could not answer), `left_out` names the folders below that its
+/// rules leave out (AppData in a profile). Names come first, then a second question adds the files whose contents hold
+/// the words. Archives are walked into, which the index does not do. A failed names question walks the whole folder,
+/// as without the index; so does a failed contents question when `content:` asked it (a plain word keeps the names it
+/// has). Otherwise only the left-out folders are walked. Once `cancel` is set (the result limit, or a newer search)
+/// nothing more is asked or walked.
+fn index_part(query: &Query, indexed: bool, archives: bool, ask: &mut dyn FnMut(wsearch::Pass) -> Result<()>, left_out: &dyn Fn() -> Result<Vec<String>>, cancel: &AtomicBool) -> Walk {
+    let stopped = || cancel.load(Ordering::Relaxed);
+    let served = indexed || stopped() || !archives && (!wsearch::names_pass_useful(query) || ask(wsearch::Pass::Names).is_ok());
+    let contents = stopped() || !wsearch::contents_pass_useful(query) || ask(wsearch::Pass::Contents).is_ok();
+    if stopped() {
+        Walk::Folders(Vec::new())
+    } else if !served || !contents && query.has_content() {
+        Walk::Root
+    } else if indexed {
+        Walk::Folders(Vec::new())
+    } else {
+        left_out().map_or(Walk::Root, Walk::Folders)
+    }
 }
 
 /// Index paths not seen yet, as hits; `found` remembers them so the walk does not list them again.
@@ -1366,5 +1423,46 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(from_index.len(), 1);
         assert_eq!(walked, [dir.join("needle-b.txt").display().to_string()], "the walk adds only what the index lacked");
+    }
+
+    #[test]
+    fn search_asks_nothing_more_once_the_limit_is_reached() {
+        use wsearch::Pass::{Contents, Names};
+        let fail = || Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
+        // Runs the index part with an index that answers `names` and `contents` (after setting the limit on `limit_at`).
+        let run = |text: &str, indexed: bool, archives: bool, names: Result<()>, contents: Result<()>, limit_at: Option<wsearch::Pass>| {
+            let cancel = AtomicBool::new(false);
+            let (mut asked, walked_left_out) = (Vec::new(), std::cell::Cell::new(false));
+            let mut ask = |pass| {
+                asked.push(pass);
+                if limit_at == Some(pass) {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                if pass == Names { names.clone() } else { contents.clone() }
+            };
+            let left_out = || {
+                walked_left_out.set(true);
+                Ok(vec![r"C:\p\AppData".to_string()])
+            };
+            let walk = index_part(&Query::parse(text), indexed, archives, &mut ask, &left_out, &cancel);
+            (asked, walk, walked_left_out.get())
+        };
+        let appdata = Walk::Folders(vec![r"C:\p\AppData".into()]);
+        // The limit reached by the names: no contents question, no left-out folders, no walk.
+        assert_eq!(run("the", false, false, Ok(()), Ok(()), Some(Names)), (vec![Names], Walk::Folders(vec![]), false));
+        // ... nor after a failed names question, which would otherwise walk everything.
+        assert_eq!(run("the", false, false, fail(), Ok(()), Some(Names)), (vec![Names], Walk::Folders(vec![]), false));
+        // Reached by the contents: no walk of the left-out folders.
+        assert_eq!(run("the", false, false, Ok(()), Ok(()), Some(Contents)), (vec![Names, Contents], Walk::Folders(vec![]), false));
+        // Reached by the drive's own index before the Windows index was asked.
+        assert_eq!(run("the", true, false, Ok(()), Ok(()), None).0, [Contents]);
+        // Not reached: as before.
+        assert_eq!(run("the", false, false, Ok(()), Ok(()), None), (vec![Names, Contents], appdata.clone(), true));
+        assert_eq!(run("the", false, false, fail(), Ok(()), None).1, Walk::Root, "a failed names question walks everything");
+        assert_eq!(run("the", false, false, Ok(()), fail(), None).1, appdata, "a plain word keeps the names it has");
+        assert_eq!(run("content:the", false, false, Ok(()), fail(), None), (vec![Contents], Walk::Root, false), "content: walks");
+        assert_eq!(run("the", false, true, Ok(()), Ok(()), None), (vec![Contents], Walk::Root, false), "archives are walked into");
+        assert_eq!(run("the", true, false, Ok(()), Ok(()), None).1, Walk::Folders(vec![]), "the drive's index walked nothing");
+        assert_eq!(run("*.txt", false, false, Ok(()), Ok(()), None).0, [Names], "a wildcard is for names only");
     }
 }

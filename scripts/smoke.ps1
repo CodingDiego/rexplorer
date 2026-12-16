@@ -196,6 +196,62 @@ public static class W {
     }, IntPtr.Zero);
     return found;
   }
+  // Like FindOfProcess, only a visible window (a popup menu's #32768 stays around hidden after it closes).
+  public static IntPtr VisibleOfProcess(uint pid, string cls) {
+    IntPtr found = IntPtr.Zero;
+    EnumWindows((h, l) => {
+      uint p; GetWindowThreadProcessId(h, out p);
+      var sb = new StringBuilder(64); GetClassName(h, sb, 64);
+      if (p == pid && sb.ToString() == cls && IsWindowVisible(h)) { found = h; return false; }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
+  [DllImport("kernel32.dll", EntryPoint="WriteProcessMemory")] static extern bool WriteBytes(IntPtr p, IntPtr a, byte[] buf, UIntPtr n, out UIntPtr done);
+  [DllImport("kernel32.dll", EntryPoint="ReadProcessMemory")] static extern bool ReadBytes(IntPtr p, IntPtr a, byte[] buf, UIntPtr n, out UIntPtr done);
+  // Sends list message `msg` for row `i` with an LVITEMW built in the list's own process (x64 layout: mask, iItem,
+  // iSubItem, state at 12, stateMask at 16, pszText at 24 pointing at a 520-character buffer after the 88-byte item,
+  // cchTextMax at 32); returns the text the list wrote to that buffer.
+  static string ItemCall(IntPtr list, uint msg, int i, int state, int mask) {
+    uint pid; GetWindowThreadProcessId(list, out pid);
+    IntPtr p = OpenProcess(0x0008 | 0x0010 | 0x0020, false, pid);
+    IntPtr mem = VirtualAllocEx(p, IntPtr.Zero, (UIntPtr)(88 + 1040), 0x3000, 0x04);
+    var b = new byte[88 + 1040]; UIntPtr n;
+    BitConverter.GetBytes(1).CopyTo(b, 0);  // LVIF_TEXT
+    BitConverter.GetBytes(i).CopyTo(b, 4);
+    BitConverter.GetBytes(state).CopyTo(b, 12);
+    BitConverter.GetBytes(mask).CopyTo(b, 16);
+    BitConverter.GetBytes((long)mem + 88).CopyTo(b, 24);
+    BitConverter.GetBytes(520).CopyTo(b, 32);
+    WriteBytes(p, mem, b, (UIntPtr)b.Length, out n);
+    SendMessage(list, msg, (IntPtr)i, mem);
+    ReadBytes(p, mem, b, (UIntPtr)b.Length, out n);
+    VirtualFreeEx(p, mem, UIntPtr.Zero, 0x8000); CloseHandle(p);
+    string s = Encoding.Unicode.GetString(b, 88, 1040); int z = s.IndexOf('\0');
+    return z < 0 ? s : s.Substring(0, z);
+  }
+  // Row i's Name (LVM_GETITEMTEXTW).
+  public static string ItemText(IntPtr list, int i) { return ItemCall(list, 0x1073, i, 0, 0); }
+  // LVM_SETITEMSTATE: row i (-1 every row) takes `state` in the bits of `mask` (LVIS_FOCUSED 1, LVIS_SELECTED 2).
+  public static void SetItemState(IntPtr list, int i, int state, int mask) { ItemCall(list, 0x102B, i, state, mask); }
+  [DllImport("user32.dll")] static extern int GetMenuItemCount(IntPtr m);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetMenuString(IntPtr m, uint item, StringBuilder s, int n, uint flags);
+  [DllImport("user32.dll")] static extern uint GetMenuState(IntPtr m, uint item, uint flags);
+  // The entries of popup menu window `menu` (#32768), read from its HMENU (MN_GETHMENU): "-" for a separator, else
+  // the text without & and accelerator; "*" before the highlighted one.
+  public static string[] MenuEntries(IntPtr menu) {
+    IntPtr m = SendMessage(menu, 0x1E1, IntPtr.Zero, IntPtr.Zero);
+    var r = new List<string>();
+    int n = GetMenuItemCount(m);
+    for (int i = 0; i < n; i++) {
+      uint st = GetMenuState(m, (uint)i, 0x400);
+      var sb = new StringBuilder(256); GetMenuString(m, (uint)i, sb, 256, 0x400);
+      // MF_SEPARATOR (0x800) only off a submenu, whose high byte is its item count; MF_HILITE 0x80.
+      bool sep = (st & 0x10) == 0 && (st & 0x800) != 0;
+      r.Add(((st & 0x80) != 0 ? "*" : "") + (sep ? "-" : sb.ToString().Split('\t')[0].Replace("&", "")));
+    }
+    return r.ToArray();
+  }
 }
 '@
 
@@ -829,7 +885,8 @@ Run-Check 'pin' {
     $how = Send-Command 40
     $pinned = Wait-Until { (Get-QuickAccess) -contains $dir } 4000
     if (-not $pinned) { return @('FAIL', "Ctrl+D ($how): $dir not in Quick Access") }
-    # Unpin through the sidebar: right-click the folder's Favorites row, pick the popup's only entry.
+    # Unpin through the sidebar: right-click the folder's Favorites row; Down four times (the separators are skipped) lands on its own entry
+    # after Open, Open in new tab and Open in new window.
     $sb = Get-Sidebar
     $i = Find-Row $sb $dir 4000
     if ($i -lt 0) { return @('FAIL', "Ctrl+D ($how) pinned it, but no sidebar row for it after 4 s") }
@@ -837,7 +894,7 @@ Run-Check 'pin' {
     $script:menu = [IntPtr]::Zero
     $null = Wait-Until { $script:menu = [W]::FindOfProcess([uint32]$script:cur.Id, '#32768'); $script:menu -ne [IntPtr]::Zero } 2000
     if ($script:menu -eq [IntPtr]::Zero) { return @('FAIL', "pinned; right-click on row $i showed no popup menu") }
-    $null = [W]::PostMessage($script:menu, 0x100, [IntPtr]0x28, [IntPtr]::Zero)
+    foreach ($k in 1..4) { $null = [W]::PostMessage($script:menu, 0x100, [IntPtr]0x28, [IntPtr]::Zero) }
     $null = [W]::PostMessage($script:menu, 0x100, [IntPtr]0x0D, [IntPtr]::Zero)
     $gone = Wait-Until { -not ((Get-QuickAccess) -contains $dir) } 4000
     $d = "Ctrl+D ($how) pinned $dir (in Quick Access, sidebar row $i); its Unpin from Home removed it=$gone"
@@ -992,13 +1049,150 @@ Run-Check 'remove-bookmark' {
     $script:menu = [IntPtr]::Zero
     $null = Wait-Until { $script:menu = [W]::FindOfProcess([uint32]$script:cur.Id, '#32768'); $script:menu -ne [IntPtr]::Zero } 2000
     if ($script:menu -eq [IntPtr]::Zero) { return @('FAIL', "right-click on row $i showed no popup menu") }
-    $null = [W]::PostMessage($script:menu, 0x100, [IntPtr]0x28, [IntPtr]::Zero)
+    foreach ($k in 1..4) { $null = [W]::PostMessage($script:menu, 0x100, [IntPtr]0x28, [IntPtr]::Zero) }
     $null = [W]::PostMessage($script:menu, 0x100, [IntPtr]0x0D, [IntPtr]::Zero)
     $rowGone = Wait-Until { (Get-RowTargets $sb) -notcontains $dir } 3000
     $lineGone = -not (Select-String -Path $ini -Pattern '^bookmark\.Repo=' -Quiet)
     $d = "bookmark row $i; Remove bookmark -> row gone=$rowGone, settings.ini line gone=$lineGone"
     if ($rowGone -and $lineGone) { @('PASS', $d) } else { @('FAIL', $d) }
   } finally { Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# The list's Name texts, and the selected rows' indices (LVM_GETNEXTITEM, LVNI_SELECTED).
+function Get-RowNames($list) { $n = [int][W]::SendMessage($list, 0x1004, [IntPtr]::Zero, [IntPtr]::Zero); , @(for ($i = 0; $i -lt $n; $i++) { [W]::ItemText($list, $i) }) }
+function Get-SelectedRows($list) { $out = @(); $i = -1; while (($i = [int][W]::SendMessage($list, 0x100C, [IntPtr]$i, [IntPtr]2)) -ge 0) { $out += $i }; , $out }
+# Selects exactly the rows named in $names, the focus on the one named $focus.
+function Select-Rows($list, $names, $focus) {
+  [W]::SetItemState($list, -1, 0, 3)
+  $rows = Get-RowNames $list
+  for ($i = 0; $i -lt $rows.Count; $i++) { if ($names -contains $rows[$i]) { [W]::SetItemState($list, $i, $(if ($rows[$i] -eq $focus) { 3 } else { 2 }), 3) } }
+}
+# F2 (CMD_RENAME) on the focused row, $text into its label edit (WM_SETTEXT) and $key posted to it (Enter 0x0D,
+# Esc 0x1B, Tab 0x09; none: left open); the edit, or zero when none opened within 3 s.
+function Rename-Focused($list, $text, $key) {
+  $null = Send-Command 45
+  $script:edit = [IntPtr]::Zero
+  $null = Wait-Until { $script:edit = [W]::SendMessage($list, 0x1018, [IntPtr]::Zero, [IntPtr]::Zero); $script:edit -ne [IntPtr]::Zero } 3000
+  if ($script:edit -ne [IntPtr]::Zero -and $null -ne $text) { $null = [W]::SendText($script:edit, 0x0C, [IntPtr]::Zero, $text) }
+  if ($script:edit -ne [IntPtr]::Zero -and $key) { $null = [W]::PostMessage($script:edit, 0x100, [IntPtr]$key, [IntPtr]::Zero) }
+  $script:edit
+}
+# Name -> content of every file in $dir (one renamed away while it is read is left out: the callers wait and retry).
+function Get-Contents($dir) { $h = @{}; foreach ($f in Get-ChildItem -LiteralPath $dir -File -Force) { try { $h[$f.Name] = [IO.File]::ReadAllText($f.FullName) } catch {} }; $h }
+function Show-Contents($h) { (@($h.Keys | Sort-Object | ForEach-Object { if ($_ -eq $h[$_]) { $_ } else { "$_<$($h[$_])>" } }) -join ', ') }
+function Test-Contents($h, $want) { $h.Count -eq $want.Count -and @($want.Keys | Where-Object { $h[$_] -cne $want[$_] }).Count -eq 0 }
+
+Run-Check 'multi-rename' {
+  # Seven files, each holding its own name. Four are selected and renamed through the label edit of b.jpg: each takes
+  # 'new (n)' and keeps its extension, b.jpg first, then the others in list order; 'new (2).txt' is not selected,
+  # so its number is skipped and it keeps its content. One Ctrl+Z puts all four names back. Then '..\x.jpg' typed the
+  # same way gets the shell's refusal for the edited file alone, and nothing moves, here or in the parent folder.
+  $root = Join-Path $env:TEMP "rexplorer-smoke-rename-$PID"
+  $dir = Join-Path $root 'files'
+  Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue
+  New-Item -ItemType Directory -Path $dir -Force | Out-Null
+  $files = 'a.txt', 'b.jpg', 'c.md', 'd.log', 'e.csv', 'f.ini', 'new (2).txt'
+  foreach ($f in $files) { [IO.File]::WriteAllText((Join-Path $dir $f), $f) }
+  $before = @{}; foreach ($f in $files) { $before[$f] = $f }
+  $want = @{ 'new (1).jpg' = 'b.jpg'; 'new (3).txt' = 'a.txt'; 'new (4).md' = 'c.md'; 'new (5).log' = 'd.log'; 'e.csv' = 'e.csv'; 'f.ini' = 'f.ini'; 'new (2).txt' = 'new (2).txt' }
+  try {
+    if (-not (Launch-Fresh $dir)) { return @('FAIL', 'no main window within 5 s') }
+    $list = Get-List $script:main
+    if (-not (Wait-Until { (Get-Count $script:main) -eq $files.Count } 4000)) { return @('FAIL', "count=$(Get-Count $script:main), want $($files.Count)") }
+    Select-Rows $list @('a.txt', 'b.jpg', 'c.md', 'd.log') 'b.jpg'
+    $sel = (Get-SelectedRows $list).Count
+    # The edited file's own extension typed back, as a user keeps it.
+    if ((Rename-Focused $list 'new.jpg' 0x0D) -eq [IntPtr]::Zero) { return @('FAIL', "F2 with $sel rows selected opened no label edit") }
+    $renamed = Wait-Until { Test-Contents (Get-Contents $dir) $want } 5000
+    $after = Get-Contents $dir
+    if (-not $renamed) { return @('FAIL', "$sel selected, typed 'new.jpg' on b.jpg + Enter: files now $(Show-Contents $after)") }
+    # The rows show the new names (after the refresh) and the four stay selected.
+    $newNames = 'new (1).jpg', 'new (3).txt', 'new (4).md', 'new (5).log'
+    $rows = Wait-Until { $r = Get-RowNames $list; $s = @(Get-SelectedRows $list | ForEach-Object { $r[$_] }); $s.Count -eq 4 -and @($newNames | Where-Object { $s -notcontains $_ }).Count -eq 0 } 3000
+    $null = Send-Command 63
+    $undone = Wait-Until { Test-Contents (Get-Contents $dir) $before } 5000
+    $d = "$sel selected, 'new.jpg' + Enter -> $(Show-Contents $after); rows show and keep selected the new names=$rows; one Ctrl+Z -> $(Show-Contents (Get-Contents $dir))"
+    if (-not ($rows -and $undone)) { return @('FAIL', $d) }
+    $null = Wait-Until { (Get-RowNames $list) -contains 'b.jpg' } 3000
+    Select-Rows $list @('a.txt', 'b.jpg', 'c.md', 'd.log') 'b.jpg'
+    $null = Rename-Focused $list '..\x.jpg' 0x0D
+    # The refusal is a task dialog of this process: TDM_CLICK_BUTTON IDOK closes it.
+    $script:dlg = [IntPtr]::Zero
+    $refused = Wait-Until { $script:dlg = [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32770'); $script:dlg -ne [IntPtr]::Zero } 5000
+    if ($refused) { $null = [W]::PostMessage($script:dlg, 0x466, [IntPtr]1, [IntPtr]::Zero); $null = Wait-Until { [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32770') -eq [IntPtr]::Zero } 3000 }
+    Start-Sleep -Milliseconds 500
+    $kept = Test-Contents (Get-Contents $dir) $before
+    $parent = @(Get-ChildItem -LiteralPath $root -Force | ForEach-Object Name)
+    $d += "; '..\x.jpg' + Enter -> refusal dialog=$refused, files $(Show-Contents (Get-Contents $dir)), parent holds $($parent -join ', ')"
+    if (-not ($kept -and $refused -and $parent.Count -eq 1)) { return @('FAIL', $d) }
+    # Tab commits the four, and the next row's edit it opens is for that row alone, though comctl32 narrows the
+    # selection only after it opened: the second name typed there goes to one file.
+    Select-Rows $list @('a.txt', 'b.jpg', 'c.md', 'd.log') 'b.jpg'
+    $first = Rename-Focused $list 'tab.jpg' 0x09
+    $script:next = [IntPtr]::Zero
+    $opened = Wait-Until { $script:next = [W]::SendMessage($list, 0x1018, [IntPtr]::Zero, [IntPtr]::Zero); $script:next -ne [IntPtr]::Zero -and $script:next -ne $first } 5000
+    if ($opened) { $null = [W]::SendText($script:next, 0x0C, [IntPtr]::Zero, 'second.md'); $null = [W]::PostMessage($script:next, 0x100, [IntPtr]0x0D, [IntPtr]::Zero) }
+    $one = Wait-Until { $c = Get-Contents $dir; @($c.Keys -like 'second*').Count -ge 1 } 5000
+    Start-Sleep -Milliseconds 1000
+    $c = Get-Contents $dir
+    $tabbed = @($c.Keys -like 'tab (*').Count
+    $d += "; 4 selected, 'tab.jpg' + Tab, next edit opened=$opened, 'second.md' + Enter -> $(Show-Contents $c)"
+    if ($one -and @($c.Keys -like 'second*').Count -eq 1 -and $tabbed -eq 3 -and $c.Count -eq $files.Count) { @('PASS', $d) } else { @('FAIL', $d) }
+  } finally { Remove-Fresh; Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# The process's popup menu once it shows (a visible #32768), or zero after $ms; and Esc to close it.
+function Wait-Menu($ms) { $script:menu = [IntPtr]::Zero; $null = Wait-Until { $script:menu = [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32768'); $script:menu -ne [IntPtr]::Zero } $ms; $script:menu }
+function Close-Menu { $null = [W]::PostMessage($script:menu, 0x100, [IntPtr]0x1B, [IntPtr]::Zero); $null = Wait-Until { [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32768') -eq [IntPtr]::Zero } 2000 }
+
+Run-Check 'sidebar-menu' {
+  # A right-click on the C: and This PC rows: Open, Open in new tab and Open in new window first, then the shell's
+  # own menu for the item (read from the HMENU, in the shell's language) without its Open, and with its Properties.
+  # Open in new tab on C: adds a background tab there.
+  $pc = '::{20D04FE0-3AEA-1069-A2D8-08002B30309D}'
+  $sh = New-Object -ComObject Shell.Application
+  try {
+    if (-not (Launch-Fresh 'C:\Windows')) { return @('FAIL', 'no main window within 5 s') }
+    $sb = Get-Sidebar
+    $seen = @()
+    foreach ($t in 'C:\', $pc) {
+      $i = Find-Row $sb $t 5000
+      if ($i -lt 0) { return @('FAIL', "no sidebar row for $t") }
+      $null = Click-Row $sb $i -Right
+      if ((Wait-Menu 5000) -eq [IntPtr]::Zero) { return @('FAIL', "right-click on the $t row showed no popup menu") }
+      $e = @([W]::MenuEntries($script:menu))
+      Close-Menu
+      # The shell's verbs for the item as Explorer names them: Open first, Properties last.
+      $verbs = @($sh.NameSpace($(if ($t -eq $pc) { 'shell:MyComputerFolder' } else { $t })).Self.Verbs() | ForEach-Object { $_.Name.Replace('&', '') } | Where-Object { $_ })
+      $shell = @($e | Select-Object -Skip 4 | Where-Object { $_ -ne '-' } | ForEach-Object { $_.TrimStart('*') })
+      $ours = ($e[0..3] -join '|') -eq 'Open|Open in new tab|Open in new window|-'
+      $ok = $ours -and $shell.Count -gt 0 -and $shell -notcontains $verbs[0] -and $shell -contains $verbs[-1]
+      $seen += "$t [$($e -join ' | ')] ours first=$ours, shell Open '$($verbs[0])' absent=$($shell -notcontains $verbs[0]), Properties '$($verbs[-1])' present=$($shell -contains $verbs[-1])"
+      if (-not $ok) { return @('FAIL', ($seen -join '; ')) }
+    }
+    # Open in new tab: the second entry, highlighted before Enter; the window stays on C:\Windows until Ctrl+Tab.
+    $orig = Get-Title $script:main
+    $want = $sh.NameSpace('C:\').Self.Name
+    $i = Find-Row $sb 'C:\' 1000
+    $null = Click-Row $sb $i -Right
+    if ((Wait-Menu 5000) -eq [IntPtr]::Zero) { return @('FAIL', 'second right-click on the C:\ row showed no popup menu') }
+    # Down until it is highlighted, one key at a time (a key posted as the menu opens can be lost).
+    $script:hl = ''
+    foreach ($k in 1..4) {
+      if ($script:hl -eq '*Open in new tab') { break }
+      $was = $script:hl
+      $null = [W]::PostMessage($script:menu, 0x100, [IntPtr]0x28, [IntPtr]::Zero)
+      $null = Wait-Until { $script:hl = (@([W]::MenuEntries($script:menu)) -like '[*]*') -join ','; $script:hl -ne $was } 1000
+    }
+    if ($script:hl -ne '*Open in new tab') { Close-Menu; return @('FAIL', "Down keys highlighted '$($script:hl)', not Open in new tab") }
+    $null = [W]::PostMessage($script:menu, 0x100, [IntPtr]0x0D, [IntPtr]::Zero)
+    Start-Sleep -Milliseconds 800
+    $stayed = (Get-Title $script:main) -eq $orig
+    $null = Send-Command 12
+    $tab = Wait-Until { (Get-Title $script:main) -eq "$want - rexplorer" } 3000
+    $d = "$($seen -join '; '); Open in new tab: stayed on '$orig'=$stayed, Ctrl+Tab -> '$(Get-Title $script:main)' (want '$want')=$tab"
+    if ($stayed -and $tab) { @('PASS', $d) } else { @('FAIL', $d) }
+  } finally { Remove-Fresh }
 }
 
 Run-Check 'share' {
@@ -1310,6 +1504,22 @@ public static class Msaa {
   static int Role(IAccessible a, object id) { try { return Convert.ToInt32(a.get_accRole(id)); } catch { return 0; } }
   // Roles a user acts on: buttons, menu buttons, check and radio boxes, combo, list / tab / tree items, text, menu items.
   static readonly HashSet<int> Interactive = new HashSet<int> { 43, 57, 56, 44, 45, 46, 34, 37, 36, 42, 12, 25 };
+  // "name | description | value" of each child of the window's own object (a list's rows).
+  public static List<string> Rows(IntPtr h) {
+    var rows = new List<string>();
+    Guid g = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71"); object o;
+    if (AccessibleObjectFromWindow(h, 0xFFFFFFFC, ref g, out o) != 0 || o == null) return rows;
+    var a = (IAccessible)o;
+    int n = 0; try { n = a.accChildCount; } catch {}
+    var kids = new object[Math.Min(n, 500)]; int got; AccessibleChildren(a, 0, kids.Length, kids, out got);
+    for (int i = 0; i < got; i++) {
+      var ka = kids[i] as IAccessible; object id = ka != null ? (object)0 : kids[i]; var owner = ka ?? a;
+      string d = ""; try { d = owner.get_accDescription(id) ?? ""; } catch {}
+      string v = ""; try { v = owner.get_accValue(id) ?? ""; } catch {}
+      rows.Add(Name(owner, id) + " | " + d + " | " + v);
+    }
+    return rows;
+  }
   // "<what> role=<n>" for the window's own object and each visible child that is focusable or interactive and has no name.
   public static List<string> Unnamed(IntPtr h) {
     var bad = new List<string>();
@@ -1417,6 +1627,48 @@ Run-Check 'fit' {
     }
     if ($bad.Count) { return @('FAIL', ($bad -join '; ')) }
     @('PASS', ('at Text size 225 % inside the work area: ' + ($seen -join ', ')))
+  } finally { Remove-Fresh }
+}
+
+# This PC as Explorer shows it: Tiles in groups, the drives and no user folders, and the free space of C: in the
+# accessible text of its row, within 1 GB of what the system says.
+function ConvertFrom-Size($n, $unit) { [double]($n -replace ',', '.') * [Math]::Pow(1024, @('B', 'KB', 'MB', 'GB', 'TB').IndexOf($unit)) }
+Run-Check 'this-pc' {
+  try {
+    if (-not (Launch-Fresh 'shell:MyComputerFolder')) { return @('FAIL', 'no main window within 5 s') }
+    $list = Get-List $script:main
+    $null = Wait-Until { (Get-Count $script:main) -ge 1 } 5000
+    $view = [int][W]::SendMessage($list, 0x108F, [IntPtr]::Zero, [IntPtr]::Zero)  # LVM_GETVIEW: 4 is tiles
+    $groups = [int][W]::SendMessage($list, 0x1098, [IntPtr]::Zero, [IntPtr]::Zero)  # LVM_GETGROUPCOUNT
+    $names = Get-RowNames $list
+    $c = @($names | Where-Object { $_ -match '\(C:\)' })
+    $user = @($names | Where-Object { $_ -match '^(Documents|Music|Pictures|Videos|Downloads|Desktop|3D Objects)$' })
+    $drive = [IO.DriveInfo]'C'
+    $re = '([\d.,]+)\s*(B|KB|MB|GB|TB)\s+free of\s+([\d.,]+)\s*(B|KB|MB|GB|TB)'
+    $row = ''
+    $null = Wait-Until { $script:row = @([Msaa]::Rows($list) | Where-Object { $_ -match '\(C:\)' -and $_ -match $re })[0]; [bool]$script:row } 6000
+    $text = [string]$script:row
+    $d = "view=$view groups=$groups rows=$($names.Count) C: rows=$($c.Count) user folders=$($user.Count); C: reads '$text'"
+    if (-not $text -or $text -notmatch $re) { return @('FAIL', $d) }
+    $free = ConvertFrom-Size $Matches[1] $Matches[2]; $total = ConvertFrom-Size $Matches[3] $Matches[4]
+    $d += "; free $([Math]::Round($free / 1GB, 1)) GB vs $([Math]::Round($drive.TotalFreeSpace / 1GB, 1)) GB, total $([Math]::Round($total / 1GB, 1)) GB vs $([Math]::Round($drive.TotalSize / 1GB, 1)) GB"
+    if ($view -eq 4 -and $groups -ge 1 -and $text -notmatch ':\s*;' -and $c.Count -eq 1 -and $user.Count -eq 0 -and [Math]::Abs($free - $drive.TotalFreeSpace) -lt 1GB -and [Math]::Abs($total - $drive.TotalSize) -lt 1GB) { @('PASS', $d) } else { @('FAIL', $d) }
+  } finally { Remove-Fresh }
+}
+
+# Network keeps the window answering while its devices are collected (a WM_NULL every 100 ms for 10 s, the slowest
+# answer under 300 ms), and says it is searching. A PC with no devices passes too.
+Run-Check 'network' {
+  try {
+    if (-not (Launch-Fresh 'shell:NetworkPlacesFolder')) { return @('FAIL', 'no main window within 5 s') }
+    $worst = 0; $searching = $false; $sw = [Diagnostics.Stopwatch]::StartNew(); $n = 0
+    while ($sw.ElapsedMilliseconds -lt 10000) {
+      $one = [Diagnostics.Stopwatch]::StartNew(); $null = [W]::SendMessage($script:main, 0, [IntPtr]::Zero, [IntPtr]::Zero); $worst = [Math]::Max($worst, $one.ElapsedMilliseconds); $n++
+      if (-not $searching -and (Get-Status) -match 'Searching for devices') { $searching = $true }
+      Start-Sleep -Milliseconds 100
+    }
+    $d = "$n pings, slowest $worst ms; status says searching=$searching; $(Get-Count $script:main) items; status '$(Get-Status)'"
+    if ($worst -lt 300 -and ($searching -or (Get-Status) -match 'No devices found')) { @('PASS', $d) } else { @('FAIL', $d) }
   } finally { Remove-Fresh }
 }
 

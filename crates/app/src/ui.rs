@@ -1091,6 +1091,9 @@ pub(crate) unsafe fn update_status(app: *mut App) {
         && let Some(e) = &l.denied {
             left = trf("status.access_denied", &[("error", e)]);
         }
+    if matches!(source(app), Some(Source::Shell(l)) if crate::places::is_network(&l.folder.parsing_name)) {
+        left = crate::places::status(&left, count);
+    }
     if let Some(Source::Search(s)) = source(app) {
         if s.running && s.rows.is_empty() {
             left = tr("status.searching").to_string();

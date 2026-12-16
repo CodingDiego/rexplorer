@@ -311,6 +311,8 @@ pub struct Profile {
     pub item_checkboxes: bool,
     pub search_system: bool,
     pub search_archives: bool,
+    /// Plain words also match file contents where the Windows index does not answer (read from disk: slow).
+    pub search_contents: bool,
     /// Opt-in: once a day, ask GitHub for the latest release (see `update`).
     pub check_updates: bool,
     /// The folder tree opens the way to the current folder. None (the key absent): follow Explorer's own option.
@@ -345,6 +347,7 @@ impl Profile {
             item_checkboxes: false,
             search_system: true,
             search_archives: false,
+            search_contents: false,
             check_updates: false,
             expand_to_folder: None,
             // The sidebar's Favorites come from Quick Access with the shell's names; bookmarks are the user's own.
@@ -376,6 +379,7 @@ impl Profile {
             ("item_checkboxes".to_string(), self.item_checkboxes.to_string()),
             ("search_system".to_string(), self.search_system.to_string()),
             ("search_archives".to_string(), self.search_archives.to_string()),
+            ("search_contents".to_string(), self.search_contents.to_string()),
             ("check_updates".to_string(), self.check_updates.to_string()),
         ];
         k.extend(self.expand_to_folder.map(|v| ("expand_to_folder".to_string(), v.to_string())));
@@ -410,6 +414,7 @@ impl Profile {
                 "item_checkboxes" => p.item_checkboxes = parse_bool(v).unwrap_or(p.item_checkboxes),
                 "search_system" => p.search_system = parse_bool(v).unwrap_or(p.search_system),
                 "search_archives" => p.search_archives = parse_bool(v).unwrap_or(p.search_archives),
+                "search_contents" => p.search_contents = parse_bool(v).unwrap_or(p.search_contents),
                 "check_updates" => p.check_updates = parse_bool(v).unwrap_or(p.check_updates),
                 "expand_to_folder" => p.expand_to_folder = parse_bool(v),
                 _ => match k.strip_prefix("bookmark.") {
@@ -714,6 +719,7 @@ dark=false").contrast, None);
             item_checkboxes: true,
             search_system: false,
             search_archives: true,
+            search_contents: true,
             check_updates: true,
             expand_to_folder: Some(true),
             bookmarks: vec![("Repos".into(), r"C:\Users\x\My Repos".into())],
@@ -737,7 +743,7 @@ dark=false").contrast, None);
         assert_eq!((p.search_delay_ms, p.hover_preview_ms), (250, 2000));
         assert_eq!(p.underline_titles, "hover");
         assert!(p.show_recent && p.show_frequent && p.show_status && p.preview_handlers && p.search_system);
-        assert!(!p.item_checkboxes && !p.search_archives && !p.restore_tabs);
+        assert!(!p.item_checkboxes && !p.search_archives && !p.search_contents && !p.restore_tabs);
         assert!(!p.check_updates, "the update check is opt-in");
         assert!(!Profile::from_section("x", &[("check_updates".into(), "junk".into())]).check_updates);
         // Absent (or unreadable): the tree follows Explorer's "Expand to open folder"; set: the profile decides.

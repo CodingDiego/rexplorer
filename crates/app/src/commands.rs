@@ -82,7 +82,7 @@ pub(crate) unsafe fn update(app: *mut App) {
         (CMD_CUT, shell && sel > 0),
         (CMD_COPY, (shell || search) && sel > 0),
         (CMD_PASTE, shell && clipboard_has_files()),
-        (CMD_RENAME, (shell || search) && sel == 1),
+        (CMD_RENAME, (shell || search) && if home { sel == 1 } else { sel >= 1 }),
         (CMD_SHARE, shell && sel > 0),
         (CMD_DELETE, (shell || search) && sel > 0 && list::can_delete(app, &list::selected_indices(a.list))),
         (CMD_SORT, shell),
