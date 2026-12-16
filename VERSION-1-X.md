@@ -69,7 +69,7 @@ profile.
   localized shortcut description. Left: the icon line in `THIRD-PARTY-NOTICES.md`; the winget locale manifest is
   the first store listing to review.
   *Status 2026-11-11:* the icon line is fixed. Left: a person reviews the winget locale text.
-  *Left 2026-11-13:* the user reads `manifests/c/CodingDiego/rexplorer/0.2.0/CodingDiego.rexplorer.locale.en-US.yaml`
+  *Left 2026-11-13:* the user reads `manifests/c/CodingDiego/rexplorer/1.0.0/CodingDiego.rexplorer.locale.en-US.yaml`
   before the winget submission.
 
 ## 2. Accessibility
@@ -661,6 +661,9 @@ The whole project was reviewed on 2026-10-10 and every finding was fixed. These 
   `release.yml` packs it (not checked against the zip itself). Left: the user runs `winget validate` and a
   `winget install --manifest` on a VM, submits the pull request to microsoft/winget-pkgs, and after the merge checks
   `winget install CodingDiego.rexplorer` and `winget upgrade` with the next release.
+  *Status 2026-12-15:* the manifests are now 1.0.0 (the 0.2.0 ones named a version that can rename the wrong file): the
+  hashes match `SHA256SUMS.txt` and the downloaded zips, both zips hold the `RelativeFilePath`, and `winget validate` passes.
+  Left: the VM install, the pull request and the checks after the merge, as above.
 - [ ] **[blocker] Upgrade path.** ([#64](https://github.com/CodingDiego/rexplorer/issues/64)) *Done when:* installing a new version over a running one is tested: the old copy is
   moved aside, the next launch runs the new one, settings carry over, and nothing is left elevated.
   *Status 2026-11-10:* `install.rs:630` installs, updates over a mapped exe and uninstalls under a scratch base

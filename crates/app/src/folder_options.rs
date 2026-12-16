@@ -49,6 +49,7 @@ const ID_SEARCH_DELAY: i32 = 127;
 const ID_HOVER_DELAY: i32 = 128;
 const ID_SYSTEM: i32 = 130;
 const ID_ARCHIVES: i32 = 131;
+const ID_CONTENTS: i32 = 133;
 const ID_UPDATES: i32 = 132;
 
 const PAGES: [&str; 3] = ["fo.page_general", "fo.page_view", "fo.page_search"];
@@ -90,7 +91,7 @@ const fn c(page: usize, kind: Kind, id: i32, text: &'static str, x: i32, y: i32,
 
 const RESTORE: (i32, i32, i32, i32) = (324, 352, 120, 26);
 
-const CTLS: [Ctl; 31] = [
+const CTLS: [Ctl; 32] = [
     c(0, Kind::Label, -1, "fo.open_to", 12, 12, 180, 26),
     c(0, Kind::Combo, ID_START, "", 200, 12, 232, 26),
     c(0, Kind::Header, -1, "fo.click_items", 12, 52, 432, 20),
@@ -120,8 +121,10 @@ const CTLS: [Ctl; 31] = [
     c(2, Kind::Header, -1, "fo.when_searching", 12, 12, 432, 20),
     c(2, Kind::Check, ID_SYSTEM, "fo.include_system", 24, 36, 408, ROW),
     c(2, Kind::Check, ID_ARCHIVES, "fo.include_archives", 24, 60, 408, ROW),
+    // Two rows: its label is longer than the page is wide.
+    c(2, Kind::Check, ID_CONTENTS, "fo.search_contents", 24, 84, 408, 2 * ROW),
     c(2, Kind::Push, ID_RESTORE + 2, "fo.restore_defaults", RESTORE.0, RESTORE.1, RESTORE.2, RESTORE.3),
-    c(2, Kind::Hint, -1, "fo.elevated_hint", 24, 96, 408, 40),
+    c(2, Kind::Hint, -1, "fo.elevated_hint", 24, 144, 408, 40),
 ];
 
 fn at(id: i32) -> usize {
@@ -210,19 +213,32 @@ unsafe fn draw_option(dc: HDC, r: &RECT, kind: Kind, on: bool, enabled: bool, fo
     } else {
         field(dc, &b, fade(t.secondary_text), bg, 4 * dpi / 96);
     }
-    let mut tr = RECT { left: b.right + 8 * dpi / 96, top: r.top, right: r.right, bottom: r.bottom };
-    let color = fade(t.text);
-    let mut calc = tr;
-    let old = SelectObject(dc, f.ui.into());
-    theme::draw_text(dc, label, &mut calc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(dc, old);
-    text(dc, f.ui, color, label, &mut tr, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    let room = RECT { left: b.right + 8 * dpi / 96, top: r.top, right: r.right, bottom: r.bottom };
+    let (mut tr, width, flags) = label_layout(dc, f.ui, label, room, dpi);
+    text(dc, f.ui, fade(t.text), label, &mut tr, flags);
     if focus {
-        let fr = RECT { left: tr.left - 3 * dpi / 96, top: tr.top + 2, right: (tr.left + calc.right - calc.left + 3 * dpi / 96).min(r.right), bottom: tr.bottom - 2 };
+        let pad = if flags.contains(DT_WORDBREAK) { -1 } else { 2 };
+        let fr = RECT { left: tr.left - 3 * dpi / 96, top: tr.top + pad, right: (tr.left + width + 3 * dpi / 96).min(r.right), bottom: tr.bottom - pad };
         SetTextColor(dc, COLORREF(t.text));
         SetBkColor(dc, COLORREF(bg));
         let _ = DrawFocusRect(dc, &fr);
     }
+}
+
+/// Where an option's label goes in `room` (right of its box), its width, and how it is drawn: one line centred, or in a
+/// box taller than a row, as many lines as it needs, centred as a block (as a tall hint wraps).
+unsafe fn label_layout(dc: HDC, font: HFONT, label: &str, room: RECT, dpi: i32) -> (RECT, i32, DRAW_TEXT_FORMAT) {
+    let wrap = room.bottom - room.top > 30 * dpi / 96;
+    let mut calc = room;
+    let old = SelectObject(dc, font.into());
+    theme::draw_text(dc, label, &mut calc, DT_CALCRECT | DT_NOPREFIX | if wrap { DT_WORDBREAK } else { DT_SINGLELINE });
+    SelectObject(dc, old);
+    if !wrap {
+        return (room, calc.right - calc.left, DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+    let h = calc.bottom - calc.top;
+    let top = room.top + (room.bottom - room.top - h).max(0) / 2;
+    (RECT { top, bottom: top + h, ..room }, calc.right - calc.left, DT_WORDBREAK)
 }
 
 // ---- the advanced list ----------------------------------------------------------------------------------
@@ -703,6 +719,7 @@ unsafe fn load(st: &mut State, p: &Profile, page: Option<usize>) {
     if want(2) {
         set_on(st, ID_SYSTEM, p.search_system);
         set_on(st, ID_ARCHIVES, p.search_archives);
+        set_on(st, ID_CONTENTS, p.search_contents);
     }
 }
 
@@ -736,6 +753,7 @@ unsafe fn profile_of(st: &State, base: &Profile) -> Profile {
         hover_preview_ms: delay(ID_HOVER_DELAY, base.hover_preview_ms, 200, 10000),
         search_system: get_on(st, ID_SYSTEM),
         search_archives: get_on(st, ID_ARCHIVES),
+        search_contents: get_on(st, ID_CONTENTS),
         ..base.clone()
     }
 }
@@ -1248,6 +1266,7 @@ unsafe fn apply_profile(app: *mut App, new: Profile) {
         ("item_checkboxes", b(old.item_checkboxes), b(new.item_checkboxes)),
         ("search_system", b(old.search_system), b(new.search_system)),
         ("search_archives", b(old.search_archives), b(new.search_archives)),
+        ("search_contents", b(old.search_contents), b(new.search_contents)),
         ("search_delay_ms", old.search_delay_ms.to_string(), new.search_delay_ms.to_string()),
         ("hover_preview_ms", old.hover_preview_ms.to_string(), new.hover_preview_ms.to_string()),
     ];
@@ -1290,4 +1309,39 @@ pub(crate) unsafe fn toggle(app: *mut App, recent: bool) {
 /// CMD_FOLDER_OPTIONS.
 pub(crate) unsafe fn run(app: *mut App) {
     dialog(app);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rexplorer_core::i18n::{ES, Table};
+    use rexplorer_core::settings::Theme;
+
+    #[test]
+    fn folder_options_search_contents_label_shows_whole() {
+        // The dialog's own layout and font, at 100 % and at 225 % text size, in both languages.
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            for raw in [96, 216] {
+                let font = theme::ui_font(&Theme::light(), raw);
+                let dpi = theme::text_dpi(raw) as i32;
+                for lang in [None, Some(ES)] {
+                    let label = Table::new(lang).get("fo.search_contents").to_string();
+                    let r = pos(CTLS[at(ID_CONTENTS)].r, dpi);
+                    let room = RECT { left: r.left + 24 * dpi / 96, ..r };
+                    let (tr, width, flags) = label_layout(dc, font, &label, room, dpi);
+                    // What the label's drawing needs, in the place and with the flags it is drawn with.
+                    let mut need = tr;
+                    let old = SelectObject(dc, font.into());
+                    theme::draw_text(dc, &label, &mut need, flags | DT_CALCRECT | DT_NOPREFIX);
+                    SelectObject(dc, old);
+                    let at = format!("{lang:?} at {raw}: need {need:?} in {tr:?} of {r:?}");
+                    assert!(need.right - need.left <= tr.right - tr.left && need.bottom - need.top <= tr.bottom - tr.top, "cut: {at}");
+                    assert!(tr.top >= r.top && tr.bottom <= r.bottom && width <= room.right - room.left, "outside its box: {at}");
+                }
+                let _ = DeleteObject(font.into());
+            }
+            let _ = DeleteDC(dc);
+        }
+    }
 }

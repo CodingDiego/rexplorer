@@ -5,6 +5,7 @@
 use super::*;
 use crate::nav::{Listing, Target, go, listing, source};
 use crate::sidebar::{self, Row};
+use crate::ui::Entry;
 use rexplorer_core::i18n::{tr, trf, trn};
 use rexplorer_core::tree::{self, TreePane};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,7 +48,7 @@ pub(crate) struct Panes {
     /// Where the list (or the embedded browser in its place) goes, in client coordinates.
     pub list_rect: RECT,
     /// Index for index with the sidebar's rows.
-    pub sidebar_kinds: Vec<Kind>,
+    pub sidebar_places: Vec<Place>,
     /// The list item under the pointer and whether a WM_MOUSELEAVE is pending for it.
     pub hover: Option<usize>,
     pub hover_tracking: bool,
@@ -279,11 +280,19 @@ pub(crate) enum Kind {
     Frequent,
 }
 
-/// WM_SIDEBAR_ROWS payload: the rows and, index for index, their kinds.
+/// What a sidebar row is and where it points: its absolute PIDL is kept so the menu never parses a path on the window
+/// thread (a dead network path would hang it).
+#[derive(Clone)]
+pub(crate) struct Place {
+    pub kind: Kind,
+    pub pidl: Pidl,
+}
+
+/// WM_SIDEBAR_ROWS payload: the rows and, index for index, their places.
 #[derive(Default)]
 pub(crate) struct SidebarRows {
     pub rows: Vec<Row>,
-    pub kinds: Vec<Kind>,
+    pub places: Vec<Place>,
 }
 
 impl SidebarRows {
@@ -293,7 +302,7 @@ impl SidebarRows {
             return;
         }
         self.rows.push(Row { section, label, target, icon: small_icon(pidl), pinned: kind == Kind::Pinned });
-        self.kinds.push(kind);
+        self.places.push(Place { kind, pidl: pidl.clone() });
     }
 }
 
@@ -334,8 +343,8 @@ pub(crate) unsafe fn sidebar_changed(app: *mut App) {
 
 #[allow(clippy::boxed_local)] // the Box is the posted message payload
 pub(crate) unsafe fn on_sidebar_rows(app: *mut App, rows: Box<SidebarRows>) {
-    let SidebarRows { rows, kinds } = *rows;
-    (*app).panes.sidebar_kinds = kinds;
+    let SidebarRows { rows, places } = *rows;
+    (*app).panes.sidebar_places = places;
     sidebar::set_rows((*app).sidebar, rows);
     let a = &*app;
     if let Some(t) = a.tabs.get(a.active) {
@@ -346,36 +355,110 @@ pub(crate) unsafe fn on_sidebar_rows(app: *mut App, rows: Box<SidebarRows>) {
     }
 }
 
-/// Right-click on a sidebar row: "Unpin from Home" on a pinned Quick Access folder, "Pin to Home" and "Remove from
-/// Home" on a frequent one, "Remove bookmark" on a bookmark.
+const SIDE_OPEN: usize = 1;
+const SIDE_TAB: usize = 2;
+const SIDE_WINDOW: usize = 3;
+const SIDE_PIN: usize = 4;
+const SIDE_REMOVE: usize = 5;
+
+/// Our own entries of a sidebar row's menu, and the canonical verbs of the shell's entries that must not show: ours
+/// stand for them (Open stays in rexplorer), or a click on a sidebar row must never delete, cut or rename the folder.
+fn side_menu(kind: &Kind) -> (Vec<Entry>, Vec<&'static str>) {
+    let mut own = vec![
+        Entry::new(SIDE_OPEN, tr("tb.action_open"), 0xE8E5),
+        Entry::new(SIDE_TAB, tr("side.open_tab"), 0),
+        Entry::new(SIDE_WINDOW, tr("side.open_window"), 0xE8A7),
+    ];
+    let mut hide = vec!["open", "opennewtab", "opennewwindow", "opennewprocess", "explore", "rename", "delete", "cut"];
+    let special = match kind {
+        Kind::Place => Vec::new(),
+        Kind::Pinned => vec![Entry::new(SIDE_PIN, tr("menu.list.unpin_home"), 0xE77A)],
+        Kind::Frequent => vec![Entry::new(SIDE_PIN, tr("menu.more.pin_home"), 0xE718), Entry::new(SIDE_REMOVE, tr("side.remove_frequent"), 0)],
+        Kind::Bookmark(_) => vec![Entry::new(SIDE_PIN, tr("side.remove_bookmark"), 0)],
+    };
+    if matches!(kind, Kind::Pinned | Kind::Frequent) {
+        hide.extend(["pintohome", "unpinfromhome", "removefromhome"]);
+    }
+    if !special.is_empty() {
+        own.push(Entry::sep());
+        own.extend(special);
+    }
+    (own, hide)
+}
+
+/// Whether a sidebar row's place can be read without holding the window up: a network folder gets 300 ms to answer,
+/// asked on a thread that is left behind when it does not.
+fn answers(target: &str) -> bool {
+    if !ui::is_remote(target) {
+        return true;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = target.to_string();
+    std::thread::spawn(move || {
+        let _ = tx.send(std::fs::metadata(path).is_ok());
+    });
+    rx.recv_timeout(std::time::Duration::from_millis(300)).unwrap_or(false)
+}
+
+/// Right-click on a sidebar row: Open, Open in new tab, Open in new window, the row's own entry (Unpin from Home on a
+/// pinned Quick Access folder, Pin to Home and Remove from Home on a frequent one, Remove bookmark on a bookmark),
+/// then the shell's menu for the item (Properties, Eject...).
 #[allow(clippy::needless_borrow)] // the explicit borrow of a raw-pointer field silences rustc's dangerous_implicit_autorefs
 pub(crate) unsafe fn sidebar_menu(app: *mut App, index: usize, at: Option<POINT>) {
-    let kind = (&(*app).panes.sidebar_kinds).get(index).cloned();
-    let mut entries = vec![(
-        1,
-        match &kind {
-            Some(Kind::Pinned) => tr("menu.list.unpin_home"),
-            Some(Kind::Frequent) => tr("menu.more.pin_home"),
-            Some(Kind::Bookmark(_)) => tr("side.remove_bookmark"),
-            _ => return,
-        }
-        .to_string(),
-    )];
-    if kind == Some(Kind::Frequent) {
-        entries.push((2, tr("side.remove_frequent").to_string()));
+    // A previous menu's command may still be running (InvokeCommand pumps): its menu object must outlive it.
+    if (*app).active_menu.is_some() {
+        return;
     }
+    // Copied out: the menu pumps messages, and the rows can be replaced meanwhile.
+    let Some(Place { kind, pidl }) = (&(*app).panes.sidebar_places).get(index).cloned() else { return };
     let target = sidebar::target((*app).sidebar, index);
+    let hwnd = (*app).hwnd;
     let pt = at.unwrap_or_else(|| {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         pt
     });
-    let picked = ui::popup(app, &entries, &[], pt.x, pt.y);
-    match kind {
-        _ if picked == 0 => {}
-        Some(Kind::Pinned) => quick_access_verb(app, &target, "unpinfromhome"),
-        Some(Kind::Frequent) => quick_access_verb(app, &target, if picked == 2 { "removefromhome" } else { "pintohome" }),
-        Some(Kind::Bookmark(label)) => {
+    let (mut own, hide) = side_menu(&kind);
+    let alive = answers(&target);
+    // Read before the shell runs a Paste into this folder: only the names free now.
+    let paste_pairs = if alive && ui::is_fs_path(&target) && commands::clipboard_has_files() {
+        list::plan_transfer(&rexplorer_core::dragdrop::clipboard_paths(), &target)
+    } else {
+        Vec::new()
+    };
+    // A mapped drive that does not answer still gets its menu (Disconnect): its parent is This PC, not the share.
+    let shell = (alive || target.len() == 3).then(|| ShellFolder::split_pidl(&pidl)).flatten().and_then(|(parent, item)| ContextMenu::for_items(&parent, &[&item], hwnd).ok());
+    let picked = match shell {
+        Some(mut menu) => {
+            for verb in hide {
+                menu.hide_verb(verb);
+            }
+            own.push(Entry::sep());
+            match list::track_menu(app, menu, &own, pt) {
+                Ok(Picked::Own(id)) => Some(id),
+                Ok(Picked::Invoked(verb)) => {
+                    if verb.eq_ignore_ascii_case("paste") {
+                        (*app).undo.record(rexplorer_core::undo::Op::Transfer(paste_pairs));
+                    }
+                    sidebar_changed(app);
+                    None
+                }
+                _ => None,
+            }
+        }
+        // The shell gave no menu for the item: ours still show.
+        None => ui::pick_entries(app, &own, pt.x, pt.y),
+    };
+    match (picked, kind) {
+        (Some(SIDE_OPEN), _) if !target.is_empty() => go(app, Target::Name(target), nav::History::Push),
+        (Some(SIDE_TAB), _) if !target.is_empty() => nav::new_tab(app, Target::Name(target), false, None),
+        (Some(SIDE_WINDOW), _) if !target.is_empty() => {
+            instance::open_new_window(&target);
+        }
+        (Some(SIDE_PIN), Kind::Pinned) => quick_access_verb(app, &target, "unpinfromhome"),
+        (Some(SIDE_PIN), Kind::Frequent) => quick_access_verb(app, &target, "pintohome"),
+        (Some(SIDE_REMOVE), Kind::Frequent) => quick_access_verb(app, &target, "removefromhome"),
+        (Some(SIDE_PIN), Kind::Bookmark(label)) => {
             views::remove_profile_key(&(*app).profile.name, &format!("bookmark.{label}"));
             (*app).profile.bookmarks.retain(|(l, _)| *l != label);
             sidebar_changed(app);
@@ -888,11 +971,12 @@ mod tests {
     #[test]
     fn sidebar_rows_of_this_machine() {
         let _com = ComInit::mta();
-        let SidebarRows { rows, kinds } = sidebar_rows(&[("My downloads".to_string(), "shell:Downloads".to_string())]);
+        let SidebarRows { rows, places } = sidebar_rows(&[("My downloads".to_string(), "shell:Downloads".to_string())]);
+        let kinds: Vec<&Kind> = places.iter().map(|p| &p.kind).collect();
         let names: Vec<(&str, &str)> = rows.iter().map(|r| (r.section, r.target.as_str())).collect();
         assert_eq!(rows.len(), kinds.len());
         assert_eq!((rows[0].section, rows[0].target.as_str()), ("", nav::HOME), "Home first, without a header: {names:?}");
-        assert_eq!((rows[1].label.as_str(), &kinds[1]), ("My downloads", &Kind::Bookmark("My downloads".into())), "then bookmarks");
+        assert_eq!((rows[1].label.as_str(), kinds[1]), ("My downloads", &Kind::Bookmark("My downloads".into())), "then bookmarks");
         let downloads = rows[1].target.to_lowercase();
         assert_eq!(rows.iter().filter(|r| r.target.to_lowercase() == downloads).count(), 1, "Quick Access does not repeat it");
         let recycle = "::{645FF040-5081-101B-9F08-00AA002F954E}";
@@ -904,10 +988,11 @@ mod tests {
         // the shell), every pin before the first frequent folder, and only pins carry the mark.
         let favorites: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].section == "Favorites").collect();
         assert!(favorites.iter().all(|&i| !std::path::Path::new(&rows[i].target).is_file()), "no files: {names:?}");
-        let quick: Vec<&Kind> = favorites.iter().map(|&i| &kinds[i]).filter(|k| matches!(k, Kind::Pinned | Kind::Frequent)).collect();
+        let quick: Vec<&Kind> = favorites.iter().map(|&i| kinds[i]).filter(|k| matches!(k, Kind::Pinned | Kind::Frequent)).collect();
         assert!(quick.is_sorted_by_key(|k| **k == Kind::Frequent), "pins first: {quick:?}");
-        assert!(rows.iter().zip(&kinds).all(|(r, k)| r.pinned == (*k == Kind::Pinned)));
+        assert!(rows.iter().zip(&kinds).all(|(r, k)| r.pinned == (**k == Kind::Pinned)));
         assert!(matches!(kinds[bins[0]], Kind::Pinned | Kind::Place));
+        assert!(places.iter().all(|p| !p.pidl.is_empty()), "every row keeps its absolute PIDL");
         let libs = ShellFolder::parse("shell:Libraries").and_then(|f| f.enumerate()).is_ok_and(|v| !v.is_empty());
         assert_eq!(rows.iter().any(|r| r.target.eq_ignore_ascii_case("::{031E4825-7B94-4DC3-B131-E946B44C8DD5}")), libs, "Libraries row iff the shell has libraries");
         assert!(rows.iter().any(|r| r.section == "This PC" && r.target == "C:\\"), "drives: {names:?}");
@@ -917,6 +1002,23 @@ mod tests {
         assert!(rows.iter().all(|r| r.icon.is_some()));
         for i in rows.iter().filter_map(|r| r.icon) {
             let _ = unsafe { DestroyIcon(i) };
+        }
+    }
+
+    #[test]
+    fn sidebar_menu_entries_by_kind() {
+        for kind in [Kind::Place, Kind::Bookmark("b".into()), Kind::Pinned, Kind::Frequent] {
+            let (own, hide) = side_menu(&kind);
+            let ids: Vec<usize> = own.iter().map(|e| e.id).collect();
+            assert!(ids.starts_with(&[SIDE_OPEN, SIDE_TAB, SIDE_WINDOW]), "{kind:?}: {ids:?}");
+            assert_eq!(ids.contains(&SIDE_PIN), kind != Kind::Place, "{kind:?}");
+            assert_eq!(ids.contains(&SIDE_REMOVE), kind == Kind::Frequent, "{kind:?}");
+            for v in ["open", "opennewtab", "opennewwindow", "opennewprocess", "explore", "rename", "delete", "cut"] {
+                assert!(hide.contains(&v), "{kind:?} hides {v}");
+            }
+            let pins = ["pintohome", "unpinfromhome", "removefromhome"];
+            assert_eq!(pins.iter().all(|v| hide.contains(v)), matches!(kind, Kind::Pinned | Kind::Frequent), "{kind:?}");
+            assert_eq!(pins.iter().any(|v| hide.contains(v)), matches!(kind, Kind::Pinned | Kind::Frequent), "{kind:?}");
         }
     }
 

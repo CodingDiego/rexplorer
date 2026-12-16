@@ -14,12 +14,19 @@ use windows::Win32::System::Search::{
 use windows::core::{Error, GUID, HSTRING, IUnknown, Interface, Result, w};
 
 use crate::com::take_cotaskmem_string;
-use crate::query::Query;
+use crate::query::{Query, Term, Test, glob, has_wildcard};
 
 /// The OLE DB command dialect "provider default" (oledb.h); the windows crate does not carry it.
 const DBGUID_DEFAULT: GUID = GUID::from_u128(0xc8b521fb_5cf3_11ce_ade5_00aa0044773d);
 /// Longest path a row carries, in UTF-16 units; a longer one comes back truncated and is skipped.
 const PATH_MAX: usize = 32768;
+
+/// The two questions a search asks the index: names first (fast), then names or contents.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pass {
+    Names,
+    Contents,
+}
 
 pub struct Index {
     scope: ISearchCrawlScopeManager,
@@ -72,9 +79,10 @@ impl Index {
         Ok(outermost(dirs.collect()))
     }
 
-    /// Paths below folder `root` that answer `query` (its words on the file name, its filters on the file), in
-    /// batches. `cancel` is checked before every row.
-    pub fn query(&self, root: &str, query: &Query, cancel: &AtomicBool, sink: &mut dyn FnMut(Vec<String>)) -> Result<()> {
+    /// Paths below folder `root` that answer `query` in `pass` (what SQL can say goes to the index; the rest is
+    /// checked on each row), in batches. `cancel` is checked before every row.
+    pub fn query(&self, root: &str, query: &Query, pass: Pass, cancel: &AtomicBool, sink: &mut dyn FnMut(Vec<String>)) -> Result<()> {
+        let (conditions, rest) = split(query, pass);
         unsafe {
             let init: IDataInitialize = CoCreateInstance(&MSDAINITIALIZE, None, CLSCTX_INPROC_SERVER)?;
             let mut source: Option<IUnknown> = None;
@@ -83,7 +91,7 @@ impl Index {
             source.Initialize()?;
             let session: IDBCreateCommand = source.cast::<IDBCreateSession>()?.CreateSession(None, &IDBCreateCommand::IID)?.cast()?;
             let text: ICommandText = session.CreateCommand(None, &ICommandText::IID)?.cast()?;
-            text.SetCommandText(&DBGUID_DEFAULT, &HSTRING::from(sql(root, &query.words)))?;
+            text.SetCommandText(&DBGUID_DEFAULT, &HSTRING::from(sql(root, &conditions)))?;
             let mut rowset: Option<IUnknown> = None;
             text.cast::<ICommand>()?.Execute(None, &IRowset::IID, None, None, Some(&mut rowset))?;
             let rowset: IRowset = rowset.ok_or(E_FAIL)?.cast()?;
@@ -105,7 +113,7 @@ impl Index {
             let mut row = Box::new(Row { status: 0, len: 0, value: [0; PATH_MAX] });
             let mut batch = Vec::new();
             let mut result = Ok(());
-            let mut strays = 0usize;
+            let (mut strays, mut inside) = (0usize, 0usize);
             while !cancel.load(Ordering::Relaxed) {
                 let (mut hrow, mut got) = (0usize, 0usize);
                 // The binding passes this slice's length as the row count and its first element as the HROW array.
@@ -119,11 +127,14 @@ impl Index {
                 let read = rowset.GetData(hrow, handle, &mut *row as *mut Row as *mut _);
                 let _ = rowset.ReleaseRows(1, &hrow, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut());
                 if read.is_ok() && row.status == DBSTATUS_S_OK.0 as u32 {
-                    let path = String::from_utf16_lossy(&row.value[..(row.len / 2).min(PATH_MAX)]);
-                    match classify(root, &path, query) {
+                    let url = String::from_utf16_lossy(&row.value[..(row.len / 2).min(PATH_MAX)]);
+                    match url_path(&url).and_then(|path| classify(root, &path, &rest).map(|hit| (path, hit))) {
                         None => strays += 1,
-                        Some(true) => batch.push(path),
-                        Some(false) => {}
+                        Some((path, true)) => {
+                            inside += 1;
+                            batch.push(path);
+                        }
+                        Some((_, false)) => inside += 1,
                     }
                 }
                 if batch.len() >= 256 {
@@ -134,14 +145,25 @@ impl Index {
             if !batch.is_empty() {
                 sink(batch);
             }
-            // SCOPE can resolve through a known folder to another place (Documents moved to "Documentos", with the
-            // old folder still indexed): rows outside the root mean the index does not answer for this folder.
-            if result.is_ok() && strays > 0 {
-                return Err(Error::new(E_FAIL, format!("{strays} index rows outside {root}")));
+            // A row outside the root (no URL, or SCOPE's own rules) is left out; when every row is one, the index does
+            // not answer for this folder and the caller walks it.
+            if result.is_ok() && strays > 0 && inside == 0 {
+                return Err(Error::new(E_FAIL, format!("{strays} index rows, none below {root}")));
             }
             result
         }
     }
+}
+
+/// The file system path of an index row's `System.ItemUrl`: `file:C:/a b/x#1%.txt` is `C:\a b\x#1%.txt` (the URL is
+/// not escaped), `file://server/share/x` is `\\server\share\x`. None for any other URL. `System.ItemPathDisplay` is
+/// not the path: it names a moved known folder by its old place (`Documents` for files in `Documentos`).
+fn url_path(url: &str) -> Option<String> {
+    let path = url.get(..5).filter(|s| s.eq_ignore_ascii_case("file:")).and_then(|_| url.get(5..))?.replace('/', "\\");
+    let bare = path.trim_start_matches('\\');
+    let drive = bare.as_bytes().get(..2).is_some_and(|d| d[0].is_ascii_alphabetic() && d[1] == b':');
+    let unc = path.len() - bare.len() == 2 && bare.split('\\').filter(|s| !s.is_empty()).count() >= 2;
+    if drive { Some(bare.to_string()) } else if unc { Some(path) } else { None }
 }
 
 /// Crawl scope rules name folders with a trailing separator (`file:///C:\Users\*`); without it an excluded folder's
@@ -168,24 +190,82 @@ fn literal(text: &str, like: bool) -> String {
     out
 }
 
-/// The query: items below `root` whose file name contains every word (all items without words: the filters are
-/// checked on each row). User text only ever goes in as an escaped literal.
-fn sql(root: &str, words: &[String]) -> String {
+/// Whether the names pass says anything: a `content:` term is for the contents pass, which asks names too.
+pub fn names_pass_useful(query: &Query) -> bool {
+    !query.has_content()
+}
+
+/// Whether the contents pass has something to ask: a `content:` term, or a plain word it makes sense to look up.
+pub fn contents_pass_useful(query: &Query) -> bool {
+    query.has_content() || query.groups.iter().flatten().any(|t| !t.not && matches!(&t.test, Test::Word(w) if worth(w)))
+}
+
+/// Whether a plain word is looked up in contents: no wildcard, and two letters or digits (or one that is not ASCII);
+/// a word of only punctuation is an error for the index.
+fn worth(word: &str) -> bool {
+    !has_wildcard(word) && (word.chars().filter(|c| c.is_alphanumeric()).count() >= 2 || word.chars().any(|c| !c.is_ascii() && c.is_alphanumeric()))
+}
+
+/// A LIKE pattern for a name test: the text anywhere in the name, or with a wildcard the whole name.
+fn like(text: &str) -> String {
+    let text = literal(text, true);
+    if has_wildcard(&text) { text.replace('*', "%").replace('?', "_") } else { format!("%{text}%") }
+}
+
+/// A contents test: the text as a phrase whose last word may be longer.
+fn contains(text: &str) -> String {
+    format!("CONTAINS(System.Search.Contents, '\"{}*\"')", literal(&text.replace('"', " "), false))
+}
+
+/// A term as SQL, or None when SQL cannot say it (kinds, dates, sizes, extensions, or contents in the names pass).
+fn term_sql(term: &Term, pass: Pass) -> Option<String> {
+    let name = |w: &str| format!("System.FileName LIKE '{}'", like(w));
+    Some(match (&term.test, term.not, pass) {
+        (Test::Word(w) | Test::Name(w), true, _) => format!("NOT {}", name(w)),
+        (Test::Name(w), false, _) => name(w),
+        (Test::Word(w), false, Pass::Contents) if worth(w) => format!("({} OR {})", name(w), contains(w)),
+        (Test::Word(w), false, _) => name(w),
+        (Test::Content(c), false, Pass::Contents) => contains(c),
+        (Test::Content(c), true, Pass::Contents) => format!("NOT {}", contains(c)),
+        _ => return None,
+    })
+}
+
+/// What SQL says of `query` in `pass`: one condition per group it can say whole, and the groups it cannot, as a query
+/// for the rows to be checked against. The rows of the conditions are trusted: their names are not checked again.
+fn split(query: &Query, pass: Pass) -> (Vec<String>, Query) {
+    let (mut conditions, mut rest) = (Vec::new(), Query::default());
+    for group in &query.groups {
+        let parts: Option<Vec<String>> = group.iter().map(|t| term_sql(t, pass)).collect();
+        match parts.as_deref() {
+            Some([one]) => conditions.push(one.clone()),
+            Some(many) => conditions.push(format!("({})", many.join(" OR "))),
+            None => rest.groups.push(group.clone()),
+        }
+    }
+    (conditions, rest)
+}
+
+/// The query: items below `root` that answer every condition (all items without: the rest of the query is checked on
+/// each row). User text only ever goes in as an escaped literal.
+fn sql(root: &str, conditions: &[String]) -> String {
     let mut scope = root.trim_end_matches('\\').to_string();
     if scope.ends_with(':') {
         scope.push('\\');
     }
-    let mut sql = format!("SELECT System.ItemPathDisplay FROM SystemIndex WHERE SCOPE='file:{}'", literal(&scope, false));
-    for w in words {
-        sql.push_str(&format!(" AND System.FileName LIKE '%{}%'", literal(w, true)));
+    let mut sql = format!("SELECT System.ItemUrl FROM SystemIndex WHERE SCOPE='file:{}'", literal(&scope, false));
+    for c in conditions {
+        sql.push_str(" AND ");
+        sql.push_str(c);
     }
     sql
 }
 
-/// An index row for a search of `root`: whether it answers `query` (its name and filters, as the walk would), or
-/// None when it is not strictly below `root` (the index's SCOPE has its own rules).
-fn classify(root: &str, path: &str, query: &Query) -> Option<bool> {
-    below(path, root).then(|| query.path_matches(std::path::Path::new(path)))
+/// An index row for a search of `root`: whether it answers `rest`, the groups the SQL did not say (the filters, as the
+/// walk would), or None when it is not strictly below `root` (the index's SCOPE has its own rules). The names the SQL
+/// matched are not looked at again: a contents hit has no word in its name.
+fn classify(root: &str, path: &str, rest: &Query) -> Option<bool> {
+    below(path, root).then(|| rest.path_matches(std::path::Path::new(path)))
 }
 
 /// Whether `path` is strictly below folder `root`, ignoring case.
@@ -218,15 +298,6 @@ fn expand(pattern: &str, root: &str, subfolders: &dyn Fn(&str) -> Vec<String>) -
     found
 }
 
-/// `*` wildcard match, ignoring case.
-fn glob(pattern: &str, name: &str) -> bool {
-    let (pattern, name) = (pattern.to_lowercase(), name.to_lowercase());
-    match pattern.split_once('*') {
-        None => pattern == name,
-        Some((head, tail)) => name.starts_with(head) && (head.len()..=name.len()).any(|i| name.is_char_boundary(i) && glob(tail, &name[i..])),
-    }
-}
-
 /// `dirs` without repeats and without folders inside another one, so no folder is walked twice.
 fn outermost(mut dirs: Vec<String>) -> Vec<String> {
     dirs.sort_by_key(|d| d.to_lowercase());
@@ -243,28 +314,117 @@ fn outermost(mut dirs: Vec<String>) -> Vec<String> {
 mod tests {
     use super::*;
 
+    fn sql_of(root: &str, text: &str, pass: Pass) -> String {
+        sql(root, &split(&Query::parse(text), pass).0)
+    }
+
     #[test]
     fn wsearch_sql_escapes_user_text() {
         assert_eq!(
-            sql(r"C:\Users\o'neil\", &["50%_[x]';".into(), "drop".into()]),
-            r"SELECT System.ItemPathDisplay FROM SystemIndex WHERE SCOPE='file:C:\Users\o''neil' AND System.FileName LIKE '%50[%][_][[]x]'';%' AND System.FileName LIKE '%drop%'"
+            sql_of(r"C:\Users\o'neil\", "50%_[x]'; drop", Pass::Names),
+            r"SELECT System.ItemUrl FROM SystemIndex WHERE SCOPE='file:C:\Users\o''neil' AND System.FileName LIKE '%50[%][_][[]x]'';%' AND System.FileName LIKE '%drop%'"
         );
-        assert!(sql(r"C:\", &["a".into()]).contains(r"SCOPE='file:C:\'"));
-        assert!(sql(r"C:\x", &[]).ends_with(r"SCOPE='file:C:\x'"), "filters only: every item, checked row by row");
+        assert!(sql_of(r"C:\", "a", Pass::Names).contains(r"SCOPE='file:C:\'"));
+        assert!(sql_of(r"C:\x", "kind:picture", Pass::Names).ends_with(r"SCOPE='file:C:\x'"), "filters only: every item, checked row by row");
         assert_eq!(folder_url(r"C:\"), r"file:///C:\");
         assert_eq!(folder_url(r"C:\Users\me\AppData"), r"file:///C:\Users\me\AppData\");
     }
 
     #[test]
+    fn wsearch_sql_for_each_kind_of_term() {
+        let cond = |text: &str, pass: Pass| split(&Query::parse(text), pass).0;
+        assert_eq!(cond("*.pdf", Pass::Names), ["System.FileName LIKE '%.pdf'"], "a wildcard: the whole name, no surrounding %");
+        assert_eq!(cond("re?ort_*", Pass::Names), ["System.FileName LIKE 're_ort[_]%'"]);
+        assert_eq!(cond("name:a*b", Pass::Names), ["System.FileName LIKE 'a%b'"]);
+        assert_eq!(cond("a OR b", Pass::Names), ["(System.FileName LIKE '%a%' OR System.FileName LIKE '%b%')"]);
+        assert_eq!(cond("a NOT b", Pass::Names), ["System.FileName LIKE '%a%'", "NOT System.FileName LIKE '%b%'"]);
+        assert_eq!(cond("-b*", Pass::Names), ["NOT System.FileName LIKE 'b%'"]);
+        let (conditions, rest) = split(&Query::parse("a kind:picture ext:x OR b"), Pass::Names);
+        assert_eq!(conditions, ["System.FileName LIKE '%a%'"]);
+        assert_eq!(rest.groups.len(), 2, "a group SQL cannot say whole is checked row by row, ORs and all");
+        let (conditions, rest) = split(&Query::parse("a kind:picture OR b"), Pass::Names);
+        assert_eq!((conditions.len(), rest.groups.len()), (1, 1));
+        // Contents pass: a word is its name or its contents; a content: term is contents.
+        assert_eq!(cond("invoice", Pass::Contents), ["(System.FileName LIKE '%invoice%' OR CONTAINS(System.Search.Contents, '\"invoice*\"'))"]);
+        assert_eq!(cond("content:\"terms of\"", Pass::Contents), ["CONTAINS(System.Search.Contents, '\"terms of*\"')"]);
+        assert_eq!(cond("content:x OR name:y", Pass::Contents), ["(CONTAINS(System.Search.Contents, '\"x*\"') OR System.FileName LIKE '%y%')"]);
+        assert_eq!(cond("-content:x", Pass::Contents), ["NOT CONTAINS(System.Search.Contents, '\"x*\"')"]);
+        assert_eq!(cond("-invoice", Pass::Contents), ["NOT System.FileName LIKE '%invoice%'"], "a negated word is a name test");
+        assert_eq!(cond("inv*", Pass::Contents), ["System.FileName LIKE 'inv%'"], "a wildcard word is for names");
+        assert!(cond("content:x", Pass::Names).is_empty(), "contents in the names pass: left to the rows");
+    }
+
+    #[test]
+    fn wsearch_contents_text_is_escaped_and_punctuation_stays_out() {
+        let cond = |text: &str| split(&Query::parse(text), Pass::Contents).0;
+        assert_eq!(cond("content:o'neil"), ["CONTAINS(System.Search.Contents, '\"o''neil*\"')"]);
+        assert_eq!(cond("content:a%b_c[d"), ["CONTAINS(System.Search.Contents, '\"a%b_c[d*\"')"], "LIKE wildcards mean nothing in CONTAINS");
+        // A quote cannot end the phrase early.
+        assert_eq!(contains("a\"b"), "CONTAINS(System.Search.Contents, '\"a b*\"')");
+        for plain in ["...", "-", "x", "@@", "+"] {
+            let (conditions, _) = split(&Query::parse(plain), Pass::Contents);
+            assert!(conditions.iter().all(|c| !c.contains("CONTAINS")), "{plain}: {conditions:?}");
+        }
+        assert!(cond("ab").iter().all(|c| c.contains("CONTAINS")) && cond("é").iter().all(|c| c.contains("CONTAINS")), "two letters, or one that is not ASCII");
+        assert!(!contents_pass_useful(&Query::parse("x -invoice kind:picture inv*")));
+        assert!(contents_pass_useful(&Query::parse("invoice")) && contents_pass_useful(&Query::parse("content:x")));
+        assert!(contents_pass_useful(&Query::parse("-content:x")), "a content: term in any form is asked");
+        assert!(names_pass_useful(&Query::parse("report")) && !names_pass_useful(&Query::parse("report content:x")));
+    }
+
+    #[test]
     fn wsearch_keeps_matches_strictly_below_root() {
-        let q = Query::parse("report");
+        let rest = |text: &str| split(&Query::parse(text), Pass::Names).1;
+        let q = rest("report");
         assert_eq!(classify(r"C:\Users\me", r"C:\Users\me\Docs\Report.txt", &q), Some(true));
         assert_eq!(classify(r"C:\", r"C:\a\report.txt", &q), Some(true));
         assert_eq!(classify(r"C:\Users\me", r"C:\Users\meow\report.txt", &q), None, "a sibling with the same prefix");
         assert_eq!(classify(r"C:\Users\me\Documentos", r"C:\Users\me\Documents\report.txt", &q), None, "SCOPE resolved elsewhere");
-        assert_eq!(classify(r"C:\Users\me", r"C:\Users\me\report-dir\other.txt", &q), Some(false), "only the name matches");
-        assert_eq!(classify(r"C:\Users\me", r"C:\Users\me", &Query::parse("me")), None);
-        assert_eq!(classify(r"C:\Users\me", r"C:\Users\me\Docs\Report.txt", &Query::parse("report kind:picture")), Some(false), "the filters too");
+        assert_eq!(classify(r"C:\Users\me", r"C:\Users\me", &q), None);
+        assert_eq!(classify(r"C:\Users\me", r"C:\Users\me\Docs\Report.txt", &rest("report kind:picture")), Some(false), "the filters too");
+        // A group SQL could not say is checked on the row, by name here.
+        let dir = std::env::temp_dir().join(format!("rexplorer-wsearch-rows-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.display().to_string();
+        let (hit, miss) = (dir.join("report.txt"), dir.join("other.txt"));
+        std::fs::write(&hit, b"x").unwrap();
+        std::fs::write(&miss, b"x").unwrap();
+        let mixed = rest("report OR kind:picture");
+        let got = [classify(&root, &hit.display().to_string(), &mixed), classify(&root, &miss.display().to_string(), &mixed)];
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, [Some(true), Some(false)]);
+    }
+
+    #[test]
+    fn wsearch_row_path_comes_from_the_url() {
+        // As the index gives them: `file:`, forward slashes, nothing escaped (measured on names with spaces, `#`, `%`,
+        // `&`, `+`, `'`, `[` and accented letters; this index held no emoji, `;` or UNC path).
+        let odd = "a b #1 %20 50% ñ é 😀 o'neil ;+&[x]";
+        assert_eq!(url_path(&format!("file:C:/Users/me/Documentos/{odd}.txt")).as_deref(), Some(format!(r"C:\Users\me\Documentos\{odd}.txt").as_str()));
+        assert_eq!(url_path("FILE:c:/x").as_deref(), Some(r"c:\x"));
+        assert_eq!(url_path("file:///C:/x/y").as_deref(), Some(r"C:\x\y"));
+        assert_eq!(url_path("file://server/share/a b.txt").as_deref(), Some(r"\\server\share\a b.txt"));
+        for bad in ["", "file:", "file://server", "file:relative/x", "mapi://{S-1-5}/x", "csc://C:/x", "fil"] {
+            assert_eq!(url_path(bad), None, "{bad}");
+        }
+        // The row of a file in a moved Documents folder: its URL is below the searched folder, its display path is not.
+        let q = split(&Query::parse("report"), Pass::Names).1;
+        let row = url_path("file:C:/Users/me/Documentos/sub/report.txt").unwrap();
+        assert_eq!(classify(r"C:\Users\me\Documentos", &row, &q), Some(true));
+        assert_eq!(classify(r"C:\Users\me", &row, &q), Some(true));
+    }
+
+    #[test]
+    fn wsearch_contents_pass_does_not_check_the_name_again() {
+        // The row's name holds no word: the index found it by its contents, and the SQL groups are trusted.
+        let (conditions, rest) = split(&Query::parse("budget"), Pass::Contents);
+        assert_eq!(conditions.len(), 1);
+        assert_eq!(classify(r"C:\Users\me", r"C:\Users\me\Docs\notes.txt", &rest), Some(true));
+        let (_, rest) = split(&Query::parse("content:budget report"), Pass::Contents);
+        assert_eq!(classify(r"C:\Users\me", r"C:\Users\me\Docs\notes.txt", &rest), Some(true));
+        // Whereas a group left out is still checked by its names.
+        let (_, rest) = split(&Query::parse("budget kind:folder"), Pass::Contents);
+        assert_eq!(classify(r"C:\Users\me", r"C:\Users\me\Docs\notes.txt", &rest), Some(false));
     }
 
     #[test]
@@ -294,7 +454,34 @@ mod tests {
         let Ok(index) = Index::open() else { return };
         let root = std::env::temp_dir().join(format!("rexplorer-wsearch-{}", std::process::id()));
         let mut found = Vec::new();
-        let _ = index.query(&root.display().to_string(), &Query::parse("needle"), &AtomicBool::new(false), &mut |p| found.extend(p));
+        for pass in [Pass::Names, Pass::Contents] {
+            let _ = index.query(&root.display().to_string(), &Query::parse("needle"), pass, &AtomicBool::new(false), &mut |p| found.extend(p));
+        }
         assert!(found.is_empty(), "{found:?}");
+    }
+
+    /// Run by hand against the real index: `REXPLORER_LIVE_ROOT=<folder> cargo test --release -p rexplorer-core --lib
+    /// wsearch_live -- --ignored --nocapture`. Prints counts and error codes only, never paths.
+    #[test]
+    #[ignore = "reads the machine's real index"]
+    fn wsearch_live_contents_and_negations() {
+        let _c = crate::com::ComInit::mta();
+        let index = Index::open().unwrap();
+        let root = std::env::var("REXPLORER_LIVE_ROOT").unwrap();
+        for (text, pass) in [
+            ("the", Pass::Names),
+            ("the", Pass::Contents),
+            ("content:invoice", Pass::Contents),
+            ("content:the -content:invoice", Pass::Contents),
+            ("-content:invoice", Pass::Contents),
+            ("the -name:*.txt", Pass::Names),
+            ("*.pdf", Pass::Names),
+            ("?.txt OR *.md", Pass::Names),
+            ("the NOT a", Pass::Names),
+        ] {
+            let mut n = 0;
+            let r = index.query(&root, &Query::parse(text), pass, &AtomicBool::new(false), &mut |p| n += p.len());
+            eprintln!("{pass:?} {text:?}: {n} rows, {}", r.map_or_else(|e| format!("error {:#x}", e.code().0), |()| "ok".into()));
+        }
     }
 }

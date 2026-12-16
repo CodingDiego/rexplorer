@@ -153,15 +153,17 @@ impl VolumeIndex {
         None
     }
 
-    /// Entries whose file name answers `query` (its filters read from disk); at most `limit` resolvable paths.
-    /// Setting `cancel` ends the scan.
+    /// Entries whose file name answers `query` (what the name does not decide read from disk); at most `limit`
+    /// resolvable paths. Setting `cancel` ends the scan.
     pub fn search(&self, query: &Query, limit: usize, cancel: &AtomicBool) -> Vec<PathBuf> {
         self.entries
             .iter()
             .take_while(|_| !cancel.load(Ordering::Relaxed))
-            .filter(|(_, e)| query.name_matches(&e.name))
-            .filter_map(|(&frn, _)| self.path_of(frn))
-            .filter(|p| !query.needs_meta() || query.path_matches(p))
+            .filter_map(|(&frn, e)| match query.name_verdict(&e.name) {
+                Some(false) => None,
+                Some(true) => self.path_of(frn),
+                None => self.path_of(frn).filter(|p| query.path_matches(p)),
+            })
             .take(limit)
             .collect()
     }
@@ -238,5 +240,20 @@ mod tests {
         let a = Query::parse("A");
         assert_eq!(idx.search(&a, 5, &AtomicBool::new(false)), vec![PathBuf::from("C:\\a")]);
         assert!(idx.search(&a, 5, &AtomicBool::new(true)).is_empty());
+    }
+
+    #[test]
+    fn search_takes_wildcards_and_operators() {
+        let e = |name: &str| Entry { parent: 5, name: name.into() };
+        let entries = HashMap::from([(5, e("")), (10, e("a.txt")), (11, e("b.pdf")), (12, e("c.txt.bak"))]);
+        let idx = VolumeIndex { drive: 'C', entries };
+        let found = |q: &str| {
+            let mut v = idx.search(&Query::parse(q), 9, &AtomicBool::new(false));
+            v.sort();
+            v
+        };
+        assert_eq!(found("*.txt"), [PathBuf::from("C:\\a.txt")]);
+        assert_eq!(found("*.txt OR *.pdf"), [PathBuf::from("C:\\a.txt"), PathBuf::from("C:\\b.pdf")]);
+        assert_eq!(found("txt -bak"), [PathBuf::from("C:\\a.txt")]);
     }
 }

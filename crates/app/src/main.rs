@@ -27,6 +27,7 @@ mod mailbox;
 mod nav;
 mod palette;
 mod panes;
+mod places;
 mod preview_pane;
 mod rtl;
 mod session;
@@ -278,8 +279,11 @@ pub(crate) struct App {
     home: HWND,
     /// After New > ...: start renaming the item that appears in this folder (parsing name, names before).
     new_item: Option<(String, std::collections::HashSet<String>)>,
-    /// The parsing name of the item the list's label edit was opened on; its commit renames only that item.
-    renaming: Option<String>,
+    /// The item the list's label edit was opened on; its commit renames that item (and `others`, when several were selected).
+    renaming: Option<list::Renaming>,
+    /// Set by `list::begin_rename` around its LVM_EDITLABELW: only that edit may rename every selected item (Tab, Shift+Tab
+    /// and a click on a name open one for their own row).
+    edit_many: bool,
     /// F11: the window placement and style to return to, while full screen.
     fullscreen: Option<(WINDOWPLACEMENT, isize)>,
     /// The rounded field the window paints behind the search Edit.
@@ -325,6 +329,8 @@ pub(crate) struct App {
     dim_row: Option<usize>,
     /// Undo and redo of the file operations made here (Ctrl+Z / Ctrl+Y).
     undo: rexplorer_core::undo::Log,
+    /// Total and free bytes of This PC's drives, read by workers.
+    space: places::Spaces,
 }
 
 fn main() -> Result<()> {
@@ -479,6 +485,7 @@ fn main() -> Result<()> {
             home: HWND::default(),
             new_item: None,
             renaming: None,
+            edit_many: false,
             fullscreen: None,
             search_field: RECT::default(),
             crumb_icon: HICON::default(),
@@ -508,6 +515,7 @@ fn main() -> Result<()> {
             cut: Default::default(),
             dim_row: None,
             undo: Default::default(),
+            space: Default::default(),
         }));
         let hwnd = CreateWindowExW(
             rtl::layout(),
@@ -810,6 +818,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 nav::on_enum_done(app, d);
             }
         }
+        places::WM_PC_SPACE => {
+            if let Some(r) = places::SPACE.take(hwnd) {
+                places::on_space(app, r);
+            }
+        }
+        places::WM_DEVICES => places::on_devices(app),
         WM_CRUMB_ITEMS => {
             if let Some(c) = ui::CRUMB_ITEMS.take(hwnd) {
                 ui::on_crumb_items(app, c);
@@ -976,6 +990,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // Workers that finish later fail to post and queue nothing.
             UPDATE_FOUND.forget(hwnd);
             nav::ENUM_DONE.forget(hwnd);
+            places::SPACE.forget(hwnd);
             ui::CRUMB_ITEMS.forget(hwnd);
             source::SEARCH_BATCH.forget(hwnd);
             source::BROWSER_NAV.forget(hwnd);
@@ -1074,7 +1089,10 @@ unsafe fn on_command(app: *mut App, cmd: u16) {
         CMD_BACK => nav::go_back(app),
         CMD_FORWARD => nav::go_forward(app),
         CMD_UP => nav::go_up(app),
-        CMD_REFRESH => nav::refresh(app),
+        CMD_REFRESH => {
+            places::refresh_pressed(app);
+            nav::refresh(app)
+        }
         CMD_ADDRESS => ui::show_edit(app),
         CMD_ADDRESS_HISTORY => ui::address_history(app),
         CMD_EXPLORER => {

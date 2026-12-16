@@ -164,8 +164,8 @@ fn terminated<T: Copy + PartialEq>(units: &[T], nul: T) -> impl Iterator<Item = 
     units[..end].split(move |u| *u == nul).take_while(|s| !s.is_empty()).take(MAX_DROP_FILES)
 }
 
-/// An ANSI path in the system code page, as DragQueryFileW converts it.
-fn ansi_to_string(bytes: &[u8]) -> String {
+/// Text in the system ANSI code page (an ANSI path as DragQueryFileW converts it, a text file that is not UTF-8).
+pub(crate) fn ansi_to_string(bytes: &[u8]) -> String {
     use windows::Win32::Globalization::{CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
     let mut buf = vec![0u16; bytes.len()];
     let n = unsafe { MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, Some(&mut buf)) };

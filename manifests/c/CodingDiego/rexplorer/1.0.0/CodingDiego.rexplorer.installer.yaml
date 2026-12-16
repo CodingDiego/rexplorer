@@ -1,6 +1,6 @@
 # Draft for microsoft/winget-pkgs, not submitted yet. Manifest schema 1.6.0 (every field used exists there, so winget 1.6 reads it).
-# InstallerSha256 values are the v0.2.0 release assets' SHA-256 (gh release view v0.2.0). Not checked against the zip contents:
-# confirm RelativeFilePath by listing the zip before submitting.
+# InstallerSha256 values are the v1.0.0 release assets' SHA-256 (gh release view v1.0.0). RelativeFilePath was
+# checked against the listing of both zips on 2026-12-15.
 # The exe installs itself as a normal per-user program (rexplorer.exe --install --quiet): it copies itself to
 # %LOCALAPPDATA%\Programs\rexplorer, adds a Start menu shortcut and the Apps and Features entry HKCU\...\Uninstall\rexplorer
 # (ProductCode below), whose UninstallString is "<dir>\rexplorer.exe" --uninstall --quiet. It changes no folder or
@@ -8,7 +8,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 
 PackageIdentifier: CodingDiego.rexplorer
-PackageVersion: 0.2.0
+PackageVersion: 1.0.0
 MinimumOSVersion: 10.0.19045.0
 InstallerType: zip
 NestedInstallerType: exe
@@ -29,13 +29,13 @@ AppsAndFeaturesEntries:
 Installers:
   - Architecture: x64
     NestedInstallerFiles:
-      - RelativeFilePath: rexplorer-0.2.0-x64\rexplorer.exe
-    InstallerUrl: https://github.com/CodingDiego/rexplorer/releases/download/v0.2.0/rexplorer-0.2.0-x64.zip
-    InstallerSha256: 00910B813482280955DEB62180BCD0C3E1DE314A6A039DA9F142C85ACF1E88D8
+      - RelativeFilePath: rexplorer-1.0.0-x64\rexplorer.exe
+    InstallerUrl: https://github.com/CodingDiego/rexplorer/releases/download/v1.0.0/rexplorer-1.0.0-x64.zip
+    InstallerSha256: 34EB9EF72D716A3E729B8E16576EDE94CF2B3C239387F59FB2F96CB1896616DB
   - Architecture: arm64
     NestedInstallerFiles:
-      - RelativeFilePath: rexplorer-0.2.0-arm64\rexplorer.exe
-    InstallerUrl: https://github.com/CodingDiego/rexplorer/releases/download/v0.2.0/rexplorer-0.2.0-arm64.zip
-    InstallerSha256: 0451ACA0B686BAE62FB20B7751DFA5F18AFD5BA04B4742566C6E02F703E758EE
+      - RelativeFilePath: rexplorer-1.0.0-arm64\rexplorer.exe
+    InstallerUrl: https://github.com/CodingDiego/rexplorer/releases/download/v1.0.0/rexplorer-1.0.0-arm64.zip
+    InstallerSha256: E0AA45DF905C7CE6EDF7FF73FA0D4B2FDB344C4BDDA9A79E499AC035946D8B07
 ManifestType: installer
 ManifestVersion: 1.6.0

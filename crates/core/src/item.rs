@@ -245,10 +245,7 @@ impl ShellItem {
     fn rename_long(&mut self, path: &str, new_name: &str, literal: bool) -> Result<()> {
         // A \\?\ path keeps trailing dots and spaces literally; Explorer drops them (and so "." and ".." go empty).
         let new_name = new_name.trim_end_matches(['.', ' ']);
-        if new_name.is_empty()
-            || crate::archive::is_device_name(new_name)
-            || new_name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
-        {
+        if !is_file_name(new_name) || crate::archive::is_device_name(new_name) {
             return Err(ERROR_INVALID_NAME.to_hresult().into());
         }
         let old = std::path::Path::new(path);
@@ -269,6 +266,12 @@ impl ShellItem {
         }
         Ok(())
     }
+}
+
+/// Whether `name` is one plain file name, never a path: not empty, `.` or `..`, and without a separator, drive or
+/// stream colon, wildcard, quote, angle bracket, pipe or control character.
+pub fn is_file_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains(|c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c))
 }
 
 /// `\\?\C:\x` or `\\?\UNC\server\share\x`: the form Win32 file calls take past MAX_PATH.
@@ -303,6 +306,16 @@ mod tests {
         assert_eq!(verbatim(Path::new(r"C:\a\b.txt")), r"\\?\C:\a\b.txt");
         assert_eq!(verbatim(Path::new(r"\\srv\share\b.txt")), r"\\?\UNC\srv\share\b.txt");
         assert_eq!(verbatim(Path::new(r"\\?\C:\a")), r"\\?\C:\a");
+    }
+
+    #[test]
+    fn is_file_name_takes_only_a_plain_name() {
+        for ok in ["a.txt", "new (1).jpg", "..a", "a..", ".hidden", "a b", "ñ.md"] {
+            assert!(is_file_name(ok), "{ok:?}");
+        }
+        for bad in ["", ".", "..", r"..\x.jpg", r"sub\y.jpg", "a/b", "a:b", r"C:\x", "a*b", "a?b", "a\"b", "a<b", "a>b", "a|b", "a\tb", "a\0b"] {
+            assert!(!is_file_name(bad), "{bad:?}");
+        }
     }
 
     #[test]
