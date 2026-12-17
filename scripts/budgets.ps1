@@ -23,6 +23,7 @@
 # The budgets were measured on a 12-core laptop; a shared CI runner is slower, so pass looser values there.
 # Safety: the app runs on a scratch %APPDATA% and %LOCALAPPDATA%, scratch install folder and scratch registry base, is driven only by
 # window messages to its own window and is killed by pid. No input is sent.
+# To run it while you use the PC: scripts\headless.ps1 scripts\budgets.ps1 (a hidden desktop).
 param([string]$Exe = (Join-Path (Split-Path $PSScriptRoot -Parent) 'target\release\rexplorer.exe'),
   [int]$Runs = 5, [double]$StartMs = 400, [double]$ListMs = 400, [double]$IdlePct = 0.5, [int]$IdleSeconds = 10, [switch]$Focus,
   [double]$ChurnPerSec = 1, [int]$ChurnSeconds = 10, [double]$UiMs = 100)
@@ -46,10 +47,10 @@ public static class B {
   [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr h, int id);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-  // First visible top-level window of process `pid`.
+  // The visible top-level window of process `pid` that has painted (the app marks it).
   public static IntPtr OfProcess(uint pid) {
     IntPtr found = IntPtr.Zero;
-    EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p); if (p == pid && IsWindowVisible(h)) { found = h; return false; } return true; }, IntPtr.Zero);
+    EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p); if (p == pid && IsWindowVisible(h) && GetProp(h, "rexplorer.painted") != IntPtr.Zero) { found = h; return false; } return true; }, IntPtr.Zero);
     return found;
   }
 }

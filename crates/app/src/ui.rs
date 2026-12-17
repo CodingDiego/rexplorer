@@ -116,10 +116,7 @@ pub(crate) unsafe fn create_children(app: *mut App) -> Result<()> {
     // Neither box has a label next to it, so screen readers would announce a nameless edit (#25).
     let _ = rexplorer_core::access::set_name((*app).search, tr("tb.search_cue"));
     let _ = rexplorer_core::access::set_name((*app).addr, tr("tb.address_name"));
-    let _ = SetWindowSubclass((*app).search, Some(source::search_subclass), 2, app as usize);
-    edit::attach((*app).search);
-    let _ = edit::autocomplete((*app).addr); // before attach: the word-delete subclass must stay outermost
-    edit::attach((*app).addr);
+    attach_edits(app);
     let terminal = tip("tb.terminal", "Ctrl+`");
     (*app).tools = toolbar::create(hwnd, ID_TOOLS, &[(0xE756, CMD_TERMINAL, &terminal), (0xE968, CMD_CONNECT, tr("tb.connect"))])?;
     let _ = SetWindowTextW((*app).tools, &HSTRING::from(tr("tb.tools_name")));
@@ -152,7 +149,7 @@ pub(crate) unsafe fn create_children(app: *mut App) -> Result<()> {
     let header = HWND(SendMessageW((*app).list, LVM_GETHEADER, None, None).0 as *mut c_void);
     // The header only reports a hot column (draw_header's hover fill) with HDS_HOTTRACK, which the ListView leaves off.
     SetWindowLongPtrW(header, GWL_STYLE, GetWindowLongPtrW(header, GWL_STYLE) | HDS_HOTTRACK as isize);
-    let _ = SetWindowSubclass(header, Some(list::header_subclass), 1, 0);
+    let _ = SetWindowSubclass(header, Some(list::header_subclass), 1, app as usize);
     list::register_drop(app);
     (*app).home = home::create(hwnd, ID_HOME)?;
     list::register_folder_drops(app);
@@ -171,13 +168,31 @@ pub(crate) unsafe fn create_children(app: *mut App) -> Result<()> {
     Ok(())
 }
 
+/// The key handling of the search box and the address bar; the word-delete keys outermost.
+unsafe fn attach_edits(app: *mut App) {
+    let _ = SetWindowSubclass((*app).search, Some(source::search_subclass), 2, app as usize);
+    edit::attach((*app).search);
+    edit::attach((*app).addr);
+}
+
+/// The two boxes' drop-downs of suggestions, after the first paint: loading the system's takes a tenth of the startup.
+/// Our key handling goes back on top of theirs, so Escape reaches the search box's first (it closes an open list).
+pub(crate) unsafe fn attach_drop_downs(app: *mut App) {
+    let _ = RemoveWindowSubclass((*app).search, Some(source::search_subclass), 2);
+    edit::detach((*app).search);
+    edit::detach((*app).addr);
+    let _ = edit::search_suggestions((*app).search, app);
+    let _ = edit::autocomplete((*app).addr);
+    attach_edits(app);
+}
 
 /// The list's extended styles that follow the profile: single click with its underlining, check boxes.
-pub(crate) const LIST_EX_PROFILE: u32 = LVS_EX_ONECLICKACTIVATE | LVS_EX_UNDERLINEHOT | LVS_EX_UNDERLINECOLD | LVS_EX_CHECKBOXES;
+pub(crate) const LIST_EX_PROFILE: u32 = LVS_EX_ONECLICKACTIVATE | LVS_EX_UNDERLINEHOT | LVS_EX_UNDERLINECOLD | LVS_EX_CHECKBOXES | LVS_EX_INFOTIP;
 
 pub(crate) fn list_ex(p: &Profile) -> u32 {
     let underline = if p.underline_titles == "always" { LVS_EX_UNDERLINEHOT | LVS_EX_UNDERLINECOLD } else { LVS_EX_UNDERLINEHOT };
     (if p.single_click { LVS_EX_ONECLICKACTIVATE | underline } else { 0 }) | if p.item_checkboxes { LVS_EX_CHECKBOXES } else { 0 }
+        | if p.item_tips { LVS_EX_INFOTIP } else { 0 }
 }
 
 /// Sets the profile's extended list styles; the check boxes' state images come from our own dispinfo answers.
@@ -190,7 +205,7 @@ pub(crate) unsafe fn sync_list_style(app: *mut App) {
     // LVIS_CUT: cut files show a faded icon (fill_dispinfo).
     SendMessageW(list, LVM_SETCALLBACKMASK, Some(WPARAM((LVIS_CUT.0 | if p.item_checkboxes { LVIS_STATEIMAGEMASK.0 } else { 0 }) as usize)), None);
     if p.item_checkboxes {
-        let checks = check_images(&(*app).theme, GetDpiForWindow((*app).hwnd) as i32);
+        let checks = check_images(&(*app).theme, theme::text_dpi(GetDpiForWindow((*app).hwnd)) as i32);
         let auto = HIMAGELIST(SendMessageW(list, LVM_SETIMAGELIST, Some(WPARAM(LVSIL_STATE as usize)), Some(LPARAM(checks.0))).0);
         if auto.0 != 0 && auto != checks {
             let _ = ImageList_Destroy(Some(auto));
@@ -199,8 +214,8 @@ pub(crate) unsafe fn sync_list_style(app: *mut App) {
 }
 
 /// The list's check box state images (1 unchecked, 2 checked) in the theme's colors: the system's stay light
-/// on the dark list.
-unsafe fn check_images(t: &Theme, dpi: i32) -> HIMAGELIST {
+/// on the dark list, and keep their size at a larger text size. Pass the text DPI (`theme::text_dpi`).
+pub(crate) unsafe fn check_images(t: &Theme, dpi: i32) -> HIMAGELIST {
     const KEY: u32 = 0x00FF_00FF;
     let g = 16 * dpi / 96;
     let il = ImageList_Create(g, g, ILC_COLOR32, 2, 0);
@@ -449,7 +464,9 @@ pub(crate) unsafe fn paint(app: *mut App) {
         let _ = DeleteObject(glyphs.into());
     }
     let _ = EndPaint(hwnd, &ps);
-    crate::instance::signal_painted(hwnd);
+    if crate::instance::signal_painted(hwnd) {
+        SetTimer(Some(hwnd), crate::TIMER_DROP_DOWNS, 1, None);
+    }
 }
 
 // ---- address Edit over the breadcrumb ----------------------------------------------------------
@@ -482,6 +499,28 @@ pub(crate) unsafe fn show_edit(app: *mut App) {
     let _ = SetWindowPos(addr, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
     let _ = SetFocus(Some(addr));
     SendMessageW(addr, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+}
+
+/// Right-click on the breadcrumb, or Shift+F10 and the Menu key with it focused: Copy address and Edit address.
+/// `at`: the screen point of a keyboard-opened menu, else the cursor.
+pub(crate) unsafe fn crumbs_menu(app: *mut App, at: Option<POINT>) {
+    let pt = at.unwrap_or_else(|| {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        pt
+    });
+    let entries = [Entry::new(CMD_COPY_ADDRESS as usize, tr("menu.crumb.copy"), 0xE8C8), Entry::new(CMD_ADDRESS as usize, tr("menu.crumb.edit"), 0xE70F)];
+    if let Some(id) = pick_entries(app, &entries, pt.x, pt.y) {
+        on_command(app, id as u16);
+    }
+}
+
+/// Copy address: the text the bar shows for the place, to the clipboard. A password in an FTP address is not in it.
+pub(crate) unsafe fn copy_address(app: *mut App) {
+    let Some(text) = source(app).map(|s| crate::connect::redact(&s.editing_name())).filter(|t| !t.is_empty()) else { return };
+    if rexplorer_core::dragdrop::set_clipboard_text((*app).hwnd, &text).is_err() {
+        let _ = MessageBeep(MB_OK);
+    }
 }
 
 /// F4, Explorer's address dropdown: the bar opens for typing with the places last gone to listed under it, newest
@@ -688,20 +727,27 @@ pub(crate) unsafe fn crumb_dropdown(app: *mut App, index: usize, at: Option<POIN
     let at_pt = at.unwrap_or(pt);
     let token = CRUMB_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let (hwnd, generation, keyboard) = ((*app).hwnd.0 as isize, (*app).generation, at.is_some());
+    let show = ((*app).profile.show_hidden, (*app).profile.show_protected);
     std::thread::spawn(move || {
         background_priority();
         let _com = ComInit::mta();
-        let items = (|| {
-            let folder = ShellFolder::from_pidl(&pidl).ok()?;
-            let mut items = folder.subfolders_up_to(2000).ok()?;
-            items.retain(|i| i.is_folder() && !i.is_hidden());
-            items.sort_by(|a, b| folder.compare(0, a, b));
-            // shortcut: a menu past a few hundred entries is unusable anyway; a scrolling flyout would replace it
-            items.truncate(500);
+        let items = ShellFolder::from_pidl(&pidl).ok().and_then(|folder| {
+            let items = crumb_folders(&folder, show)?;
             Some(items.iter().map(|it| (it.display_name(), folder.child_pidl(it))).collect())
-        })();
+        });
         let _ = CRUMB_ITEMS.post(hwnd, WM_CRUMB_ITEMS, CrumbItems { token, generation, at: at_pt, keyboard, items });
     });
+}
+
+/// The subfolders a breadcrumb's drop-down lists: those the list shows under the two settings `show` (hidden,
+/// protected), in the folder's order, at most 500.
+fn crumb_folders(folder: &ShellFolder, show: (bool, bool)) -> Option<Vec<ShellItem>> {
+    let mut items = folder.subfolders_up_to(2000).ok()?;
+    items.retain(|i| i.is_folder() && i.is_shown(show.0, show.1));
+    rexplorer_core::folder::stable_sort_by(&mut items, |a, b| folder.compare(0, a, b));
+    // shortcut: a menu past a few hundred entries is unusable anyway; a scrolling flyout would replace it
+    items.truncate(500);
+    Some(items)
 }
 
 /// Listed dropdowns, for WM_CRUMB_ITEMS.
@@ -737,6 +783,11 @@ pub(crate) unsafe fn more_menu(app: *mut App) {
         (CMD_REGISTER as usize, tr("menu.more.register").to_string())
     };
     let mut entries = vec![
+        (CMD_SELECT_ALL as usize, hinted("menu.more.select_all", "Ctrl+A")),
+        (CMD_SELECT_NONE as usize, tr("menu.more.select_none").to_string()),
+        (CMD_INVERT as usize, hinted("menu.more.invert", "Ctrl+I")),
+        (CMD_PROPERTIES as usize, hinted("menu.more.properties", "Alt+Enter")),
+        (0, String::new()),
         (CMD_FOLDER_TREE as usize, tr("menu.view.folder_tree").to_string()),
         (0, String::new()),
         (CMD_PIN as usize, hinted("menu.more.pin_home", "Ctrl+D")),
@@ -749,6 +800,14 @@ pub(crate) unsafe fn more_menu(app: *mut App) {
         (0, String::new()),
         (CMD_ABOUT as usize, tr("menu.more.about").to_string()),
     ];
+    // The open Recycle Bin's whole contents; left out elsewhere, as a menu entry cannot be greyed here.
+    if list::bin_has_items(app) {
+        entries.insert(4, (CMD_RESTORE_ALL as usize, tr("menu.more.restore_all").to_string()));
+    }
+    // A menu entry cannot be greyed here: with nothing to undo it is left out.
+    if (*app).undo.can_undo() {
+        entries.insert(0, (CMD_UNDO as usize, hinted("menu.more.undo", "Ctrl+Z")));
+    }
     // The keyboard's way to the update notice's page.
     if let Some(v) = UPDATE.get() {
         entries.push((CMD_UPDATE as usize, trf("menu.more.update", &[("version", v)])));
@@ -1074,9 +1133,20 @@ pub(crate) unsafe fn selected_bytes(app: *mut App, selected: usize) -> Option<u6
     }
 }
 
+/// The status bar's two view buttons: shown unless Home is, the one for the view in force marked.
+pub(crate) unsafe fn sync_view_buttons(app: *mut App) {
+    let active = match (*app).views.view {
+        views::View::Details => Some(0),
+        views::View::Icons => Some(1),
+        _ => None,
+    };
+    statusbar::set_view_buttons((*app).status, !IsWindowVisible((*app).home).as_bool(), active);
+}
+
 /// The status bar and the command bar's enabled states.
 pub(crate) unsafe fn update_status(app: *mut App) {
     commands::update(app);
+    sync_view_buttons(app);
     let right = match UPDATE.get() {
         Some(v) => format!("{}  \u{b7}  {}", trf("status.update", &[("version", v)]), (*app).profile.name),
         None => (*app).profile.name.clone(),
@@ -1086,7 +1156,8 @@ pub(crate) unsafe fn update_status(app: *mut App) {
     }
     let count = source(app).map_or(0, |s| s.len());
     let selected = SendMessageW((*app).list, LVM_GETSELECTEDCOUNT, None, None).0 as usize;
-    let mut left = statusbar::summary(count, selected, selected_bytes(app, selected));
+    let held = listing(app).map_or(0, |l| l.held.len());
+    let mut left = statusbar::summary(count, held, selected, selected_bytes(app, selected));
     if let Some(Source::Shell(l)) = source(app)
         && let Some(e) = &l.denied {
             left = trf("status.access_denied", &[("error", e)]);
@@ -1107,8 +1178,28 @@ pub(crate) unsafe fn update_status(app: *mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_bare_menu_key, is_fs_path, next_pane, panes_in_order};
+    use super::{crumb_folders, is_bare_menu_key, is_fs_path, next_pane, panes_in_order};
     use windows::Win32::UI::WindowsAndMessaging::{SC_CLOSE, SC_KEYMENU};
+
+    #[test]
+    fn a_crumbs_drop_down_shows_the_folders_the_list_shows() {
+        use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, SetFileAttributesW};
+        let _com = rexplorer_core::com::ComInit::mta();
+        let dir = std::env::temp_dir().join(format!("rexplorer-crumb-folders-{}", std::process::id()));
+        for d in ["plain", "hidden", "protected"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let set = |d: &str, a| unsafe { SetFileAttributesW(&windows::core::HSTRING::from(dir.join(d).as_os_str()), a) }.unwrap();
+        set("hidden", FILE_ATTRIBUTE_HIDDEN);
+        set("protected", FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+        let folder = rexplorer_core::ShellFolder::parse(&dir.display().to_string()).unwrap();
+        let names = |show| crumb_folders(&folder, show).unwrap().iter().map(|i| i.file_name()).collect::<Vec<_>>();
+        let got = [names((false, false)), names((true, false)), names((true, true))];
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got[0], ["plain"]);
+        assert_eq!(got[1], ["hidden", "plain"]);
+        assert_eq!(got[2], ["hidden", "plain", "protected"]);
+    }
 
     #[test]
     fn alt_or_f10_alone_is_the_menu_key() {

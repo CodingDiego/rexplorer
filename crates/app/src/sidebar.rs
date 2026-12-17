@@ -14,7 +14,7 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, W
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{ROLE_SYSTEM_LIST, ROLE_SYSTEM_LISTITEM};
-use windows::Win32::UI::Controls::{NMHDR, WM_MOUSELEAVE};
+use windows::Win32::UI::Controls::{NMHDR, SetScrollInfo, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_UP,
@@ -50,13 +50,14 @@ pub struct Row {
     pub icon: Option<HICON>,
     /// Drawn with a pin at its end, as Explorer's navigation pane marks what Quick Access has pinned.
     pub pinned: bool,
+    /// A bookmark whose target has not answered: a plain folder icon, and no drop.
+    pub plain: bool,
 }
 
 // ---- pure model -----------------------------------------------------------------------------
 
 const TOP: i32 = 8;
 const HEADER: i32 = 28;
-const ROW: i32 = 28;
 const GAP: i32 = 8;
 const INSET: i32 = 8;
 
@@ -78,8 +79,8 @@ pub fn layout(rows: &[Row], dpi: u32) -> Vec<RECT> {
         if i == 0 || rows[i - 1].section != r.section {
             y += if i > 0 { scale(GAP, dpi) } else { 0 } + if r.section.is_empty() { 0 } else { scale(HEADER, dpi) };
         }
-        out.push(RECT { left: 0, top: y, right: 0, bottom: y + scale(ROW, dpi) });
-        y += scale(ROW, dpi);
+        out.push(RECT { left: 0, top: y, right: 0, bottom: y + scale(crate::views::row(), dpi) });
+        y += scale(crate::views::row(), dpi);
     }
     out
 }
@@ -140,6 +141,8 @@ struct State {
     rows: Vec<Row>,
     rects: Vec<RECT>,
     rects_dpi: u32,
+    /// The row height `rects` were made for (the compact view changes it).
+    rects_row: i32,
     current: String,
     selected: Option<usize>,
     /// The keyboard row (the dotted outline), while the sidebar has the focus.
@@ -150,6 +153,8 @@ struct State {
     pressed: Option<usize>,
     tracking: bool,
     scroll: i32,
+    /// What the scroll bar was last told (content height, page, position): it is set again only when one changes.
+    bar: (i32, i32, i32),
     theme: Theme,
     font: HFONT,
     header_font: HFONT,
@@ -161,15 +166,24 @@ struct State {
 impl State {
     unsafe fn sync(&mut self, hwnd: HWND) {
         let dpi = row_dpi(hwnd);
-        if self.rects_dpi != dpi || self.rects.len() != self.rows.len() {
+        if self.rects_dpi != dpi || self.rects_row != crate::views::row() || self.rects.len() != self.rows.len() {
             self.rects = layout(&self.rows, dpi);
             self.rects_dpi = dpi;
+            self.rects_row = crate::views::row();
         }
         // Keep the scroll inside the content.
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
         let content = self.rects.last().map_or(0, |r| r.bottom + scale(TOP, dpi));
         self.scroll = self.scroll.clamp(0, (content - rc.bottom).max(0));
+        // The bar shows only while the rows do not fit, as the list's. Showing or hiding it changes the client's width,
+        // not its height, so the WM_SIZE it sends (back into `sync`) finds nothing changed. Last: that WM_SIZE re-enters.
+        let bar = (content, rc.bottom, self.scroll);
+        if bar != self.bar {
+            self.bar = bar;
+            let si = SCROLLINFO { cbSize: size_of::<SCROLLINFO>() as u32, fMask: SIF_RANGE | SIF_PAGE | SIF_POS, nMin: 0, nMax: content - 1, nPage: rc.bottom.max(0) as u32, nPos: self.scroll, ..Default::default() };
+            SetScrollInfo(hwnd, SB_VERT, &si, true);
+        }
     }
 
     fn reselect(&mut self) {
@@ -207,6 +221,7 @@ pub fn create(parent: HWND, id: usize) -> Result<HWND> {
             rows: Vec::new(),
             rects: Vec::new(),
             rects_dpi: 0,
+            rects_row: 0,
             current: String::new(),
             selected: None,
             focus: None,
@@ -216,6 +231,7 @@ pub fn create(parent: HWND, id: usize) -> Result<HWND> {
             pressed: None,
             tracking: false,
             scroll: 0,
+            bar: (-1, -1, -1),
             theme: Theme::light(),
             font: HFONT::default(),
             header_font: HFONT::default(),
@@ -227,7 +243,7 @@ pub fn create(parent: HWND, id: usize) -> Result<HWND> {
             WINDOW_EX_STYLE(0),
             w!("RexSidebar"),
             PCWSTR::null(),
-            WS_CHILD | WS_CLIPSIBLINGS,
+            WS_CHILD | WS_CLIPSIBLINGS | WS_VSCROLL,
             0,
             0,
             0,
@@ -245,6 +261,7 @@ pub fn set_theme(hwnd: HWND, t: &Theme) {
         if let Some(s) = state(hwnd) {
             s.theme = t.clone();
             s.header_dpi = 0; // the header font follows the theme's face
+            theme::apply_control(hwnd, t); // the scroll bar's
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
     }
@@ -255,7 +272,7 @@ pub fn set_theme(hwnd: HWND, t: &Theme) {
 pub fn set_rows(hwnd: HWND, rows: Vec<Row>) {
     unsafe {
         let Some(s) = state(hwnd) else { return destroy_icons(&rows) };
-        let key = |r: &Row| (r.section, r.label.clone(), r.target.clone(), r.pinned);
+        let key = |r: &Row| (r.section, r.label.clone(), r.target.clone(), r.pinned, r.plain);
         if s.rows.len() == rows.len() && s.rows.iter().zip(&rows).all(|(a, b)| key(a) == key(b)) {
             return destroy_icons(&rows);
         }
@@ -291,6 +308,24 @@ pub fn select(hwnd: HWND, current: &str) {
 /// The parsing name behind row `index`, empty when there is no such row.
 pub fn target(hwnd: HWND, index: usize) -> String {
     unsafe { state(hwnd).and_then(|s| s.rows.get(index)).map(|r| r.target.clone()).unwrap_or_default() }
+}
+
+/// Row `index` is a bookmark that has not answered (`Row::plain`).
+pub fn is_plain(hwnd: HWND, index: usize) -> bool {
+    unsafe { state(hwnd).and_then(|s| s.rows.get(index)).is_some_and(|r| r.plain) }
+}
+
+/// Marks the row under screen point `pt` (None: none) as where a drag would drop, drawn as the hover: no mouse message
+/// reaches the sidebar during a drag, so the hover is free for it.
+pub fn drag_mark(hwnd: HWND, pt: Option<POINT>) {
+    let row = pt.and_then(|p| row_at_screen(hwnd, p.x, p.y));
+    unsafe {
+        let Some(s) = state(hwnd) else { return };
+        if s.hover != row {
+            s.hover = row;
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
 }
 
 /// Row under screen point (x, y).
@@ -339,7 +374,10 @@ unsafe fn reveal(hwnd: HWND, s: &mut State) {
     let starts_section = (i == 0 || s.rows[i - 1].section != s.rows[i].section) && !s.rows[i].section.is_empty();
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
-    s.scroll = shown(s.scroll, r.top - if starts_section { scale(HEADER, dpi) } else { 0 }, r.bottom, rc.bottom);
+    // The first and the last row bring the space above and below them along.
+    let top = if i == 0 { 0 } else { r.top - if starts_section { scale(HEADER, dpi) } else { 0 } };
+    let bottom = r.bottom + if i + 1 == s.rows.len() { scale(TOP, dpi) } else { 0 };
+    s.scroll = shown(s.scroll, top, bottom, rc.bottom);
     s.sync(hwnd);
 }
 
@@ -422,9 +460,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             s.sync(hwnd);
             return LRESULT(s.rects.get(wparam.0).map_or(-1, |r| (r.top - s.scroll) as isize));
         }
+        // The bar, and touch panning: a window with a scroll bar gets a pan as WM_VSCROLL, as Home does.
+        WM_VSCROLL => {
+            let mut bar = crate::fit::Scroll::default();
+            bar.y = s.scroll;
+            if bar.on_message(hwnd, msg, wparam, scale(crate::views::row(), row_dpi(hwnd))) {
+                s.scroll = bar.y;
+                s.sync(hwnd);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
         WM_MOUSEWHEEL => {
             let delta = (wparam.0 >> 16) as i16 as i32;
-            s.scroll -= delta * 3 * scale(ROW, row_dpi(hwnd)) / 120;
+            s.scroll -= delta * 3 * scale(crate::views::row(), row_dpi(hwnd)) / 120;
             s.sync(hwnd);
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
@@ -487,7 +535,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             } else {
                 let mut rc = RECT::default();
                 let _ = GetClientRect(hwnd, &mut rc);
-                let page = (rc.bottom / scale(ROW, row_dpi(hwnd)).max(1)).max(1) as usize;
+                let page = (rc.bottom / scale(crate::views::row(), row_dpi(hwnd)).max(1)).max(1) as usize;
                 // Keys it does not handle (Shift+F10 among them) go on to DefWindowProc.
                 let Some(f) = step(s.rows.len(), s.focus, key, page) else { return DefWindowProcW(hwnd, msg, wparam, lparam) };
                 s.focus = Some(f);
@@ -633,7 +681,7 @@ mod tests {
     }
 
     fn row(section: &'static str, target: &str) -> Row {
-        Row { section, label: target.to_string(), target: target.to_string(), icon: None, pinned: false }
+        Row { section, label: target.to_string(), target: target.to_string(), icon: None, pinned: false, plain: false }
     }
 
     #[test]
@@ -748,6 +796,79 @@ mod tests {
             assert_eq!(SendMessageW(sb, SM_ROW_TARGET, Some(WPARAM(5)), None).0, -1);
             set_rows(sb, vec![row("Favorites", "C:\\Users"), row("This PC", "C:\\")]);
             assert_eq!(state(sb).unwrap().rows.len(), 2);
+            let _ = DestroyWindow(parent);
+        }
+    }
+
+    #[test]
+    fn a_late_bookmark_answer_keeps_focus_and_scroll() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+        unsafe {
+            let parent = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), PCWSTR::null(), WS_OVERLAPPEDWINDOW, 0, 0, 800, 600, None, None, None, None).unwrap();
+            let sb = create(parent, 7).unwrap();
+            let _ = MoveWindow(sb, 0, 0, 220, 200, false);
+            let rows = |late_answered: bool| -> Vec<Row> {
+                (0..40).map(|i| Row { plain: i == 30 && !late_answered, ..row("Favorites", &format!("C:\\r{i}")) }).collect()
+            };
+            set_rows(sb, rows(false));
+            let _ = SetFocus(Some(sb));
+            let s = state(sb).unwrap();
+            s.focus = Some(30);
+            s.scroll = 500;
+            let top = SendMessageW(sb, SM_ROW_TOP, Some(WPARAM(30)), None).0;
+            let focus = GetFocus();
+            set_rows(sb, rows(true));
+            assert!(!is_plain(sb, 30), "the answered bookmark is a real row now");
+            assert_eq!(state(sb).unwrap().focus, Some(30));
+            assert_eq!(SendMessageW(sb, SM_ROW_TOP, Some(WPARAM(30)), None).0, top, "the scroll stays");
+            assert_eq!(GetFocus(), focus);
+            let _ = DestroyWindow(parent);
+        }
+    }
+
+    #[test]
+    fn the_scroll_bar_shows_only_when_rows_do_not_fit_and_rows_stay_where_they_are_hit() {
+        unsafe {
+            let parent = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), PCWSTR::null(), WS_OVERLAPPEDWINDOW, 0, 0, 800, 600, None, None, None, None).unwrap();
+            let sb = create(parent, 7).unwrap();
+            let _ = MoveWindow(sb, 0, 0, 220, 200, false);
+            // Windows keeps WS_VSCROLL in the style while the bar shows.
+            let shown = || GetWindowLongW(sb, GWL_STYLE) as u32 & WS_VSCROLL.0 != 0;
+            set_rows(sb, (0..3).map(|i| row("Favorites", &format!("C:\\r{i}"))).collect());
+            let _ = SendMessageW(sb, WM_SIZE, None, None);
+            assert!(!shown(), "three rows fit: no bar");
+            let mut full = RECT::default();
+            let _ = GetClientRect(sb, &mut full);
+            set_rows(sb, (0..40).map(|i| row("Favorites", &format!("C:\\r{i}"))).collect());
+            let _ = SendMessageW(sb, WM_SIZE, None, None);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(sb, &mut rc);
+            assert!(shown() && rc.right < full.right, "forty do not: a bar, and the rows lose its width");
+            let before = SendMessageW(sb, SM_ROW_TOP, Some(WPARAM(0)), None).0 as i32;
+            let _ = SendMessageW(sb, WM_VSCROLL, Some(WPARAM(SB_PAGEDOWN.0 as usize)), None);
+            let after = SendMessageW(sb, SM_ROW_TOP, Some(WPARAM(0)), None).0 as i32;
+            assert_eq!(before - after, rc.bottom, "a page down moves the rows a page");
+            assert_eq!(GetScrollPos(sb, SB_VERT), state(sb).unwrap().scroll, "the bar shows where the rows are");
+            // Clicks, drops and the drop mark find rows by screen point: the row drawn there.
+            for i in [5usize, 12, 20] {
+                let top = SendMessageW(sb, SM_ROW_TOP, Some(WPARAM(i)), None).0 as i32;
+                if top < 0 || top + 4 > rc.bottom {
+                    continue;
+                }
+                let mut p = POINT { x: rc.right / 2, y: top + 4 };
+                let _ = ClientToScreen(sb, &mut p);
+                assert_eq!(row_at_screen(sb, p.x, p.y), Some(i), "row {i}");
+            }
+            // Screen readers get the same places.
+            let mut t = access::Tree::default();
+            acc_tree(sb, state(sb).unwrap(), &mut t);
+            assert_eq!(t.items[12].rect.top, SendMessageW(sb, SM_ROW_TOP, Some(WPARAM(12)), None).0 as i32);
+            assert!(t.items[12].rect.right <= rc.right);
+            // End and Home reach the very ends, with the space around the rows.
+            for (key, to) in [(VK_HOME, 0), (VK_END, state(sb).unwrap().bar.0 - rc.bottom), (VK_HOME, 0)] {
+                let _ = SendMessageW(sb, WM_KEYDOWN, Some(WPARAM(key.0 as usize)), None);
+                assert_eq!(state(sb).unwrap().scroll, to);
+            }
             let _ = DestroyWindow(parent);
         }
     }

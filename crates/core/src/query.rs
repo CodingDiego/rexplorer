@@ -209,22 +209,106 @@ fn compare<T: Copy>(raw: &str, parse: impl Fn(&str) -> Option<(T, T)>, unbounded
 /// Words split at spaces outside double quotes; the quotes go. A word that started with a quote is flagged: operators
 /// and a leading `-` do not count in it.
 fn tokens(text: &str) -> Vec<(String, bool)> {
-    let (mut out, mut cur, mut quoted, mut lead) = (Vec::new(), String::new(), false, false);
-    for c in text.chars() {
-        match c {
-            '"' => {
-                lead |= cur.is_empty() && !quoted;
-                quoted = !quoted;
+    token_spans(text).into_iter().map(|(_, _, word, lead)| (word, lead)).collect()
+}
+
+/// `tokens`, each with where it sits in `text` (byte offsets, its quotes included).
+fn token_spans(text: &str) -> Vec<(usize, usize, String, bool)> {
+    let (mut out, mut cur, mut quoted, mut lead, mut start) = (Vec::new(), String::new(), false, false, None);
+    for (at, c) in text.char_indices() {
+        if c.is_whitespace() && !quoted {
+            if let (false, Some(s)) = (cur.is_empty(), start) {
+                out.push((s, at, std::mem::take(&mut cur), lead));
             }
-            c if c.is_whitespace() && !quoted => {
-                out.extend((!cur.is_empty()).then(|| (std::mem::take(&mut cur), lead)));
-                lead = false;
-            }
-            c => cur.push(c),
+            (lead, start) = (false, None);
+            continue;
+        }
+        start.get_or_insert(at);
+        if c == '"' {
+            lead |= cur.is_empty() && !quoted;
+            quoted = !quoted;
+        } else {
+            cur.push(c);
         }
     }
-    out.extend((!cur.is_empty()).then_some((cur, lead)));
+    if let (false, Some(s)) = (cur.is_empty(), start) {
+        out.push((s, text.len(), cur, lead));
+    }
     out
+}
+
+/// The filters the search options menu sets: one family at a time, whatever its key is spelled (`kind:` or `tipo:`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    Kind,
+    Date,
+    Size,
+}
+
+impl Family {
+    /// The key written into the box.
+    pub fn key(self) -> &'static str {
+        match self {
+            Family::Kind => "kind",
+            Family::Date => "date",
+            Family::Size => "size",
+        }
+    }
+
+    fn has_key(self, key: &str) -> bool {
+        match self {
+            Family::Kind => matches!(key, "kind" | "tipo" | "clase"),
+            Family::Date => matches!(key, "date" | "datemodified" | "modified" | "fecha" | "fechamodificación" | "modificado"),
+            Family::Size => matches!(key, "size" | "tamaño" | "tamano"),
+        }
+    }
+}
+
+/// Where each filter of `family` that stands as it is (not negated, not quoted, a value `filter` knows) sits in
+/// `text`: its byte range, a date's following words (`date:last week`) included.
+fn family_spans(text: &str, family: Family) -> Vec<(usize, usize)> {
+    let toks = token_spans(text);
+    let plain: Vec<(String, bool)> = toks.iter().map(|t| (t.2.clone(), t.3)).collect();
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < toks.len() {
+        let (start, _, word, quoted) = &toks[i];
+        i += 1;
+        let lower = word.to_lowercase();
+        let Some((key, value)) = lower.split_once(':').filter(|(k, v)| !quoted && !v.is_empty() && family.has_key(k)) else { continue };
+        let first = i;
+        if filter(key, value, &plain, &mut i, 0, 0).is_some() {
+            out.push((*start, toks[i - 1].1));
+        } else {
+            i = first;
+        }
+    }
+    out
+}
+
+/// `text` with every filter of `family` replaced by `family:value` at the end.
+pub fn with_filter(text: &str, family: Family, value: &str) -> String {
+    let rest = without_filter(text, family);
+    if rest.is_empty() { format!("{}:{value}", family.key()) } else { format!("{rest} {}:{value}", family.key()) }
+}
+
+/// `text` without the filters of `family`, the rest left as typed.
+pub fn without_filter(text: &str, family: Family) -> String {
+    let (mut pieces, mut at) = (Vec::new(), 0);
+    for (from, to) in family_spans(text, family) {
+        pieces.push(&text[at..from]);
+        at = to;
+    }
+    pieces.push(&text[at..]);
+    // What stood between two removed filters is kept as typed; the gap a filter leaves becomes one space.
+    pieces.iter().map(|p| p.trim()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// Whether the first filter of `family` in `text` means the same as `family:value` (so `tipo:imagen` is `kind:picture`).
+pub fn has_filter(text: &str, family: Family, value: &str) -> bool {
+    let Some(&(from, to)) = family_spans(text, family).first() else { return false };
+    let test = |t: &str| Query::parse_at(t, 0, 0).groups.first().and_then(|g| g.first().map(|t| t.test.clone()));
+    let wanted = test(&format!("{}:{value}", family.key()));
+    wanted.is_some() && test(&text[from..to]) == wanted
 }
 
 /// `*` and `?` wildcards against the whole of `name`, both lowercase.
@@ -869,5 +953,54 @@ mod tests {
         assert_eq!(p("content:x").name_verdict("a"), None);
         let deep = p("a").with_deep(true);
         assert_eq!((deep.name_verdict("a.txt"), deep.name_verdict("b.txt")), (Some(true), None));
+    }
+
+    #[test]
+    fn a_filter_picked_in_the_menu_replaces_the_one_of_its_family() {
+        use Family::*;
+        assert_eq!(with_filter("budget kind:picture", Kind, "document"), "budget kind:document");
+        assert_eq!(with_filter("", Size, "tiny"), "size:tiny");
+        assert_eq!(with_filter("budget", Date, "today"), "budget date:today");
+        // The Spanish keys and values are the same family.
+        assert_eq!(with_filter("tipo:imagen x", Kind, "music"), "x kind:music");
+        assert_eq!(with_filter("fecha:ayer x", Date, "this year"), "x date:this year");
+        // A date's following words go with it, whatever follows them stays as typed.
+        assert_eq!(with_filter("a date:last week b", Date, "today"), "a b date:today");
+        assert_eq!(with_filter("date:this month", Date, "last year"), "date:last year");
+        assert_eq!(with_filter("a date:la semana pasada b", Date, "today"), "a b date:today");
+        // The others are left alone, comparisons and ranges of the family are replaced.
+        assert_eq!(with_filter("kind:picture size:>1kb ext:jpg", Size, "empty"), "kind:picture ext:jpg size:empty");
+        assert_eq!(with_filter("size:1mb..2mb a", Size, "huge"), "a size:huge");
+        // Every one of the family goes.
+        assert_eq!(with_filter("kind:music a kind:video", Kind, "folder"), "a kind:folder");
+        // Not a filter of the family: a negated one, a quoted one, an unknown value, a plain word.
+        assert_eq!(with_filter("-kind:picture", Kind, "video"), "-kind:picture kind:video");
+        assert_eq!(with_filter("\"kind:picture\" kind:banana", Kind, "video"), "\"kind:picture\" kind:banana kind:video");
+        assert_eq!(with_filter("sizeable", Size, "tiny"), "sizeable size:tiny");
+        // The text a quoted phrase holds is not touched.
+        assert_eq!(with_filter("\"two  spaces\" kind:music", Kind, "video"), "\"two  spaces\" kind:video");
+    }
+
+    #[test]
+    fn picking_the_checked_filter_again_removes_it() {
+        use Family::*;
+        assert_eq!(without_filter("budget kind:picture", Kind), "budget");
+        assert_eq!(without_filter("kind:picture", Kind), "");
+        assert_eq!(without_filter("a date:this week b size:tiny", Date), "a b size:tiny");
+        assert_eq!(without_filter("plain", Kind), "plain");
+        assert!(has_filter("x kind:picture", Kind, "picture"));
+        assert!(has_filter("tipo:imágenes", Kind, "picture"), "an alias is the same filter");
+        assert!(has_filter("date:last week", Date, "last week"));
+        assert!(!has_filter("date:last week", Date, "this week"));
+        assert!(!has_filter("kind:picture", Size, "tiny") && !has_filter("x", Kind, "picture") && !has_filter("-kind:picture", Kind, "picture"));
+    }
+
+    #[test]
+    fn tokens_know_where_they_stand() {
+        let t = token_spans("ab \"c d\"  e:\"f g\"");
+        let seen: Vec<(&str, &str, bool)> = t.iter().map(|(a, b, w, q)| (&"ab \"c d\"  e:\"f g\""[*a..*b], w.as_str(), *q)).collect();
+        assert_eq!(seen, [("ab", "ab", false), ("\"c d\"", "c d", true), ("e:\"f g\"", "e:f g", false)]);
+        assert_eq!(tokens("  x  ").len(), 1);
+        assert!(tokens("\"\"").is_empty());
     }
 }

@@ -2,7 +2,8 @@
 //! The registry is only read; `map` and `decide` are pure so they are tested without it.
 //!
 //! Sources: `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced` (Hidden, HideFileExt,
-//! ShowStatusBar, ShowPreviewHandlers, AutoCheckSelect, LaunchTo), `...\Explorer` (ShowRecent, ShowFrequent) and
+//! ShowStatusBar, ShowPreviewHandlers, AutoCheckSelect, ShowSuperHidden, UseCompactMode, IconsOnly, ShowInfoTip, LaunchTo),
+//! `...\Explorer\CabinetState` (FullPath), `...\Explorer` (ShowRecent, ShowFrequent) and
 //! the `ShellState` binary there (double-click vs single-click). A value Windows has not written is absent: it
 //! maps to no change.
 
@@ -12,6 +13,7 @@ use windows::core::HSTRING;
 use crate::settings::{HOME_START, Profile};
 
 const EXPLORER: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer";
+const CABINET_STATE: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\CabinetState";
 const ADVANCED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
 
 /// Raw values as stored; None when absent or of another registry type.
@@ -22,6 +24,12 @@ pub struct Raw {
     pub show_status_bar: Option<u32>,
     pub show_preview_handlers: Option<u32>,
     pub auto_check_select: Option<u32>,
+    pub show_super_hidden: Option<u32>,
+    pub use_compact_mode: Option<u32>,
+    pub icons_only: Option<u32>,
+    pub show_info_tip: Option<u32>,
+    /// `Explorer\CabinetState\FullPath`.
+    pub full_path: Option<u32>,
     pub launch_to: Option<u32>,
     pub show_recent: Option<u32>,
     pub show_frequent: Option<u32>,
@@ -67,6 +75,11 @@ pub fn read() -> Raw {
         show_status_bar: dword(ADVANCED, "ShowStatusBar"),
         show_preview_handlers: dword(ADVANCED, "ShowPreviewHandlers"),
         auto_check_select: dword(ADVANCED, "AutoCheckSelect"),
+        show_super_hidden: dword(ADVANCED, "ShowSuperHidden"),
+        use_compact_mode: dword(ADVANCED, "UseCompactMode"),
+        icons_only: dword(ADVANCED, "IconsOnly"),
+        show_info_tip: dword(ADVANCED, "ShowInfoTip"),
+        full_path: dword(CABINET_STATE, "FullPath"),
         launch_to: dword(ADVANCED, "LaunchTo"),
         show_recent: dword(EXPLORER, "ShowRecent"),
         show_frequent: dword(EXPLORER, "ShowFrequent"),
@@ -99,6 +112,11 @@ pub fn map(r: &Raw) -> Vec<(&'static str, String)> {
     put("show_status", flag(r.show_status_bar, false));
     put("preview_handlers", flag(r.show_preview_handlers, false));
     put("item_checkboxes", flag(r.auto_check_select, false));
+    put("show_protected", flag(r.show_super_hidden, false));
+    put("compact_view", flag(r.use_compact_mode, false));
+    put("never_thumbnails", flag(r.icons_only, false));
+    put("item_tips", flag(r.show_info_tip, false));
+    put("full_path_title", flag(r.full_path, false));
     put(
         "start",
         match r.launch_to {
@@ -121,6 +139,11 @@ fn current(p: &Profile, key: &str) -> String {
         "show_status" => p.show_status.to_string(),
         "preview_handlers" => p.preview_handlers.to_string(),
         "item_checkboxes" => p.item_checkboxes.to_string(),
+        "show_protected" => p.show_protected.to_string(),
+        "compact_view" => p.compact_view.to_string(),
+        "never_thumbnails" => p.never_thumbnails.to_string(),
+        "item_tips" => p.item_tips.to_string(),
+        "full_path_title" => p.full_path_title.to_string(),
         "start" => p.start.clone(),
         "show_recent" => p.show_recent.to_string(),
         "show_frequent" => p.show_frequent.to_string(),
@@ -182,6 +205,20 @@ mod tests {
         assert_eq!(get(&m, "preview_handlers"), Some("true"));
         assert_eq!(get(&m, "item_checkboxes"), Some("true"));
         assert_eq!((get(&m, "show_recent"), get(&m, "show_frequent")), (Some("false"), Some("true")));
+    }
+
+    #[test]
+    fn view_options_map_from_explorer_values() {
+        let m = map(&Raw {
+            show_super_hidden: Some(1),
+            use_compact_mode: Some(1),
+            icons_only: Some(0),
+            show_info_tip: Some(0),
+            full_path: Some(1),
+            ..Default::default()
+        });
+        let keys = ["show_protected", "compact_view", "never_thumbnails", "item_tips", "full_path_title"];
+        assert_eq!(keys.map(|k| get(&m, k)), [Some("true"), Some("true"), Some("false"), Some("false"), Some("true")]);
     }
 
     #[test]

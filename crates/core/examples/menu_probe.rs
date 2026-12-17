@@ -42,6 +42,55 @@ fn main() {
         let a: Vec<String> = std::env::args().collect();
         return probe_command(&a[2], &a[3]);
     }
+    // `--background <parsing name>`: only the background menu of a folder (the Recycle Bin: `shell:RecycleBinFolder`).
+    if path == "--background" {
+        let folder = ShellFolder::parse(&std::env::args().nth(2).expect("folder")).expect("folder");
+        let bg: IContextMenu = unsafe { folder.folder.CreateViewObject(HWND::default()) }.expect("background menu");
+        dump(&format!("background menu of {}", folder.parsing_name), &bg);
+        return;
+    }
+    // `--time-compress <file> <folder>`: what asking "Compress to" adds to five menus on one file, and what a "Compress
+    // to" on every file of <folder> costs the window's thread before the handler runs (its paths read and parsed).
+    if path == "--time-compress" {
+        let a: Vec<String> = std::env::args().skip(2).collect();
+        for n in 1..=5 {
+            let t = std::time::Instant::now();
+            let asked = packaged::compress_to(std::slice::from_ref(&a[0]));
+            println!("menu {n}: compress_to {:?} ({} subcommands)", t.elapsed(), asked.map_or(0, |s| s.1.len()));
+        }
+        let t = std::time::Instant::now();
+        let (_, items) = rexplorer_core::folder::list(&a[1]).expect("folder");
+        let paths: Vec<String> = items.iter().map(|i| i.parsing_name()).collect();
+        println!("{} paths read: {:?}", paths.len(), t.elapsed());
+        let t = std::time::Instant::now();
+        let asked = packaged::compress_to(&paths);
+        println!("compress_to on {} items: {:?} ({:?})", paths.len(), t.elapsed(), asked.map(|s| s.1.len()));
+        // An index past the subcommands: everything but the handler's own run, the paths parsed again, then (as the
+        // menu does it) the item array made from the PIDLs at hand.
+        let t = std::time::Instant::now();
+        let r = packaged::compress_invoke(&paths, 999);
+        println!("compress_invoke up to the run on {} items, paths parsed: {:?} ({r:?})", paths.len(), t.elapsed());
+        let t = std::time::Instant::now();
+        let pidls: Vec<_> = items.iter().map(|i| i.pidl.as_ptr()).collect();
+        let array = unsafe { windows::Win32::UI::Shell::SHCreateShellItemArray(None, &items[0].parent, Some(&pidls)) }.expect("array");
+        let r = packaged::compress_invoke_on(&paths, &array, 999);
+        println!("compress_invoke_on up to the run on {} items, from the PIDLs: {:?} ({r:?})", paths.len(), t.elapsed());
+        return;
+    }
+    // `--compress [--run N] <paths>`: the "Compress to" subcommands for the selection; --run N invokes number N.
+    if path == "--compress" {
+        let mut a: Vec<String> = std::env::args().skip(2).collect();
+        let run = a.first().filter(|f| *f == "--run").map(|_| a[1].parse::<usize>().expect("index"));
+        if run.is_some() {
+            a.drain(..2);
+        }
+        println!("{:?}", packaged::compress_to(&a));
+        if let Some(i) = run {
+            println!("run {i}: {:?}", packaged::compress_invoke(&a, i));
+            std::thread::sleep(std::time::Duration::from_secs(4));
+        }
+        return;
+    }
     let parent = ShellFolder::parse(std::path::Path::new(&path).parent().expect("parent").to_str().unwrap()).expect("parent folder");
     let item = parent.enumerate().expect("enumerate").into_iter().find(|i| i.parsing_name().eq_ignore_ascii_case(&path)).expect("item in parent");
     let menu: IContextMenu = unsafe { parent.folder.GetUIObjectOf(HWND::default(), &[item.pidl.as_ptr()], None) }.expect("item menu");

@@ -5,18 +5,25 @@ use std::ffi::c_void;
 use std::sync::Once;
 
 use rexplorer_core::access;
-use rexplorer_core::i18n::{tr, trn};
+use rexplorer_core::i18n::{tr, trf, trn};
 use rexplorer_core::settings::Theme;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Accessibility::{ROLE_SYSTEM_STATICTEXT, ROLE_SYSTEM_STATUSBAR};
+use windows::Win32::UI::Accessibility::{ROLE_SYSTEM_PUSHBUTTON, ROLE_SYSTEM_STATICTEXT, ROLE_SYSTEM_STATUSBAR};
+use windows::Win32::UI::Controls::{
+    STATE_SYSTEM_PRESSED, TOOLTIPS_CLASSW, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_NEWTOOLRECTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW, WM_MOUSELEAVE,
+};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Result, w};
+use windows::core::{PCWSTR, PWSTR, Result, w};
 
 const BASE_HEIGHT: i32 = 28;
 const PAD: i32 = 8;
+/// The view buttons at the right end: Details and Large icons (Segoe Fluent Icons glyphs), with the commands they run
+/// and the chords the View menu shows for them.
+const BUTTONS: [(&str, u16, &str, u16); 2] = [("menu.view.details", crate::CMD_VIEW1, "Ctrl+Shift+6", 0xE8FD), ("menu.view.large", crate::CMD_VIEW1 + 1, "Ctrl+Shift+2", 0xF0E2)];
 
 struct State {
     theme: Theme,
@@ -24,6 +31,14 @@ struct State {
     left: String,
     right: String,
     acc: Option<access::Server>,
+    /// The two view buttons are shown (not on Home), and which of them is the view in force.
+    buttons: bool,
+    active: Option<usize>,
+    hot: Option<usize>,
+    tracking: bool,
+    tip: HWND,
+    /// The tooltips' texts; the tooltip control reads them where they are.
+    tips: [Vec<u16>; 2],
 }
 
 fn scale(v: i32, dpi: u32) -> i32 {
@@ -32,6 +47,20 @@ fn scale(v: i32, dpi: u32) -> i32 {
 
 pub fn height(dpi: u32) -> i32 {
     scale(BASE_HEIGHT, dpi)
+}
+
+/// The two buttons' rectangles (client coordinates) in a bar `w` by `h`: squares at the right end, Details first.
+fn button_rects(w: i32, h: i32, dpi: u32) -> [RECT; 2] {
+    let (side, gap, pad) = ((h - 2 * scale(3, dpi)).max(1), scale(2, dpi), scale(PAD, dpi));
+    let top = (h - side) / 2;
+    let right = |i: i32| w - pad - i * (side + gap);
+    [1, 0].map(|i| RECT { left: right(i) - side, top, right: right(i), bottom: top + side })
+}
+
+/// The room the buttons take at the right end beside the margin, so the texts stay clear of them.
+fn buttons_room(h: i32, dpi: u32) -> i32 {
+    let side = (h - 2 * scale(3, dpi)).max(1);
+    2 * side + scale(2, dpi) + scale(PAD, dpi)
 }
 
 pub fn format_size(bytes: u64) -> String {
@@ -47,8 +76,9 @@ pub fn format_size(bytes: u64) -> String {
     format!("{} {}", format!("{v:.1}").replace('.', tr("num.decimal")), ["KB", "MB", "GB", "TB"][unit])
 }
 
-pub fn summary(count: usize, selected: usize, selected_bytes: Option<u64>) -> String {
-    let mut s = trn("status.items", count as u64);
+/// "12 items, 3 selected, 4.5 MB"; with `held` items kept back by a filter, "4 of 12 items" leads.
+pub fn summary(count: usize, held: usize, selected: usize, selected_bytes: Option<u64>) -> String {
+    let mut s = if held > 0 { trf("status.filtered", &[("shown", &count), ("total", &(count + held))]) } else { trn("status.items", count as u64) };
     if selected > 0 {
         s += &format!(", {}", trn("status.selected", selected as u64));
         if let Some(b) = selected_bytes {
@@ -126,17 +156,94 @@ pub fn set_text(hwnd: HWND, left: &str, right: &str) {
     }
 }
 
+/// The button under client point (`x`, `y`), when they are shown.
+unsafe fn button_at(hwnd: HWND, st: &State, x: i32, y: i32) -> Option<usize> {
+    if !st.buttons {
+        return None;
+    }
+    let mut rc = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rc);
+    button_rects(rc.right, rc.bottom, GetDpiForWindow(hwnd).max(96)).iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+}
+
+/// Runs button `i`'s command in the window above.
+unsafe fn press(hwnd: HWND, i: usize) {
+    if let Ok(parent) = GetParent(hwnd) {
+        SendMessageW(parent, WM_COMMAND, Some(WPARAM(BUTTONS[i].1 as usize)), Some(LPARAM(0)));
+    }
+}
+
+unsafe fn set_hot(hwnd: HWND, st: &mut State, hot: Option<usize>) {
+    if st.hot != hot {
+        st.hot = hot;
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// Points the tooltip's two tools at the buttons now (an empty rectangle while they are hidden).
+unsafe fn sync_tips(hwnd: HWND, st: &State) {
+    if st.tip.is_invalid() {
+        return;
+    }
+    let mut rc = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rc);
+    let rects = button_rects(rc.right, rc.bottom, GetDpiForWindow(hwnd).max(96));
+    for (i, r) in rects.iter().enumerate() {
+        let ti = TTTOOLINFOW { cbSize: size_of::<TTTOOLINFOW>() as u32, hwnd, uId: i, rect: if st.buttons { *r } else { RECT::default() }, ..Default::default() };
+        SendMessageW(st.tip, TTM_NEWTOOLRECTW, None, Some(LPARAM(&ti as *const _ as isize)));
+    }
+}
+
+/// Shows or hides the two view buttons (hidden on Home) and marks the one for the view in force (0 Details, 1 Large
+/// icons; None for any other view).
+pub fn set_view_buttons(hwnd: HWND, shown: bool, active: Option<usize>) {
+    unsafe {
+        let st = state(hwnd);
+        if st.is_null() || ((*st).buttons == shown && (*st).active == active) {
+            return;
+        }
+        let st = &mut *st;
+        st.buttons = shown;
+        st.active = active;
+        if shown && st.tip.is_invalid() {
+            let style = WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_NOPREFIX);
+            if let Ok(tip) = CreateWindowExW(WS_EX_TOPMOST | crate::rtl::layout(), TOOLTIPS_CLASSW, PCWSTR::null(), style, 0, 0, 0, 0, Some(hwnd), None, None, None) {
+                st.tip = tip;
+                if !st.font.is_invalid() {
+                    SendMessageW(tip, WM_SETFONT, Some(WPARAM(st.font.0 as usize)), Some(LPARAM(1)));
+                }
+                for (i, &(name, _, chord, _)) in BUTTONS.iter().enumerate() {
+                    st.tips[i] = format!("{} ({chord})\0", tr(name)).encode_utf16().collect();
+                    let ti = TTTOOLINFOW { cbSize: size_of::<TTTOOLINFOW>() as u32, uFlags: TTF_SUBCLASS, hwnd, uId: i, lpszText: PWSTR(st.tips[i].as_mut_ptr()), ..Default::default() };
+                    SendMessageW(tip, TTM_ADDTOOLW, None, Some(LPARAM(&ti as *const _ as isize)));
+                }
+            }
+        }
+        sync_tips(hwnd, st);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        access::event(EVENT_OBJECT_REORDER, hwnd, None);
+    }
+}
+
 /// The left text's area and the right text's rect, as painted.
 unsafe fn text_rects(dc: HDC, st: &State, w: i32, h: i32, dpi: u32) -> (RECT, RECT) {
     let pad = scale(PAD, dpi);
     let flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
-    let mut rr = RECT { left: pad, top: 0, right: w - pad, bottom: h };
+    // The right text ends where the view buttons begin.
+    let edge = w - if st.buttons { buttons_room(h, dpi) + pad } else { pad };
+    let mut rr = RECT { left: pad, top: 0, right: edge, bottom: h };
     crate::theme::draw_text(dc, &st.right, &mut rr, flags | DT_RIGHT | DT_CALCRECT);
     let rw = rr.right - rr.left;
-    let rr = RECT { left: (w - pad - rw).max(pad), top: 0, right: w - pad, bottom: h };
-    // Centered in the width the right text leaves free on both sides.
-    let side = pad + rw + pad;
-    let lr = RECT { left: side.min(w / 2), top: 0, right: (w - side).max(w / 2), bottom: h };
+    let rr = RECT { left: (edge - rw).max(pad), top: 0, right: edge, bottom: h };
+    // Centered in the width the right text (and the buttons) leave free on both sides.
+    let side = pad + rw + (w - edge);
+    let mut lr = RECT { left: side.min(w / 2), top: 0, right: (w - side).max(w / 2), bottom: h };
+    // A text too wide for that gets all the room the right text leaves (then cut with an ellipsis), not a sliver.
+    let mut need = RECT { left: 0, top: 0, right: w, bottom: h };
+    crate::theme::draw_text(dc, &st.left, &mut need, flags & !DT_END_ELLIPSIS | DT_CALCRECT);
+    if need.right - need.left > lr.right - lr.left {
+        lr = RECT { left: pad, top: 0, right: (rr.left - pad).max(pad), bottom: h };
+    }
     (lr, rr)
 }
 
@@ -155,7 +262,7 @@ unsafe fn window_text_rects(hwnd: HWND, st: &State) -> (RECT, RECT) {
 }
 
 unsafe fn acc_tree(hwnd: HWND, st: &State, t: &mut access::Tree) {
-    use windows::Win32::UI::Controls::STATE_SYSTEM_INVISIBLE;
+    use windows::Win32::UI::Controls::{STATE_SYSTEM_FOCUSABLE, STATE_SYSTEM_INVISIBLE};
     let (l, r) = window_text_rects(hwnd, st);
     t.name = if st.left.is_empty() { tr("status.window_name").into() } else { st.left.clone() };
     t.role = ROLE_SYSTEM_STATUSBAR;
@@ -167,6 +274,22 @@ unsafe fn acc_tree(hwnd: HWND, st: &State, t: &mut access::Tree) {
             rect,
             ..Default::default()
         });
+    }
+    if st.buttons {
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let rects = button_rects(rc.right, rc.bottom, GetDpiForWindow(hwnd).max(96));
+        for (i, (&(name, _, chord, _), rect)) in BUTTONS.iter().zip(rects).enumerate() {
+            t.items.push(access::Item {
+                name: tr(name).to_string(),
+                role: ROLE_SYSTEM_PUSHBUTTON,
+                state: STATE_SYSTEM_FOCUSABLE.0 | if st.active == Some(i) { STATE_SYSTEM_PRESSED.0 } else { 0 },
+                rect,
+                action: "Press",
+                shortcut: chord.to_string(),
+                ..Default::default()
+            });
+        }
     }
 }
 
@@ -195,6 +318,23 @@ unsafe fn paint(hwnd: HWND, st: &State) {
     let (mut lr, mut rr) = text_rects(mem, st, w, h, dpi);
     crate::theme::draw_text(mem, &st.right, &mut rr, flags | DT_RIGHT);
     crate::theme::draw_text(mem, &st.left, &mut lr, flags | DT_CENTER);
+    if st.buttons {
+        // The glyphs grow with the text size, as the bar and its buttons do.
+        let glyphs = crate::theme::icon_font(crate::theme::text_dpi(dpi), 14);
+        SelectObject(mem, glyphs.into());
+        for (i, (r, &(_, _, _, glyph))) in button_rects(w, h, dpi).iter().zip(&BUTTONS).enumerate() {
+            let on = st.active == Some(i);
+            if on || st.hot == Some(i) {
+                crate::theme::fill_round(mem, r, if on { st.theme.selection } else { crate::theme::pressed(&st.theme) }, scale(4, dpi));
+            }
+            SetTextColor(mem, COLORREF(if on { crate::theme::on_selection(&st.theme, st.theme.text) } else { st.theme.secondary_text }));
+            let mut gr = *r;
+            let g = String::from_utf16_lossy(&[glyph]);
+            crate::theme::draw_text(mem, &g, &mut gr, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+        }
+        SelectObject(mem, font);
+        let _ = DeleteObject(glyphs.into());
+    }
 
     let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
     SelectObject(mem, old_font);
@@ -214,6 +354,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 left: String::new(),
                 right: String::new(),
                 acc: None,
+                buttons: false,
+                active: None,
+                hot: None,
+                tracking: false,
+                tip: HWND::default(),
+                tips: Default::default(),
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(st) as isize);
         }
@@ -255,9 +401,46 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 return LRESULT(0);
             }
         }
-        // A click on the right text goes to the parent as WM_COMMAND from this control (the update notice is there).
+        WM_MOUSEMOVE => {
+            let st = state(hwnd);
+            if !st.is_null() {
+                let hot = button_at(hwnd, &*st, lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32);
+                if !(*st).tracking {
+                    let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                    (*st).tracking = TrackMouseEvent(&mut t).is_ok();
+                }
+                set_hot(hwnd, &mut *st, hot);
+            }
+        }
+        WM_MOUSELEAVE => {
+            let st = state(hwnd);
+            if !st.is_null() {
+                (*st).tracking = false;
+                set_hot(hwnd, &mut *st, None);
+            }
+        }
+        WM_SIZE => {
+            let st = state(hwnd);
+            if !st.is_null() {
+                sync_tips(hwnd, &*st);
+            }
+        }
+        access::WM_ACC_INVOKE => {
+            let st = state(hwnd);
+            if !st.is_null() && (*st).buttons && (2..2 + BUTTONS.len()).contains(&wparam.0) {
+                press(hwnd, wparam.0 - 2);
+            }
+            return LRESULT(0);
+        }
+        // A click on a view button runs its command; one on the right text goes to the parent as WM_COMMAND from this
+        // control (the update notice is there).
         WM_LBUTTONUP => {
             let st = state(hwnd);
+            if !st.is_null()
+                && let Some(i) = button_at(hwnd, &*st, lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32) {
+                    press(hwnd, i);
+                    return LRESULT(0);
+            }
             if !st.is_null() && !(&(*st).right).is_empty() {
                 let (_, r) = window_text_rects(hwnd, &*st);
                 let (x, y) = (lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32);
@@ -304,11 +487,12 @@ mod tests {
 
     #[test]
     fn summaries() {
-        assert_eq!(summary(0, 0, None), "0 items");
-        assert_eq!(summary(1, 0, None), "1 item");
-        assert_eq!(summary(12, 0, None), "12 items");
-        assert_eq!(summary(12, 3, None), "12 items, 3 selected");
-        assert_eq!(summary(12, 3, Some(4_718_592)), "12 items, 3 selected, 4.5 MB");
+        assert_eq!(summary(0, 0, 0, None), "0 items");
+        assert_eq!(summary(1, 0, 0, None), "1 item");
+        assert_eq!(summary(12, 0, 0, None), "12 items");
+        assert_eq!(summary(12, 0, 3, None), "12 items, 3 selected");
+        assert_eq!(summary(12, 0, 3, Some(4_718_592)), "12 items, 3 selected, 4.5 MB");
+        assert_eq!(summary(4, 8, 1, None), "4 of 12 items, 1 selected", "a filter holds eight back");
     }
 
     #[test]
@@ -328,6 +512,68 @@ mod tests {
             let mut buf = [0u16; 16];
             let n = GetWindowTextW(sb, &mut buf) as usize;
             assert_eq!(String::from_utf16_lossy(&buf[..n]), "3 items", "the window text carries the left text");
+            let _ = DestroyWindow(parent);
+            pump();
+        }
+    }
+
+    static LAST_COMMAND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    unsafe extern "system" fn record_command(h: HWND, msg: u32, w: WPARAM, l: LPARAM, _id: usize, _data: usize) -> LRESULT {
+        if msg == WM_COMMAND {
+            LAST_COMMAND.store(w.0, std::sync::atomic::Ordering::SeqCst);
+            return LRESULT(0);
+        }
+        windows::Win32::UI::Shell::DefSubclassProc(h, msg, w, l)
+    }
+
+    #[test]
+    fn view_buttons_stay_clear_of_the_texts_run_their_view_and_are_accessible() {
+        use crate::acc_test::*;
+        use rexplorer_core::com::ComInit;
+        use std::sync::atomic::Ordering;
+        use windows::Win32::UI::Accessibility::IAccessible;
+        use windows::Win32::System::Variant::VARIANT;
+        let _com = ComInit::sta();
+        unsafe {
+            let parent = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), PCWSTR::null(), WS_POPUP, 0, 0, 800, 600, None, None, None, None).unwrap();
+            let _ = windows::Win32::UI::Shell::SetWindowSubclass(parent, Some(record_command), 1, 0);
+            let sb = create(parent, 9).unwrap();
+            let dpi = GetDpiForWindow(sb).max(96);
+            // At 320 px wide the bar is crowded: the texts end before the first button, whatever they hold.
+            for width in [320, 480, 1200] {
+                let _ = MoveWindow(sb, 0, 0, width, height(dpi), true);
+                set_text(sb, "12 items, 3 selected, 4.5 MB", "default  \u{b7}  rexplorer 1.0.0 is out");
+                set_view_buttons(sb, true, Some(0));
+                let st = &*state(sb);
+                let (l, r) = window_text_rects(sb, st);
+                let [b0, b1] = button_rects(width, height(dpi), dpi);
+                assert!(l.right <= r.left && l.right - l.left > 60, "left text {l:?} right text {r:?}");
+                assert!(l.right <= b0.left && r.right <= b0.left, "{width}: texts {l:?} {r:?} clear of the buttons {b0:?}");
+                assert!(b0.right <= b1.left && b1.right < width, "{b0:?} {b1:?}");
+            }
+            let _ = MoveWindow(sb, 0, 0, 400, height(dpi), true);
+            set_view_buttons(sb, true, Some(1));
+            let [_, b1] = button_rects(400, height(dpi), dpi);
+            let (cx, cy) = ((b1.left + b1.right) / 2, (b1.top + b1.bottom) / 2);
+            assert_eq!(button_at(sb, &*state(sb), cx, cy), Some(1));
+            assert_eq!(button_at(sb, &*state(sb), 5, cy), None);
+            SendMessageW(sb, WM_LBUTTONUP, None, Some(LPARAM(((cy << 16) | cx) as isize)));
+            assert_eq!(LAST_COMMAND.swap(0, Ordering::SeqCst), (crate::CMD_VIEW1 + 1) as usize, "Large icons runs its command");
+
+            let acc = object(sb);
+            let k = kids(&acc);
+            assert_eq!(k.len(), 4, "the two texts, then the two buttons");
+            assert_eq!((k[2].name.as_str(), k[3].name.as_str()), (tr("menu.view.details"), tr("menu.view.large")));
+            assert!(k[2..].iter().all(|b| b.role == ROLE_SYSTEM_PUSHBUTTON));
+            assert_eq!((k[2].state & STATE_SYSTEM_PRESSED.0, k[3].state & STATE_SYSTEM_PRESSED.0), (0, STATE_SYSTEM_PRESSED.0), "the view in force is pressed");
+            let press_details = |acc: &IAccessible| acc.accDoDefaultAction(&VARIANT::from(3)).unwrap();
+            press_details(&acc);
+            pump();
+            assert_eq!(LAST_COMMAND.swap(0, Ordering::SeqCst), crate::CMD_VIEW1 as usize, "a screen reader presses Details");
+            set_view_buttons(sb, false, None);
+            assert_eq!(kids(&acc).len(), 2, "no buttons on Home");
+            assert_eq!(button_at(sb, &*state(sb), cx, cy), None);
             let _ = DestroyWindow(parent);
             pump();
         }

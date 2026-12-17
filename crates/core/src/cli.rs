@@ -4,9 +4,10 @@
 //! Once it is the default file manager (`--register`), rexplorer is launched as `explorer.exe` too, so it takes Explorer's arguments: `/select,<path>`
 //! (or `/select,` then the path), `/e,<path>`, `/root,<path>`, `/n`, `/separate` (switches may be chained with
 //! commas), a file path (its folder opens with it selected), and paths with a trailing backslash or with the
-//! trailing quote some callers leave (`"C:\"` arrives as `C:"`). Anything else Explorer-style (`/idlist,...`,
-//! URLs such as `ms-settings:`, `shell:AppsFolder\<app>`) sets `forward`: the caller hands the command line to
-//! the real Explorer.
+//! trailing quote some callers leave (`"C:\"` arrives as `C:"`). A link of `LINKS` such as `ms-settings:` or
+//! `shell:AppsFolder\<app>` that is the only argument, and an `/idlist` without a path, set `forward`; the caller then
+//! asks `forward_of` about the raw command line, which decides what, if anything, reaches another program. A link
+//! beside other arguments, and any other `scheme:` text, is a path the navigation refuses. Other switches are skipped.
 
 use crate::i18n::trf;
 
@@ -40,64 +41,103 @@ pub struct Args {
     pub forward: bool,
     /// A separate window that leaves the running one, and its session, alone.
     pub new_window: bool,
+    /// Started again by Windows after a restart for an update: the saved tabs come back whatever restore_tabs says.
+    pub restart: bool,
 }
 
-/// Explorer's comma-chained switches in one argument (`/n,/e,/select,C:\x`). False when something in it is not
-/// one we handle (`/idlist`, an unknown switch, a missing path).
+impl Args {
+    /// A launch that names no place: Win+E, the taskbar icon, Start's File Explorer. A folder opened from another
+    /// program names one.
+    pub fn names_no_place(&self) -> bool {
+        self.paths.is_empty() && self.select.is_none() && self.search.is_none() && !self.new_tab && !self.recover && !self.restart
+    }
+}
+
+/// Explorer's comma-chained switches in one argument (`/n,/e,/select,C:\x`). An unknown switch, or one whose path is
+/// missing, is skipped, as Explorer does. False for an `/idlist` without a path: only Explorer can read its handle.
 fn explorer_switches(a: &str, it: &mut impl Iterator<Item = String>, out: &mut Args) -> bool {
-    let mut rest = a;
+    let mut rest = a.to_string();
     loop {
         let (switch, after) = match rest.split_once(',') {
-            Some((s, r)) => (s, Some(r)),
-            None => (rest, None),
+            Some((s, r)) => (s.to_ascii_lowercase(), r.to_string()),
+            None => (rest.to_ascii_lowercase(), String::new()),
         };
-        match switch.to_ascii_lowercase().as_str() {
-            // Tabs stand in for windows: a new window is a new tab, which every hand-off opens anyway.
-            "/n" | "/e" | "/separate" => {}
-            sw @ ("/root" | "/select") => {
-                let path = match after.filter(|p| !p.is_empty()) {
-                    Some(p) => p.to_string(),
-                    None => match it.next() {
-                        Some(p) => p,
-                        None => return false,
-                    },
-                };
-                if path.starts_with('/') || forwarded_name(&path) {
-                    return false;
+        match switch.as_str() {
+            "/root" | "/select" => {
+                let Some(path) = Some(after).filter(|p| !p.is_empty()).or_else(|| it.next()) else { return true };
+                if path.starts_with('/') {
+                    rest = path;
+                    continue;
                 }
-                if sw == "/select" {
+                if switch == "/select" {
                     out.select = Some(clean(&path));
                 } else {
                     out.paths.push(clean(&path));
                 }
                 return true;
             }
-            _ => return false,
-        }
-        match after {
-            None | Some("") => return true,
-            Some(r) if r.starts_with('/') => rest = r,
-            Some(r) => {
-                out.paths.push(clean(r));
+            // `/idlist,:<handle>:<process>,<path>`, as Windows' own commands write it: the path says it too.
+            "/idlist" => {
+                let path = after.split_once(',').map(|(_, p)| p).filter(|p| !p.is_empty() && !p.starts_with('/'));
+                return path.map(|p| out.paths.push(clean(p))).is_some();
+            }
+            // `/n`, `/e`, `/separate`: tabs stand in for windows, and every hand-off opens a new tab anyway.
+            _ if after.is_empty() => return true,
+            _ if after.starts_with('/') => rest = after,
+            _ => {
+                out.paths.push(clean(&after));
                 return true;
             }
         }
     }
 }
 
-/// Names Explorer launches rather than browses: URLs (`ms-settings:`, `https://`) and apps (`shell:AppsFolder\..`).
-fn forwarded_name(p: &str) -> bool {
-    let lower = p.to_ascii_lowercase();
-    if lower.starts_with("shell:appsfolder\\") {
-        return true;
+/// The link schemes whose own program may open them: typed in the address box (app address_run.rs) and, as
+/// `explorer.exe` may stand for rexplorer, on the command line. Every other scheme is refused (`folder::is_place_name`).
+pub const LINKS: [&str; 4] = ["http", "https", "mailto", "ms-settings"];
+
+/// A link the command line may open by itself: one of `LINKS` judged as the address box does (something after the
+/// colon, bare `ms-settings:` aside, which opens Settings), or `shell:AppsFolder\<app id>` with an id of letters,
+/// digits and `._-!{}\` only. Never a space, a quote or a control character.
+fn launchable(t: &str) -> bool {
+    if t.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"') {
+        return false;
     }
-    match lower.split_once(':') {
-        Some((scheme, _)) if scheme.len() >= 2 => {
-            let url = scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
-            url && !matches!(scheme, "shell" | "ftp" | "file")
-        }
-        _ => false,
+    let lower = t.to_ascii_lowercase();
+    if let Some(id) = lower.strip_prefix("shell:appsfolder\\") {
+        return !id.is_empty() && !id.contains("..") && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '!' | '{' | '}' | '\\'));
     }
+    lower == "ms-settings:" || LINKS.iter().any(|s| lower.strip_prefix(s).and_then(|r| r.strip_prefix(':')).is_some_and(|r| !r.is_empty()))
+}
+
+/// What a forwarded command line may reach.
+#[derive(Debug, PartialEq)]
+pub enum Forward {
+    /// A lone link, opened by itself (ShellExecute, the link as the file, no parameters).
+    Link(String),
+    /// Explorer's parameters for an `/idlist` line, rebuilt from its parts.
+    Explorer(String),
+}
+
+/// Explorer's switches that may come with `/idlist` (none takes a name here).
+const EXPLORER_SWITCHES: [&str; 6] = ["/n", "/e", "/root", "/select", "/separate", "/idlist"];
+
+/// Judges the raw command line `tail` (after argv[0]), not our parsed arguments: Explorer splits a line its own way
+/// (commas, `=`, quotes, spaces), so `https://a,x:y` is one argument here and two there. A lone `launchable` link,
+/// in one pair of quotes or none; or a line whose every part, split at all of those, is a switch of
+/// `EXPLORER_SWITCHES` or a `:<digits>:<digits>` handle, with `/idlist` among them: Explorer gets only those parts.
+/// Anything else, None: nothing is started.
+pub fn forward_of(tail: &str) -> Option<Forward> {
+    let t = tail.trim_matches([' ', '\t']);
+    let t = t.strip_prefix('"').and_then(|r| r.strip_suffix('"')).unwrap_or(t);
+    if launchable(t) {
+        return Some(Forward::Link(t.to_string()));
+    }
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let handle = |p: &str| p.strip_prefix(':').and_then(|r| r.split_once(':')).is_some_and(|(a, b)| digits(a) && digits(b));
+    let parts: Vec<&str> = tail.split([' ', '\t', ',', '=', '"']).filter(|p| !p.is_empty()).collect();
+    let known = parts.iter().all(|p| EXPLORER_SWITCHES.contains(&p.to_ascii_lowercase().as_str()) || handle(p));
+    (known && parts.iter().any(|p| p.eq_ignore_ascii_case("/idlist"))).then(|| Forward::Explorer(parts.join(",")))
 }
 
 /// Undoes callers' quoting artefacts: a trailing quote (`C:"` from `"C:\"`, with whatever spaces followed it on
@@ -138,6 +178,14 @@ fn long_value(
 /// Parse arguments (without argv[0]).
 pub fn parse<I: IntoIterator<Item = String>>(args: I) -> std::result::Result<Args, String> {
     let mut out = Args::default();
+    let args: Vec<String> = args.into_iter().collect();
+    // A link is opened only when it is the only argument; beside anything else it is a path, which the navigation
+    // refuses ("Cannot open").
+    if let [one] = args.as_slice()
+        && launchable(one)
+    {
+        return Ok(Args { forward: true, ..Default::default() });
+    }
     let mut it = args.into_iter();
     // An Explorer switch was seen: the caller is a program that starts explorer.exe, and what follows `/select,` is
     // a path it may not have quoted (Explorer splits at commas, not spaces).
@@ -175,13 +223,13 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> std::result::Result<Arg
             "--desktop" => out.desktop = true,
             "--desktop-icons" => out.desktop_icons = true,
             "--new-window" => out.new_window = true,
+            "--restart" => out.restart = true,
             "-h" | "--help" => out.help = true,
             _ if a.starts_with('-') => return Err(trf("cli.err.unknown_option", &[("option", &a)])),
             _ if a.starts_with('/') && !explorer_switches(&a, &mut it, &mut out) => {
                 return Ok(Args { forward: true, ..Default::default() });
             }
             _ if a.starts_with('/') => explorer = true,
-            _ if forwarded_name(&a) => return Ok(Args { forward: true, ..Default::default() }),
             _ => out.paths.push(clean(&a)),
         }
     }
@@ -194,7 +242,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> std::result::Result<Arg
 }
 
 /// Option column and the key of its description, in usage order. Only the description is translated.
-const OPTS: [(&str, &str); 17] = [
+const OPTS: [(&str, &str); 18] = [
     ("--select <path>", "cli.opt.select"),
     ("--profile <name>", "cli.opt.profile"),
     ("--new-tab, -t", "cli.opt.new_tab"),
@@ -210,6 +258,7 @@ const OPTS: [(&str, &str); 17] = [
     ("--desktop", "cli.opt.desktop"),
     ("--desktop-icons", "cli.opt.desktop_icons"),
     ("--new-window", "cli.opt.new_window"),
+    ("--restart", "cli.opt.restart"),
     ("--elevated", "cli.opt.elevated"),
     ("-h, --help", "cli.opt.help"),
 ];
@@ -276,6 +325,11 @@ pub fn fuzz_check(line: &str, args: &[String], values: &[String], new_tab: bool)
     assert!(line.ends_with(tail(line)), "{line:?}");
     let _ = parse(args.to_vec());
     let _ = parse_payload(line);
+    match forward_of(tail(line)) {
+        Some(Forward::Link(l)) => assert!(launchable(&l), "{line:?}"),
+        Some(Forward::Explorer(e)) => assert!(e.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | ',' | ':')), "{line:?}"),
+        None => {}
+    }
     let v = |i: usize| values.get(i).map_or_else(String::new, |s| s.replace(['\n', '\r'], ""));
     let a = Args { paths: vec![v(0), v(1)], select: Some(v(2)), search: Some(v(3)), new_tab, ..Args::default() };
     assert_eq!(parse_payload(&payload(&a)), Some(a), "{values:?}");
@@ -389,8 +443,90 @@ mod tests {
 
     #[test]
     fn forwarded_to_explorer() {
-        for a in [&["/idlist,:123:456"][..], &["/root,/idlist,:1:2"], &["/zzz"], &["/select,"], &["ms-settings:display"], &["https://example.com"], &["shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"], &["C:\\x", "/idlist,1"]] {
+        // `forward` asks the caller to judge the raw line (`forward_of`); a link counts only when it is alone.
+        for a in [&["/idlist,:123:456"][..], &["/root,/idlist,:1:2"], &["ms-settings:display"], &["ms-settings:"], &["https://example.com"], &["shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"], &["C:\\x", "/idlist,1"]] {
             assert_eq!(p(a).unwrap(), Args { forward: true, ..Default::default() }, "{a:?}");
+        }
+        // Beside anything else a link is a path, which the navigation refuses.
+        for a in [&["rexprobe-e:g1", "shell:AppsFolder\\rexplorer.bogus!x"][..], &["https://example.com", "C:\\x"], &["--new-tab", "ms-settings:"], &["https://a b"], &["shell:AppsFolder\\..\\x"], &["http:"]] {
+            let got = p(a).unwrap();
+            assert!(!got.forward && !got.paths.is_empty(), "{a:?} {got:?}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_switch_is_skipped_and_an_idlist_with_a_path_is_that_path() {
+        for a in [&["/zzz"][..], &["/select,"], &["/select"], &["/root,"], &["/zzz,/n"]] {
+            assert_eq!(p(a).unwrap(), Args::default(), "{a:?}");
+        }
+        for a in [&["/zzz", "/e,C:\\x"][..], &["/zzz,C:\\x"], &["/idlist,:1:2,C:\\x"], &["/separate,/idlist,:1:2,C:\\x\\"], &["/root,/e,C:\\x"]] {
+            assert_eq!(p(a).unwrap(), Args { paths: vec!["C:\\x".into()], ..Default::default() }, "{a:?}");
+        }
+        // A link after a switch is a path too, which the navigation refuses.
+        for a in ["/root,shell:AppsFolder\\a!b", "/e,https://h", "/idlist,:1:2,ms-settings:x"] {
+            let got = p(&[a]).unwrap();
+            assert!(!got.forward && got.paths.len() == 1, "{a} {got:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_lone_link_or_a_plain_idlist_line_reaches_another_program() {
+        let link = |s: &str| Some(Forward::Link(s.to_string()));
+        let line = |s: &str| Some(Forward::Explorer(s.to_string()));
+        // What Start, the taskbar, installers and the shell pass to `explorer.exe`.
+        assert_eq!(forward_of("ms-settings:display"), link("ms-settings:display"));
+        assert_eq!(forward_of("ms-settings:"), link("ms-settings:"));
+        assert_eq!(forward_of("\"https://example.com/a?b=1\" "), link("https://example.com/a?b=1"));
+        assert_eq!(forward_of("mailto:me@example.com"), link("mailto:me@example.com"));
+        // Opened by itself, Explorer never splits it: the link's program gets the whole text as one link.
+        assert_eq!(forward_of("https://a,rexprobe-e:b"), link("https://a,rexprobe-e:b"));
+        assert_eq!(forward_of("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"), link("shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
+        assert_eq!(forward_of("/idlist,:123:456"), line("/idlist,:123:456"));
+        assert_eq!(forward_of("/separate,/idlist,:123:456,"), line("/separate,/idlist,:123:456"));
+        assert_eq!(forward_of("/n /e,/root,/IDLIST,:1:2"), line("/n,/e,/root,/IDLIST,:1:2"));
+        assert_eq!(forward_of("\"/select,/idlist,:1:2\""), line("/select,/idlist,:1:2"));
+        // Item 59's lines, the comma, `=` and quote forms, and anything else beside a link or `/idlist`: nothing.
+        for bad in [
+            "rexprobe-e:g1 shell:AppsFolder\\rexplorer.bogus!x",
+            "rexprobe-e:g2 /idlist,:0:0",
+            "rexprobe-e:g4 /e,/root,shell:AppsFolder\\rexplorer.bogus!x",
+            "https-like-probe://a,rexprobe-e:b",
+            "shell:AppsFolder\\rexplorer.bogus!x,rexprobe-e:b",
+            "/idlist,:0:0,rexprobe-e:b",
+            "/idlist=rexprobe-e:b",
+            "\"/idlist,:0:0\"rexprobe-e:b",
+            "/idlist,:0:0 C:\\Windows",
+            "/zzz",
+            "/zzz,rexprobe-e:b",
+            "/select,",
+            "/idlist,1",
+            "/idlist,:1:2x",
+            "/idlist,:1:2\nrexprobe-e:b",
+            "\"https://a\" \"b\"",
+            "\"https://a b\"",
+            "https://a\tb",
+            "\"https://a",
+            "rexprobe-e:x",
+            "shell:AppsFolder\\",
+            "shell:AppsFolder\\..\\..\\x",
+            "shell:AppsFolder\\{6D809377-6AF0-444B-8957-A3773F02200E}\\a b\\x.exe",
+            "http:",
+            "",
+        ] {
+            assert_eq!(forward_of(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn other_schemes_are_not_handed_to_explorer() {
+        // They stay paths, which the navigation refuses (folder::is_place_name): Explorer would start their program.
+        for s in ["ms-msdt:/id x", "search-ms:query=x", "javascript:x", "vbscript:x", "rexprobe-none:x", "x.cmd::$DATA"] {
+            let a = p(&[s]).unwrap();
+            assert!(!a.forward && a.paths == [s], "{s}");
+            let sel = format!("/select,{s}");
+            let a = p(&[sel.as_str()]).unwrap();
+            assert!(!a.forward && a.select.as_deref() == Some(s), "/select,{s}");
+            assert!(!crate::folder::is_place_name(s), "{s}");
         }
     }
 
@@ -516,6 +652,14 @@ mod tests {
         assert!(a.desktop && !a.desktop_icons);
         let a = p(&[]).unwrap();
         assert!(!a.desktop && !a.desktop_icons);
+    }
+
+    #[test]
+    fn only_a_launch_without_a_place_names_none() {
+        assert!(parse(Vec::<String>::new()).unwrap().names_no_place());
+        for some in [vec![r"C:\x"], vec![r"/select,C:\x"], vec!["--search", "a"], vec!["--recover"], vec!["--restart"]] {
+            assert!(!parse(some.iter().map(|s| s.to_string())).unwrap().names_no_place(), "{some:?}");
+        }
     }
 
     #[test]

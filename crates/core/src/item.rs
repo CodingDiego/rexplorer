@@ -1,7 +1,7 @@
 use std::os::windows::ffi::OsStrExt;
 
 use windows::Win32::Foundation::{ERROR_INVALID_NAME, HWND};
-use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, MOVE_FILE_FLAGS, MoveFileExW};
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_SYSTEM, FILE_FLAGS_AND_ATTRIBUTES, MOVE_FILE_FLAGS, MoveFileExW};
 use windows::Win32::Foundation::{FILETIME, PROPERTYKEY};
 use windows::Win32::System::Registry::{RRF_RT_ANY, RegCloseKey, RegGetValueW};
 use windows::Win32::System::SystemServices::{SFGAO_FOLDER, SFGAO_HIDDEN};
@@ -180,6 +180,20 @@ impl ShellItem {
         self.attributes(SFGAO_HIDDEN.0) & SFGAO_HIDDEN.0 != 0
     }
 
+    /// Hidden and a system file: what Explorer calls a protected operating system file.
+    pub fn is_protected(&self) -> bool {
+        self.is_hidden() && self.file_attributes().is_some_and(|a| a & FILE_ATTRIBUTE_SYSTEM.0 != 0)
+    }
+
+    /// Whether the item shows under the two "show" settings (see [`shows`]); the system attribute is only read when it decides.
+    pub fn is_shown(&self, show_hidden: bool, show_protected: bool) -> bool {
+        if show_hidden && show_protected {
+            return true;
+        }
+        let hidden = self.is_hidden();
+        shows(hidden, hidden && show_hidden && !show_protected && self.is_protected(), show_hidden, show_protected)
+    }
+
     /// Index into the system small image list, the opening app's icon in place of the shell's blank page, with the
     /// shell's overlay (shortcut arrow, sync state) packed in bits 24-27 (see `split_icon`).
     /// Returns the image list handle too (same for every call).
@@ -294,11 +308,35 @@ pub fn never_shows_ext(ext: &str) -> bool {
     }
 }
 
+/// An item shows when it is not hidden, or "show hidden" is on and it is not protected (hidden and system) or
+/// "show protected" is on too. Every place that filters hidden items goes through this.
+pub fn shows(hidden: bool, protected: bool, show_hidden: bool, show_protected: bool) -> bool {
+    !hidden || (show_hidden && (!protected || show_protected))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::com::ComInit;
     use crate::folder::ShellFolder;
+
+    #[test]
+    fn shows_over_the_eight_cases() {
+        // (hidden, protected, show_hidden, show_protected) -> shown; a protected item is always hidden too.
+        let cases = [
+            (false, false, false, false, true),
+            (false, false, true, true, true),
+            (true, false, false, false, false),
+            (true, false, true, false, true),
+            (true, true, false, true, false),
+            (true, true, true, false, false),
+            (true, true, true, true, true),
+            (false, false, false, true, true),
+        ];
+        for (h, p, sh, sp, want) in cases {
+            assert_eq!(shows(h, p, sh, sp), want, "hidden={h} protected={p} show_hidden={sh} show_protected={sp}");
+        }
+    }
 
     #[test]
     fn verbatim_paths_for_drives_and_shares() {

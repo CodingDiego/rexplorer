@@ -25,6 +25,8 @@ pub(crate) const WM_SIDEBAR_ROWS: u32 = WM_APP + 8;
 pub(crate) static SIDEBAR_ROWS: crate::mailbox::Mailbox<Box<SidebarRows>> = crate::mailbox::Mailbox::new();
 /// wparam = 1 when the shell ran the pin or unpin verb, 0 when it refused it.
 pub(crate) const WM_QUICK_ACCESS_DONE: u32 = WM_APP + 9;
+/// A bookmark the sidebar shows plain answered: build the rows again.
+pub(crate) const WM_SIDEBAR_STALE: u32 = WM_APP + 17;
 /// Gap between the side panes and the cards, and the cards' margin from the window edges; it is the splitter.
 const SPLIT: i32 = 8;
 const MIN_WIDTH: i32 = 120;
@@ -77,7 +79,7 @@ pub(crate) unsafe fn ensure_tree(app: *mut App) {
     // A drop on a tree folder is undone like one on the list.
     let app_ptr = app as usize;
     let plan: tree::PlanDrop = Box::new(move |data, dest| Some(list::record_drop(app_ptr, data, dest)));
-    match tree::create(a.hwnd, RECT::default(), a.profile.show_hidden, Box::new(post), Some(plan)) {
+    match tree::create(a.hwnd, RECT::default(), a.profile.show_hidden, a.profile.show_protected, Box::new(post), Some(plan)) {
         Ok(t) => a.panes.tree = Some(t),
         Err(_) => return,
     }
@@ -301,9 +303,130 @@ impl SidebarRows {
         if label.is_empty() || (dedupe && self.rows.iter().any(|r| r.target.eq_ignore_ascii_case(&target))) {
             return;
         }
-        self.rows.push(Row { section, label, target, icon: small_icon(pidl), pinned: kind == Kind::Pinned });
+        self.rows.push(Row { section, label, target, icon: small_icon(pidl), pinned: kind == Kind::Pinned, plain: false });
         self.places.push(Place { kind, pidl: pidl.clone() });
     }
+
+    /// A bookmark whose target has not answered (yet), or names nothing: its label and a plain folder icon, in its
+    /// place. Its place is the desktop root's PIDL, which has no shell menu.
+    fn add_plain(&mut self, label: String, target: String, root: &Pidl) {
+        if label.is_empty() || self.rows.iter().any(|r| r.target.eq_ignore_ascii_case(&target)) {
+            return;
+        }
+        use windows::Win32::UI::Shell::{SHGSI_ICON, SHGSI_SMALLICON, SHGetStockIconInfo, SHSTOCKICONINFO, SIID_FOLDER};
+        let mut sii = SHSTOCKICONINFO { cbSize: size_of::<SHSTOCKICONINFO>() as u32, ..Default::default() };
+        let icon = unsafe { SHGetStockIconInfo(SIID_FOLDER, SHGSI_ICON | SHGSI_SMALLICON, &mut sii) }.ok().map(|_| sii.hIcon).filter(|h| !h.is_invalid());
+        self.rows.push(Row { section: tr("side.favorites"), label: label.clone(), target, icon, pinned: false, plain: true });
+        self.places.push(Place { kind: Kind::Bookmark(label), pidl: root.clone() });
+    }
+}
+
+/// What a bookmark's target answered: its parsing name and PIDL (None: it names nothing), or that it is still asked on
+/// a thread of its own (`shown`: the sidebar shows it plain meanwhile).
+enum Probe {
+    Asking { shown: bool },
+    Answered(Option<(String, Pidl)>),
+}
+
+/// The bookmarks' targets as last answered, by target. At most one thread asks a target at a time, however often the
+/// sidebar is built: a share that does not answer holds its thread for the system's timeout (42 s measured).
+static PROBES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Probe>>> = std::sync::LazyLock::new(Default::default);
+
+/// The folder to open, with the file selected, for a sidebar row whose target is a local file (a bookmark to one):
+/// Explorer opens a file pinned to Quick access, but a stored bookmark never starts anything here (`address_run` keeps
+/// that to what the user types). None for a folder, an archive the shell opens as one, a share (not asked on the
+/// window's thread) or a name that is not a file.
+fn file_row_folder(target: &str) -> Option<String> {
+    let p = std::path::Path::new(target);
+    let file = !crate::ui::is_remote(target) && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
+    let folder_like = || rexplorer_core::archive::is_rar(p) || ShellFolder::parse(target).is_ok();
+    p.parent().filter(|_| file && !folder_like()).map(|d| d.display().to_string())
+}
+
+/// A sidebar row picked (a click, Enter, its menu's Open).
+pub(crate) unsafe fn open_row(app: *mut App, target: &str) {
+    match file_row_folder(target) {
+        Some(dir) => {
+            nav::cur(app).select_after = vec![target.to_string()];
+            go(app, Target::Name(dir), nav::History::Push);
+        }
+        None => go(app, Target::Name(target.to_string()), nav::History::Push),
+    }
+}
+
+/// A place that did not open: when a bookmark names it, its answer goes (a folder deleted since the sidebar asked keeps
+/// no "yes") and the sidebar is built again now, which asks it afresh.
+pub(crate) fn forget_probe(target: &str, hwnd: HWND) {
+    let same = |k: &String| k.trim_end_matches('\\').eq_ignore_ascii_case(target.trim_end_matches('\\'));
+    if PROBES.lock().is_ok_and(|mut p| {
+        let before = p.len();
+        p.retain(|k, _| !same(k));
+        p.len() != before
+    }) {
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_SIDEBAR_STALE, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+/// How long a sidebar build waits for bookmarks it never asked before, all of them at once.
+const BOOKMARK_WAIT: Duration = Duration::from_millis(300);
+
+/// The parsing name and PIDL of `target`, a file or a folder; None when it names nothing. Slow for a share that does
+/// not answer.
+fn resolve(target: &str) -> Option<(String, Pidl)> {
+    use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName, SHGetIDListFromObject, SIGDN_DESKTOPABSOLUTEPARSING};
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(target), None).ok()?;
+        let pidl = Pidl::from_raw(SHGetIDListFromObject(&item).ok()?);
+        let p = item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING).ok()?;
+        let name = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const c_void));
+        Some((name?, pidl))
+    }
+}
+
+/// Each bookmark's target as answered, index for index; None for one that is asked (or names nothing). A target never
+/// asked before gets `BOOKMARK_WAIT`; one that named nothing last time is asked again without waiting. A plain row's
+/// target that answers later posts WM_SIDEBAR_STALE to `hwnd`.
+fn bookmark_places(bookmarks: &[(String, String)], hwnd: isize) -> Vec<Option<(String, Pidl)>> {
+    let Ok(mut probes) = PROBES.lock() else { return vec![None; bookmarks.len()] };
+    let mut fresh = Vec::new();
+    for (_, target) in bookmarks {
+        let first = !probes.contains_key(target);
+        if first || matches!(probes.get(target), Some(Probe::Answered(None))) {
+            probes.insert(target.clone(), Probe::Asking { shown: false });
+            if first {
+                fresh.push(target.clone());
+            }
+            let (target, hwnd) = (target.clone(), hwnd);
+            std::thread::spawn(move || {
+                let _com = ComInit::mta();
+                let got = resolve(&target);
+                let found = got.is_some();
+                let shown = PROBES.lock().ok().and_then(|mut p| p.insert(target, Probe::Answered(got))).is_some_and(|was| matches!(was, Probe::Asking { shown: true }));
+                if found && shown {
+                    let _ = unsafe { PostMessageW(Some(HWND(hwnd as *mut c_void)), WM_SIDEBAR_STALE, WPARAM(0), LPARAM(0)) };
+                }
+            });
+        }
+    }
+    let until = Instant::now() + BOOKMARK_WAIT;
+    while fresh.iter().any(|t| matches!(probes.get(t), Some(Probe::Asking { .. }))) && Instant::now() < until {
+        drop(probes);
+        std::thread::sleep(Duration::from_millis(5));
+        let Ok(p) = PROBES.lock() else { return vec![None; bookmarks.len()] };
+        probes = p;
+    }
+    bookmarks
+        .iter()
+        .map(|(_, target)| match probes.get_mut(target) {
+            Some(Probe::Answered(Some((name, pidl)))) => Some((name.clone(), pidl.clone())),
+            Some(Probe::Asking { shown }) => {
+                *shown = true;
+                None
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Builds the sidebar rows on a worker: Home, Favorites (bookmarks, then Quick Access), This PC, Devices, Cloud
@@ -316,10 +439,14 @@ pub(crate) unsafe fn refresh_sidebar(app: *mut App) {
     }
     let bookmarks = (*app).profile.bookmarks.clone();
     let hwnd = (*app).hwnd.0 as isize;
+    // The first build fills the empty sidebar the user waits on: in background mode a busy machine held it back 11 s.
+    let first = (*app).panes.sidebar_places.is_empty();
     std::thread::spawn(move || {
-        crate::ui::background_priority();
+        if !first {
+            crate::ui::background_priority();
+        }
         let _com = ComInit::mta();
-        let rows = Box::new(sidebar_rows(&bookmarks));
+        let rows = Box::new(sidebar_rows(&bookmarks, hwnd));
         SIDEBAR_BUSY.store(false, Ordering::SeqCst);
         if let Err(rows) = SIDEBAR_ROWS.post(hwnd, WM_SIDEBAR_ROWS, rows) {
             for i in rows.rows.iter().filter_map(|r| r.icon) {
@@ -369,7 +496,7 @@ fn side_menu(kind: &Kind) -> (Vec<Entry>, Vec<&'static str>) {
         Entry::new(SIDE_TAB, tr("side.open_tab"), 0),
         Entry::new(SIDE_WINDOW, tr("side.open_window"), 0xE8A7),
     ];
-    let mut hide = vec!["open", "opennewtab", "opennewwindow", "opennewprocess", "explore", "rename", "delete", "cut"];
+    let mut hide = vec!["open", "opennewtab", "opennewwindow", "opennewprocess", "explore", "rename", "delete", "cut", "compressto"];
     let special = match kind {
         Kind::Place => Vec::new(),
         Kind::Pinned => vec![Entry::new(SIDE_PIN, tr("menu.list.unpin_home"), 0xE77A)],
@@ -450,7 +577,7 @@ pub(crate) unsafe fn sidebar_menu(app: *mut App, index: usize, at: Option<POINT>
         None => ui::pick_entries(app, &own, pt.x, pt.y),
     };
     match (picked, kind) {
-        (Some(SIDE_OPEN), _) if !target.is_empty() => go(app, Target::Name(target), nav::History::Push),
+        (Some(SIDE_OPEN), _) if !target.is_empty() => open_row(app, &target),
         (Some(SIDE_TAB), _) if !target.is_empty() => nav::new_tab(app, Target::Name(target), false, None),
         (Some(SIDE_WINDOW), _) if !target.is_empty() => {
             instance::open_new_window(&target);
@@ -514,8 +641,11 @@ const NOT_DEVICES: [&str; 5] = [
     "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}",
     "::{26EE0668-A00A-44D7-9371-BEB064C98683}",
     "::{031E4825-7B94-4DC3-B131-E946B44C8DD5}",
-    "::{E88865EA-0E1C-4E20-9AA6-EDCD0212C87C}",
+    GALLERY,
 ];
+
+/// The Gallery place of Windows 11.
+const GALLERY: &str = "::{E88865EA-0E1C-4E20-9AA6-EDCD0212C87C}";
 
 /// `path` is `dir` or inside it (case-insensitive).
 fn is_under(path: &str, dir: &str) -> bool {
@@ -530,14 +660,23 @@ pub(crate) fn frequent_folders() -> Vec<String> {
     items.iter().filter(|i| crate::source::named_folder(i) && i.property_bool(&home::IS_PINNED) == Some(false)).map(|i| i.parsing_name()).collect()
 }
 
-fn sidebar_rows(bookmarks: &[(String, String)]) -> SidebarRows {
+fn sidebar_rows(bookmarks: &[(String, String)], hwnd: isize) -> SidebarRows {
     let mut b = SidebarRows::default();
     if let Ok(home) = ShellFolder::parse(settings::HOME_START) {
         b.add("", home.name.clone(), home.parsing_name.clone(), &home.pidl, Kind::Place, false);
     }
-    for (label, target) in bookmarks {
-        if let Ok(f) = ShellFolder::parse(target) {
-            b.add(tr("side.favorites"), label.clone(), f.parsing_name.clone(), &f.pidl, Kind::Bookmark(label.clone()), true);
+    // Gallery right under Home, when this Windows has one (Windows 11): it lists the pictures of the user's libraries.
+    // Only parsed here: listing it takes a fifth of a second, which opening it pays.
+    if let Ok(gallery) = ShellFolder::parse(GALLERY) {
+        b.add("", gallery.name.clone(), gallery.parsing_name.clone(), &gallery.pidl, Kind::Place, false);
+    }
+    // A bookmark that does not answer at once (a share that is down, a folder that is gone) keeps its place plain.
+    let root = ShellFolder::desktop().map(|d| d.pidl);
+    for ((label, target), place) in bookmarks.iter().zip(bookmark_places(bookmarks, hwnd)) {
+        match (place, &root) {
+            (Some((name, pidl)), _) => b.add(tr("side.favorites"), label.clone(), name, &pidl, Kind::Bookmark(label.clone()), true),
+            (None, Ok(root)) => b.add_plain(label.clone(), target.clone(), root),
+            (None, Err(_)) => {}
         }
     }
     // Quick Access in the shell's order and names, the pins (known folders, the Recycle Bin, the user's) before the
@@ -971,13 +1110,27 @@ mod tests {
     #[test]
     fn sidebar_rows_of_this_machine() {
         let _com = ComInit::mta();
-        let SidebarRows { rows, places } = sidebar_rows(&[("My downloads".to_string(), "shell:Downloads".to_string())]);
+        let gone = std::env::temp_dir().join(format!("rexplorer-gone-bookmark-{}", std::process::id())).display().to_string();
+        let marks = [("My downloads".to_string(), "shell:Downloads".to_string()), ("Gone".to_string(), gone.clone())];
+        // The first build gives a bookmark 300 ms; a loaded test run may need longer, so wait for Downloads' answer here.
+        let t = Instant::now();
+        while bookmark_places(&marks[..1], 0)[0].is_none() && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let SidebarRows { rows, places } = sidebar_rows(&marks, 0);
         let kinds: Vec<&Kind> = places.iter().map(|p| &p.kind).collect();
         let names: Vec<(&str, &str)> = rows.iter().map(|r| (r.section, r.target.as_str())).collect();
         assert_eq!(rows.len(), kinds.len());
         assert_eq!((rows[0].section, rows[0].target.as_str()), ("", nav::HOME), "Home first, without a header: {names:?}");
-        assert_eq!((rows[1].label.as_str(), kinds[1]), ("My downloads", &Kind::Bookmark("My downloads".into())), "then bookmarks");
-        let downloads = rows[1].target.to_lowercase();
+        // Gallery sits right under Home when the shell has one, then come the bookmarks.
+        let gallery = ShellFolder::parse(GALLERY).is_ok();
+        assert_eq!(rows.get(1).is_some_and(|r| r.target.eq_ignore_ascii_case(GALLERY)), gallery, "Gallery row iff it parses: {names:?}");
+        let b = 1 + usize::from(gallery);
+        assert_eq!((rows[b].label.as_str(), kinds[b]), ("My downloads", &Kind::Bookmark("My downloads".into())), "then bookmarks");
+        // A bookmark to nothing keeps its row: its label, a plain folder icon, no PIDL of its own.
+        assert_eq!((rows[b + 1].label.as_str(), rows[b + 1].target.as_str(), rows[b + 1].plain, kinds[b + 1]), ("Gone", gone.as_str(), true, &Kind::Bookmark("Gone".into())));
+        assert!(!rows[b].plain && places[b + 1].pidl.is_empty());
+        let downloads = rows[b].target.to_lowercase();
         assert_eq!(rows.iter().filter(|r| r.target.to_lowercase() == downloads).count(), 1, "Quick Access does not repeat it");
         let recycle = "::{645FF040-5081-101B-9F08-00AA002F954E}";
         // The Recycle Bin is listed once, under Favorites: pinned by Quick Access (a per-user choice) or added after it.
@@ -992,7 +1145,7 @@ mod tests {
         assert!(quick.is_sorted_by_key(|k| **k == Kind::Frequent), "pins first: {quick:?}");
         assert!(rows.iter().zip(&kinds).all(|(r, k)| r.pinned == (**k == Kind::Pinned)));
         assert!(matches!(kinds[bins[0]], Kind::Pinned | Kind::Place));
-        assert!(places.iter().all(|p| !p.pidl.is_empty()), "every row keeps its absolute PIDL");
+        assert!(rows.iter().zip(&places).all(|(r, p)| r.plain || !p.pidl.is_empty()), "every row but a plain one keeps its absolute PIDL");
         let libs = ShellFolder::parse("shell:Libraries").and_then(|f| f.enumerate()).is_ok_and(|v| !v.is_empty());
         assert_eq!(rows.iter().any(|r| r.target.eq_ignore_ascii_case("::{031E4825-7B94-4DC3-B131-E946B44C8DD5}")), libs, "Libraries row iff the shell has libraries");
         assert!(rows.iter().any(|r| r.section == "This PC" && r.target == "C:\\"), "drives: {names:?}");
@@ -1003,6 +1156,22 @@ mod tests {
         for i in rows.iter().filter_map(|r| r.icon) {
             let _ = unsafe { DestroyIcon(i) };
         }
+    }
+
+    #[test]
+    fn a_file_bookmark_opens_its_folder_and_nothing_else_does() {
+        let _c = rexplorer_core::com::ComInit::sta();
+        let dir = std::env::temp_dir().join(format!("rexplorer-file-row-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, zip) = (dir.join("a.txt"), dir.join("e.zip"));
+        std::fs::write(&file, b"x").unwrap();
+        std::fs::write(&zip, [b"PK\x05\x06".as_slice(), &[0u8; 18]].concat()).unwrap();
+        let d = dir.display().to_string();
+        let got = |p: &std::path::Path| file_row_folder(&p.display().to_string());
+        let stream = format!("{}:y.cmd", file.display());
+        let results = (got(&file), got(&dir), got(&zip), file_row_folder(&stream), file_row_folder("shell:Downloads"), file_row_folder(r"\\srv\s\a.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(results, (Some(d), None, None, None, None, None), "a file: its folder; a folder, a .zip, a stream, a shell name, a share: no");
     }
 
     #[test]

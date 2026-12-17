@@ -15,11 +15,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Error, HSTRING, PCWSTR, Result, w};
 
 /// Arguments for a separate window on `folder`. A command line is readable by the user's other processes, so a
-/// name that carries a password (an FTP URL) opens the start place instead.
+/// name that carries a password (an FTP URL) opens the start place instead, as does a link (a bookmark can hold one).
 pub fn new_window_args(folder: &str) -> Vec<String> {
     let mut a = vec!["--new-window".to_string()];
     // A name with a line break stays out too: the hand-off payload has one value per line.
-    if !folder.is_empty() && !folder.starts_with(['-', '/']) && !folder.chars().any(char::is_control) && crate::connect::redact(folder) == folder {
+    let plain = !folder.is_empty() && !folder.starts_with(['-', '/']) && !folder.chars().any(char::is_control);
+    if plain && rexplorer_core::folder::is_place_name(folder) && crate::connect::redact(folder) == folder {
         a.push(folder.to_string());
     }
     a
@@ -97,11 +98,13 @@ fn tick() -> usize {
     (unsafe { windows::Win32::System::SystemInformation::GetTickCount64() } as usize).max(1)
 }
 
-/// Called on every paint; the property keeps the first one.
-pub fn signal_painted(hwnd: HWND) {
-    if unsafe { GetPropW(hwnd, PAINTED_PROP) }.0.is_null() {
+/// Called on every paint; the property keeps the first one. Whether this was it.
+pub fn signal_painted(hwnd: HWND) -> bool {
+    let first = unsafe { GetPropW(hwnd, PAINTED_PROP) }.0.is_null();
+    if first {
         set_prop(hwnd, PAINTED_PROP, tick());
     }
+    first
 }
 
 /// A folder load finished and its items are on screen.
@@ -356,7 +359,7 @@ mod tests {
     #[test]
     fn new_window_args_keep_secrets_off_the_command_line() {
         assert_eq!(new_window_args("C:\\a b"), ["--new-window", "C:\\a b"]);
-        for none in ["", "ftp://bob:pw@h/x", "-x", "C:\\a\nselect=C:\\b"] {
+        for none in ["", "ftp://bob:pw@h/x", "-x", "C:\\a\nselect=C:\\b", "https://h/x", "ms-settings:display", "other-link:x"] {
             assert_eq!(new_window_args(none), ["--new-window"], "{none:?}");
         }
         assert_eq!(new_window_args("ftp://bob@h/x").len(), 2);

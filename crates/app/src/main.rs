@@ -8,9 +8,11 @@
 
 #[cfg(test)]
 mod acc_test;
+mod address_run;
 mod archive_view;
 #[allow(dead_code)] // parts of the API are for later steps
 mod breadcrumb;
+mod choose_details;
 mod commands;
 mod connect;
 mod desktop;
@@ -31,6 +33,7 @@ mod places;
 mod preview_pane;
 mod rtl;
 mod session;
+mod shellwin;
 mod sidebar;
 mod source;
 mod statusbar;
@@ -68,7 +71,7 @@ use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetD
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{
     DefSubclassProc, SHFILEINFOW, SHGFI_PIDL, SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
-    SetWindowSubclass, ShellExecuteW,
+    RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, HSTRING, PCWSTR, PWSTR, Result, w};
@@ -78,6 +81,8 @@ use source::Source;
 
 const WM_ENUM_DONE: u32 = WM_APP + 1;
 const WM_SHELL_CHANGE: u32 = WM_APP + 2;
+/// The folder a tab shows was removed or renamed (`ChangeWatch::watch_gone`).
+const WM_SHELL_GONE: u32 = WM_APP + 18;
 /// The update check found a newer release: its version waits in UPDATE_FOUND.
 const WM_UPDATE_FOUND: u32 = WM_APP + 11;
 static UPDATE_FOUND: mailbox::Mailbox<String> = mailbox::Mailbox::new();
@@ -105,6 +110,8 @@ pub(crate) const TIMER_SEARCH: usize = 9;
 const TIMER_CHANGE: usize = 11;
 /// A column was resized or dragged: read the header a moment later and remember it.
 const TIMER_COLUMNS: usize = 12;
+/// Once, after the first paint (`ui::attach_drop_downs`).
+const TIMER_DROP_DOWNS: usize = 14;
 const ICON_UNKNOWN: i32 = i32::MIN;
 
 const ID_ADDR: usize = 100;
@@ -204,6 +211,21 @@ const CMD_PASTE_SHORTCUT: u16 = 72;
 const CMD_RUN_AS: u16 = 73;
 /// F4: the address bar with its history dropdown.
 const CMD_ADDRESS_HISTORY: u16 = 74;
+/// More > Select all / Select none; the View menu's Compact view, Item check boxes, File name extensions, Hidden items.
+const CMD_SELECT_ALL: u16 = 75;
+const CMD_SELECT_NONE: u16 = 76;
+const CMD_COMPACT: u16 = 77;
+const CMD_ITEM_CHECKS: u16 = 78;
+const CMD_FILE_EXTS: u16 = 79;
+const CMD_HIDDEN: u16 = 80;
+/// The command bar's Search options (the results of a search only).
+const CMD_SEARCH_OPTIONS: u16 = 81;
+/// Restore all items: the Recycle Bin's whole contents (its background menu, More).
+const CMD_RESTORE_ALL: u16 = 82;
+/// The breadcrumb menu's Copy address.
+const CMD_COPY_ADDRESS: u16 = 83;
+/// The View menu's "Choose details...": the header menu's More... for keyboard users.
+const CMD_CHOOSE_DETAILS: u16 = 84;
 /// Two crashes this close together (seconds) send the folder to Windows Explorer instead of a third start.
 const CRASH_GUARD_SECS: u64 = 60;
 
@@ -309,6 +331,11 @@ pub(crate) struct App {
     /// milliseconds still reloads.
     change_armed: bool,
     recent: Recent,
+    /// The searches the user kept, newest first (`source::keep_search`).
+    searches: Recent,
+    /// What the search box's drop-down offers: `searches`, or nothing with "Show recently used files" off. The drop-down
+    /// reads it on a thread of its own (`source::share_searches`).
+    search_items: rexplorer_core::suggest::Items,
     panes: panes::Panes,
     views: views::Views,
     /// The embedded Explorer view of the active tab, when it is in browser mode.
@@ -323,14 +350,26 @@ pub(crate) struct App {
     pulse: bool,
     /// A `--new-window` window: it saves no session, placement or recents, so the first window's stay.
     secondary: bool,
+    /// Windows may start this window's process again after a restart for an update (`save_session` registers it).
+    restartable: bool,
     /// The clipboard's cut files (lowercased parsing names): their rows draw faded until the clipboard changes.
     cut: std::collections::HashSet<String>,
     /// The row the item stage decided to fade, so its cells (sub-item stage) follow without asking the shell again.
     dim_row: Option<usize>,
+    /// The folder row a drag would drop into: drawn as hovered (`list::set_drop_row`).
+    drop_row: Option<usize>,
     /// Undo and redo of the file operations made here (Ctrl+Z / Ctrl+Y).
     undo: rexplorer_core::undo::Log,
     /// Total and free bytes of This PC's drives, read by workers.
     space: places::Spaces,
+}
+
+/// How long a process whose windows are all closed waits for a shell reference nothing lets go of (`process_ref`).
+const LINGER_IDLE: Duration = Duration::from_secs(60);
+
+/// The arguments after argv[0]. `std::env::args` panics on a file name that is no valid UTF-16 (NTFS allows one).
+fn command_args() -> impl Iterator<Item = String> {
+    std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned())
 }
 
 fn main() -> Result<()> {
@@ -339,7 +378,7 @@ fn main() -> Result<()> {
     // Before the usage and argument-error boxes, so they speak the user's language too. Reads settings.ini only (a
     // missing or unreadable file means `system`); nothing may call `tr` before this line: the first call freezes English.
     rexplorer_core::i18n::init(&settings::dir(), &Settings::load().language, &system_language());
-    let args = match cli::parse(std::env::args().skip(1)) {
+    let args = match cli::parse(command_args()) {
         Ok(a) if a.help => return {
             info_box(&cli::usage(), MB_ICONINFORMATION);
             Ok(())
@@ -350,10 +389,6 @@ fn main() -> Result<()> {
             Ok(())
         },
     };
-    if args.forward {
-        // Explorer arguments we do not handle (/idlist, URLs, apps): the real Explorer gets them verbatim.
-        std::process::exit(if rexplorer_core::fallback::forward_command_line().is_ok() { 0 } else { 1 });
-    }
     // Exit code of the install and register flows: 0 done, 1 failed, 2 cancelled.
     let code = |o: ui::InstallOutcome| match o {
         ui::InstallOutcome::Done => 0,
@@ -375,6 +410,17 @@ fn main() -> Result<()> {
     if (!args.elevated || args.desktop_icons) && rexplorer_core::elevation::is_elevated() && (rexplorer_core::elevation::relaunch_unelevated().is_ok() || args.desktop_icons) {
         return Ok(());
     }
+    // A lone link or an `/idlist` line (cli::forward_of judges the raw line), after the step above so a link opens unelevated.
+    let args = if args.forward {
+        let _com = ComInit::sta();
+        if rexplorer_core::fallback::forward_command_line() {
+            return Ok(());
+        }
+        // Nothing may be started from this line: each argument is a place to try, which the navigation refuses.
+        cli::Args { paths: command_args().collect(), ..Default::default() }
+    } else {
+        args
+    };
     // The processes below without crash recovery still leave a trace of a panic; crash::install replaces this hook.
     std::panic::set_hook(Box::new(|info| {
         crash::log(&format!("panic: {info}"));
@@ -390,13 +436,22 @@ fn main() -> Result<()> {
     if args.recover && !crash::record_recovery(CRASH_GUARD_SECS) {
         // The second crash in a row: show the folder in Windows Explorer rather than crash again.
         let s = session::load();
-        // A RAR entry name can hold a quote, which would inject Explorer arguments.
-        let folder = s.tabs.get(s.active).filter(|f| !f.chars().any(|c| c == '"' || c.is_control())).map(|f| format!("\"{f}\"")).unwrap_or_default();
-        let _ = rexplorer_core::fallback::run_explorer(&folder);
+        // Explorer runs a file or a link it is given: only a name the shell calls a folder goes to it, else Explorer
+        // opens its own start place.
+        let _com = ComInit::sta();
+        let _ = match s.tabs.get(s.active).filter(|f| ShellFolder::parse(f).is_ok()) {
+            Some(f) => open_in_explorer(f),
+            None => rexplorer_core::fallback::run_explorer(""),
+        };
         return Ok(());
     }
     // A recovery launch must not hand off to the instance that is crashing.
     let _instance = if args.new_window { None } else { instance::claim() };
+    // "Open Win+E in a new window": a launch that names no place, while a window is open, is a window of its own.
+    let mut args = args;
+    if _instance.is_none() && args.names_no_place() && win_e_window(args.profile.as_deref()) {
+        args.new_window = true;
+    }
     if _instance.is_none() && !args.recover && !args.new_window
         && let Some(h) = instance::find_main_window()
             && instance::send(h, &cli::payload(&args)) {
@@ -427,6 +482,8 @@ fn main() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _com = ComInit::ole();
+        // Before the first window: a copy the shell runs on a thread of its own for us holds the process (`linger`).
+        let process_ref = rexplorer_core::process_ref::hold();
         let icc = INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES };
         let _ = InitCommonControlsEx(&icc);
         // Creates the system image list here, before the workers ask it for folder icons: a worker's first
@@ -441,6 +498,8 @@ fn main() -> Result<()> {
         );
 
         let dir = settings::dir();
+        // Before ensure_files, which would stamp a format line into a text it cannot read.
+        let damaged = Settings::keep_damaged(&dir);
         Settings::ensure_files(&dir);
         let mut settings = Settings::load();
         if let Some(p) = &args.profile {
@@ -505,6 +564,8 @@ fn main() -> Result<()> {
             stale: false,
             change_armed: false,
             recent: Recent::load(dir.join("recent.txt")),
+            searches: Recent::load_capped(dir.join("searches.txt"), source::PAST_SEARCHES),
+            search_items: Default::default(),
             panes: panes::Panes::default(),
             browser: None,
             browser_at: None,
@@ -512,8 +573,11 @@ fn main() -> Result<()> {
             skeleton: false,
             pulse: false,
             secondary: args.new_window,
+            // Never `--elevated`, nor a test run's scratch registry (the smoke script's, cargo test's): neither may come back.
+            restartable: !args.elevated && std::env::var_os("REXPLORER_REG_BASE").is_none(),
             cut: Default::default(),
             dim_row: None,
+            drop_row: None,
             undo: Default::default(),
             space: Default::default(),
         }));
@@ -540,12 +604,17 @@ fn main() -> Result<()> {
             let _ = ShowWindow(hwnd, SW_SHOWDEFAULT);
         }
 
+        // Before the first tab, which names the entry's first place.
+        shellwin::start(hwnd);
         open_startup_tabs(app, &args);
         if args.recover && crash::has_dumps() {
             let q = HSTRING::from(rexplorer_core::i18n::tr("dlg.crash.saved"));
             if MessageBoxW(Some(hwnd), PCWSTR(q.as_ptr()), w!("rexplorer"), MB_YESNO | MB_ICONINFORMATION | rtl::message_box()) == IDYES {
                 nav::new_tab(app, nav::Target::Name(crash::crash_dir().to_string_lossy().into_owned()), true, None);
             }
+        }
+        if damaged {
+            message(hwnd, rexplorer_core::i18n::tr("err.settings_damaged"));
         }
         watchdog::spawn(hwnd);
         if (*app).profile.check_updates {
@@ -571,9 +640,16 @@ fn main() -> Result<()> {
             let _ = TranslateMessage(&msg);
             watchdog::timed(&msg, || DispatchMessageW(&msg));
         }
+        // The window is gone: a rexplorer started from now on opens its own. A copy the shell still runs for this
+        // process keeps it (and its dialog) until it ends; a reference nothing lets go of, at most a minute after the
+        // last window of the process closed. Sign-out never gets here (WM_ENDSESSION ends the process).
+        drop(_instance);
+        let waited = rexplorer_core::process_ref::linger(process_ref, LINGER_IDLE);
+        if waited >= Duration::from_secs(1) {
+            crash::log(&format!("exit: waited {} s for the shell's work after the window closed", waited.as_secs()));
+        }
     }
-    // Last, after every teardown main does (COM above, the instance claim here): until then a crash keeps its record.
-    drop(_instance);
+    // Last, after every teardown main does (COM above): until then a crash keeps its record.
     crash::finish();
     source::wait_for_jobs();
     Ok(())
@@ -667,6 +743,15 @@ fn accels(overrides: &[(String, String)]) -> Vec<ACCEL> {
     keys::apply(&ACCELS, overrides).into_iter().chain(digits.iter().enumerate().map(|(i, &k)| accel(FCONTROL.0, k, CMD_TAB1 + i as u16))).collect()
 }
 
+/// The "Open Win+E in a new window" option of the profile the launch uses.
+fn win_e_window(profile: Option<&str>) -> bool {
+    let mut settings = Settings::load();
+    if let Some(p) = profile {
+        settings.active = p.to_string();
+    }
+    settings.active_profile().win_e_window
+}
+
 /// The session's tabs on --recover, or on a plain launch with restore_tabs; otherwise the command-line
 /// folders; else the profile's start.
 unsafe fn open_startup_tabs(app: *mut App, args: &cli::Args) {
@@ -675,7 +760,7 @@ unsafe fn open_startup_tabs(app: *mut App, args: &cli::Args) {
         saved = nav::skip_crashed(saved);
     }
     let names = !args.paths.is_empty() || args.select.is_some();
-    if session::restores(args.recover, (*app).profile.restore_tabs, args.new_window, names) && !saved.is_empty() {
+    if session::restores(args.recover || args.restart, (*app).profile.restore_tabs, args.new_window, names) && !saved.is_empty() {
         let active = (*app).session.active;
         for name in saved {
             nav::new_tab(app, nav::Target::Name(name), false, None);
@@ -733,6 +818,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // DBT_DEVICEARRIVAL / DBT_DEVICEREMOVECOMPLETE: drives come and go without polling.
             if matches!(wparam.0, 0x8000 | 0x8004) {
                 panes::sidebar_changed(app);
+            }
+            // A drive removed: every tab reloads as on a change (now, or when shown), and one whose folder went with
+            // it goes to This PC (nav::gone_to).
+            if wparam.0 == 0x8004 && nav::mark_changed(app, &[]) && !(*app).change_armed {
+                arm_change(app, 150);
             }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
@@ -836,6 +926,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 nav::new_tab(app, nav::Target::Name(name), true, None);
             }
         }
+        shellwin::WM_SHOW_ITEM => {
+            if let Some(p) = shellwin::SHOW_ITEM.take(hwnd) {
+                shellwin::on_show_item(app, p);
+            }
+        }
         WM_UPDATE_FOUND => {
             if let Some(v) = UPDATE_FOUND.take(hwnd) {
                 let _ = UPDATE.set(v);
@@ -867,6 +962,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 panes::on_sidebar_rows(app, r);
             }
         }
+        panes::WM_SIDEBAR_STALE => panes::refresh_sidebar(app),
         panes::WM_TREE_SELECT => {
             if let Some(p) = panes::TREE_SELECT.take(hwnd) {
                 panes::on_tree_select(app, p);
@@ -901,6 +997,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 } else if !(*app).change_armed {
                     arm_change(app, 150);
                 }
+            }
+        }
+        WM_SHELL_GONE => {
+            // Only the tabs on the removed folder: the rest of its parent's changes are not theirs.
+            let items = ChangeWatch::acknowledge(wparam, lparam);
+            if nav::mark_gone(app, &items) && !(*app).change_armed {
+                arm_change(app, 150);
             }
         }
         WM_TIMER => {
@@ -938,6 +1041,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 TIMER_SKELETON => nav::on_skeleton_timer(app),
                 TIMER_PULSE => nav::on_pulse_timer(app),
                 TIMER_SEARCH => source::on_search_timer(app),
+                TIMER_DROP_DOWNS => {
+                    let _ = KillTimer(Some(hwnd), TIMER_DROP_DOWNS);
+                    ui::attach_drop_downs(app);
+                }
                 TIMER_SIDEBAR if GetActiveWindow() == hwnd => {
                     if IsWindowVisible((*app).sidebar).as_bool() && !IsIconic(hwnd).as_bool() {
                         panes::refresh_sidebar(app);
@@ -959,6 +1066,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
             ui::rescale(app);
         }
+        // A restart for an update (Restart Manager) closes the app after this: the session is saved first.
+        WM_QUERYENDSESSION => {
+            if lparam.0 as u32 & ENDSESSION_CLOSEAPP != 0 {
+                nav::save_session(app);
+            }
+            return LRESULT(1);
+        }
         // Sign-out and shutdown end the process after this, without a WM_DESTROY.
         WM_ENDSESSION if wparam.0 != 0 => {
             if !(*app).secondary {
@@ -968,6 +1082,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_DESTROY => {
             let _op = watchdog::op("close the window (save placement and session)");
+            // First: from here on no program may find the window at a folder.
+            shellwin::stop();
+            shellwin::SHOW_ITEM.forget(hwnd);
             if !(*app).secondary {
                 save_placement(hwnd, (*app).fullscreen.map(|f| f.0));
             }
@@ -1061,13 +1178,15 @@ unsafe fn on_notify(app: *mut App, lparam: LPARAM) -> LRESULT {
             breadcrumb::CN_EDIT => ui::show_edit(app),
             breadcrumb::CN_DROPDOWN => ui::crumb_dropdown(app, nm.index, None),
             breadcrumb::CN_DROPDOWN_KEY => ui::crumb_dropdown(app, nm.index, Some(breadcrumb::menu_point(from, nm.index))),
+            breadcrumb::CN_CONTEXT => ui::crumbs_menu(app, None),
+            breadcrumb::CN_CONTEXT_KEY => ui::crumbs_menu(app, Some(breadcrumb::menu_point(from, nm.index))),
             _ => {}
         }
     } else if from == (*app).sidebar && hdr.code == sidebar::SN_PICK {
         let nm = &*(lparam.0 as *const sidebar::NmSidebar);
         let target = sidebar::target(from, nm.index);
         if !target.is_empty() {
-            go(app, nav::Target::Name(target), nav::History::Push);
+            panes::open_row(app, &target);
         }
     } else if from == (*app).sidebar && hdr.code == sidebar::SN_CONTEXT {
         panes::sidebar_menu(app, (*(lparam.0 as *const sidebar::NmSidebar)).index, None);
@@ -1109,7 +1228,11 @@ unsafe fn on_command(app: *mut App, cmd: u16) {
                 if address_refreshes(&text, &current, searching) {
                     nav::refresh(app);
                 } else {
-                    go(app, nav::Target::Name(nav::expand_env(text.trim(), |n| std::env::var(n).ok())), nav::History::Push);
+                    let typed = nav::expand_env(text.trim(), |n| std::env::var(n).ok());
+                    // A program, a file or a link typed here starts; anything else is a place to go to.
+                    if !address_run::run_typed(app, &typed) {
+                        go(app, nav::Target::Name(typed), nav::History::Push);
+                    }
                 }
                 let _ = SetFocus(Some(ui::view_hwnd(app)));
             } else {
@@ -1154,6 +1277,12 @@ unsafe fn on_command(app: *mut App, cmd: u16) {
         }
         CMD_FULLSCREEN => ui::toggle_fullscreen(app),
         CMD_INVERT => list::invert_selection(app),
+        CMD_SELECT_ALL | CMD_SELECT_NONE => list::select_all(app, cmd == CMD_SELECT_ALL),
+        CMD_COMPACT => folder_options::flip(app, |p| p.compact_view = !p.compact_view),
+        CMD_ITEM_CHECKS => folder_options::flip(app, |p| p.item_checkboxes = !p.item_checkboxes),
+        CMD_FILE_EXTS => folder_options::flip(app, |p| p.show_extensions = !p.show_extensions),
+        CMD_HIDDEN => folder_options::flip(app, |p| p.show_hidden = !p.show_hidden),
+        CMD_CHOOSE_DETAILS => commands::more_columns(app),
         CMD_NEW_WINDOW => {
             if !instance::open_new_window(&cur(app).name) {
                 let _ = MessageBeep(MB_OK);
@@ -1173,6 +1302,9 @@ unsafe fn on_command(app: *mut App, cmd: u16) {
         CMD_DELETE => list::verb_on_selection(app, "delete", GetKeyState(VK_SHIFT.0 as i32) < 0),
         CMD_SORT => commands::sort_menu(app),
         CMD_VIEW_MENU => commands::view_menu(app),
+        CMD_SEARCH_OPTIONS => commands::search_options_menu(app),
+        CMD_RESTORE_ALL => list::restore_all(app),
+        CMD_COPY_ADDRESS => ui::copy_address(app),
         CMD_TOGGLE_SIDEBAR => panes::toggle_sidebar(app),
         CMD_FOLDER_TREE => panes::toggle_tree(app),
         CMD_TOGGLE_PREVIEW => panes::toggle_right(app, panes::RightPane::Preview),

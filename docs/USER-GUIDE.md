@@ -81,8 +81,10 @@ working until you close them.
 
 ### Copy your Windows Explorer settings
 
-rexplorer can read these Windows Explorer settings and use them: hidden files, file extensions, the status bar,
-preview handlers, check boxes, the start folder, recent files and frequent folders on Home, and single-click to open.
+rexplorer can read these Windows Explorer settings and use them: hidden files and protected operating system files,
+file extensions, the status bar, preview handlers, check boxes, compact view, icons instead of thumbnails, the full
+path in the title bar, pop-up descriptions, the start folder, recent files and frequent folders on Home, and
+single-click to open.
 Explorer's settings are only read, never changed. Run this in Win+R at any time:
 
 ```
@@ -154,8 +156,10 @@ After that, these open in rexplorer:
   starts now and each time you sign in.
 
 These stay Windows Explorer's: the desktop itself, the taskbar, Start, other programs' Open and Save dialogs,
-Explorer windows that were already open, and programs that start `C:\Windows\explorer.exe` by its full path. Many
-"Show in folder" buttons do that.
+Explorer windows that were already open, and programs that start `C:\Windows\explorer.exe` by its full path. A
+program's "Show in folder" or "Open file location" that asks Windows to show a file opens its folder in rexplorer
+with the file selected (several files at once end up selected together); a tab already at that folder is used when
+it is the active one.
 
 Everything install created is listed in `%LOCALAPPDATA%\Programs\rexplorer\install.txt`. What making it the default
 changed is listed in `takeover.txt` in the same folder.
@@ -266,7 +270,14 @@ The sidebar's Favorites lists your bookmarks, then the folders pinned to Home (e
 folders you use most. Right-click a pinned folder to unpin it. Right-click a frequent one to pin it or to remove it
 from the list. Every row has a menu on right-click (Shift+F10 or the Menu key too): Open, Open in new tab and Open in
 new window, then the row's own entry, then the shell's menu for it (Properties, Eject, Map network drive...); hold
-Shift for the extra verbs. Only folders are listed: a `.zip` you opened is a recent file, and Home shows those.
+Shift for the extra verbs. Only folders are listed: a `.zip` you opened is a recent file, and Home shows those. A
+bookmark to a share that does not answer, to a folder that is gone or to a file keeps its row with a plain folder icon
+(the other rows show at once); it takes the real icon when it answers, and a drop on it does nothing until then.
+
+When the folder a tab shows is deleted, renamed elsewhere or goes with its drive, the tab moves to the nearest folder
+above it that still exists, or to This PC, and Back returns to the old place. This happens on the change itself, on F5,
+when a drive is removed, and for a tab in the background when you show it. A folder you may not read, or on a share
+that does not answer (asleep or slow), stays as it is.
 
 ### Tabs and windows
 
@@ -294,6 +305,8 @@ Shift for the extra verbs. Only folders are listed: a `.zip` you opened is a rec
 | Ctrl+Shift+C | Copy the selected paths as text |
 | Ctrl+` | Terminal in this folder |
 | Right-click, Shift+F10, Menu key | The full shell context menu (Shift adds extended verbs) |
+| Hold a drag near the top or bottom edge | The list, the Home page and the sidebar scroll: after a short wait one row at a time, twice as fast at the very edge. A list with a horizontal scroll bar does the same at its left and right edges |
+| Drag over a folder | The folder that would take the drop is marked: a folder row of the list as if selected, a sidebar row, a breadcrumb or a Home tile as under the pointer |
 
 ### Search
 
@@ -316,6 +329,48 @@ are never opened, so searching does not download them. Office and PDF files outs
 content. To look in contents for plain words outside the index too, turn on **Always search file names and contents**
 in More > Folder options... > Search; it can take several minutes.
 
+A search is kept when you press Enter in the box, or open or select one of its results; one that only ran because you
+paused while typing is not. The last 20 are offered in the drop-down under the box as you type, and Down in the empty
+box opens the list. The list is Windows' own and shows them in alphabetical order, not newest first. Enter on an entry
+searches it at once; Esc closes the list, and a second Esc leaves the box. A row the program selects for you (going
+back to the tab, a refresh) does not keep the search. Nothing is kept while **Show recently used files** is off, and
+the Clear button in More > Folder options... clears the searches with the recent folders, in every open window.
+
+On one search result, or one recent or favorite file on the Home page, the right-click menu has **Open file location**
+right after Open. It opens the folder that holds the item, in this tab, with the item selected; Back returns to the
+results. Shortcuts keep the shell's own entry of that name, and it is not offered for several items.
+
+On a folder (also a drive, a search result that is a folder, or a folder tile on Home) the right-click menu has **Open in new
+tab** and **Open in new window** right after Open, as in the sidebar. With several folders selected only the tab entry is
+offered, with one tab for each (at most 15). Files and archive members do not get them.
+
+While search results show, the command bar keeps Sort and View and gains **Search options**: **Current folder only** or
+**All subfolders** (the default) for this tab's search, then **Kind**, **Date modified** and **Size**, each with the values
+the filters know. Picking a value writes the filter in the search box in place of an earlier one of the same kind and
+searches at once; picking the checked one removes it. Current folder only adds no text to the box.
+
+A **Compress to** entry (ZIP file, 7z file, TAR file, Additional options) is added to the menu of files and folders on a drive
+when Windows 11 provides it, however many are selected. In the Recycle Bin, **Restore all items** is in the background menu
+and in More while the bin has something in it, and restores every item, those a filter hides too; it asks nothing. Items in
+the Recycle Bin have no Open in new tab or Open in new window. A right-click on the address bar (Shift+F10 or the Menu key with it focused) offers **Copy
+address** and **Edit address**.
+
+Typing in the address bar and pressing Enter goes to a folder first. Then the name of a place opens it: This PC, Network,
+Control Panel, Recycle Bin, Home, Libraries, Desktop, Documents, Downloads, Music, Pictures or Videos, in English or as
+Windows names it in your language (a folder of that name in the current folder wins). Otherwise a program name (found as
+Windows finds it: App Paths, then the PATH folders; the current folder only when PATH lists it) with optional arguments
+starts in the current folder (your profile folder on Home or another place that is not a folder), a file path opens the
+file, and `http:`, `https:`, `mailto:` and `ms-settings:` links open. A window run as administrator does not take programs
+from your own App Paths, only the machine's. A relative name or path of a file that runs code (programs and scripts such as
+.exe, .bat, .msi, .ps1 or .vbs, app packages such as .msix, disk images such as .iso or .vhdx, and every type Windows itself
+calls dangerous) in the current folder is refused; type its full path to run it. So is a name Windows would read as
+another file: one ending in a dot or a space, a stream such as `notes.txt:x`, or a short 8.3 name, judged as the file
+Windows opens. A `.zip` or `.rar` path browses into it, and a program started while a `.zip` is shown starts in your
+profile folder. Any other `scheme:` text (a link such as `search-ms:` or `ms-msdt:`) is never handed to its program:
+it says "Cannot open ... This is not a folder", as anything else that is not a place does. Only what Windows itself
+calls a folder opens in rexplorer, whether typed, given on the command line, saved in a tab, a bookmark or the recent
+list, or dropped.
+
 ### View and panes
 
 | Keys | Action |
@@ -327,7 +382,52 @@ in More > Folder options... > Search; it can take several minutes.
 | Ctrl+wheel | Step through the views |
 | Ctrl+numpad Plus | Fit every column to its content |
 
+Right-click the Details header for the column menu: **Size column to fit** (the column under the pointer),
+**Size all columns to fit**, the folder's columns with check marks, and **More...**, which opens **Choose Details**
+with every column the folder knows (Name cannot be unchecked); the View menu has the same dialog as **Choose
+details...** while Details shows a folder. The columns you pick there stay, as many as you check, also when the folder
+takes its columns from a folder type's default.
+
+Hover a column header to see a small chevron at its right edge, and click it to **filter** by one of the values in
+that column (Type, say). A filtered column shows a filter glyph, the status bar reads "4 of 6 items", and the popup
+has **Clear filter**. The Sort menu has the same list as "Filter by ...". Refresh keeps the filters; opening another
+folder clears them. A filter also stays when you delete every item it shows: the list is empty ("0 of 4 items") until
+you clear it. Filters work in folders, not in Home, search results or archives. A value longer than 60 characters is
+shortened in the middle in the popup.
+
+Groups show how many items they hold, and a chevron in each group header folds or unfolds it, as does a double click
+anywhere on the header. Folded groups stay folded on refresh and when you switch tabs, not when you open another folder.
+No row of a folded group is selected: folding a group takes its rows out of the selection and moves the focus to the
+first row of the next open group, and a drag, Shift+click, Select all or Invert selection leaves them out. For the
+keyboard, the **Sort** menu has
+**Collapse all groups** and **Expand all groups** while the folder has groups. A right click on a group's header (not
+only its chevron) opens a menu with **Collapse group** or **Expand group** and the same two entries.
+
 The Thumbnails view is in the **View** menu of the command bar and has no default key.
+
+The **View** menu ends with **Compact view** (rows 22 pixels high instead of 28, in the list and in the sidebar) and,
+below it, **Item check boxes**, **File name extensions** and **Hidden items**; each has a tick while it is on, and a
+pick changes the setting and saves it, as the same options in Folder options do. The status bar has two buttons at
+its right end, **Details** and **Large icons**, the one for the view in force marked; they are not there on Home.
+**More** starts with Undo, Select all, Select none, Invert selection and Properties.
+
+**Protected operating system files** are the items that are both hidden and system files (`pagefile.sys`, a drive's
+`$RECYCLE.BIN`). "Show hidden files, folders and drives" does not show them: they stay out of the list until you
+clear **Hide protected operating system files (Recommended)** in Folder options > View. A search and a breadcrumb's
+drop-down follow the same rule (a search lists hidden files whatever the setting). The folder tree reads the two
+switches when it is first shown, so a change shows there after you restart rexplorer.
+
+A folder you have not set a view for opens in **Large icons** when it is your Pictures, Videos, Camera Roll or
+Screenshots folder or lies inside one; every other folder opens as before. In Folder options > View, **Apply to
+Folders** makes the open folder's view, sort, grouping and columns the default of every file system folder of its type
+(a pictures folder, or any other) and forgets what the folders of that type remembered; it is off on Home, in a
+search and inside an archive. **Reset Folders** forgets everything the folders remember and both defaults. Both ask
+first and act at once. The defaults are kept in `folders.txt` beside `session.txt` under the names `*general` and
+`*pictures`.
+
+With **Display the full path in the title bar** the window's title is the folder's full path for a file system
+folder (other places keep their name). With **Show pop-up description for folder and desktop items**, resting the
+pointer on an item shows its name when the list cuts it off, then its type, size and date modified, one per line.
 
 **This PC** opens in Tiles, grouped as Explorer groups it: Devices and drives, Network locations (mapped drives and
 network places), Folders, each title with its item count. Under every drive that answers, a bar shows how full it is
@@ -408,6 +508,7 @@ and one `[profile <name>]` section per profile.
 | `show_extensions` | true or false | `true` | Show file extensions. |
 | `single_click` | true or false | `false` | Open items with one click. Pointing selects. |
 | `restore_tabs` | true or false | `false` | Reopen the last session's tabs at a plain start. |
+| `win_e_window` | true or false | `false` | Win+E, the taskbar icon and Start's File Explorer open a new window when one is open already, as Explorer does. Off, they open a tab in it. A folder opened from another program is a tab either way. Folder options: "Open Win+E in a new window". |
 | `search_delay_ms` | number | `250` | Wait after you stop typing before a search starts. The dialog accepts 50 to 5000. |
 | `hover_preview_ms` | number | `2000` | Wait before a hover preview. Values are limited to 200 to 10000. |
 | `underline_titles` | `hover` or `always` | `hover` | With single-click on, when item names are underlined. |
@@ -416,6 +517,11 @@ and one `[profile <name>]` section per profile.
 | `show_status` | true or false | `true` | Status bar. |
 | `preview_handlers` | true or false | `true` | Use Windows preview handlers in the preview pane. |
 | `item_checkboxes` | true or false | `false` | Check boxes for selecting items. |
+| `show_protected` | true or false | `false` | Also show protected operating system files (hidden and system) when `show_hidden` is on. Folder options > View has it as "Hide protected operating system files", with the box on meaning `false`. |
+| `compact_view` | true or false | `false` | Rows 22 px high instead of 28 at 96 DPI, in the list and the sidebar. |
+| `never_thumbnails` | true or false | `false` | File icons in the icon views and tiles, never thumbnails. |
+| `full_path_title` | true or false | `false` | The window's title shows the folder's full path (file system folders). |
+| `item_tips` | true or false | `true` | Pop-up description (name, type, size, date modified) when the pointer rests on an item. |
 | `search_system` | true or false | `true` | Searches of folders that are not indexed include system folders. |
 | `search_archives` | true or false | `false` | Those searches also look inside ZIP, CAB and similar files. |
 | `search_contents` | true or false | `false` | Outside the Windows Search index, plain words also match file contents (text files, read from disk: slow). `content:` does this whatever the setting. |
@@ -507,6 +613,7 @@ rexplorer [options] [folder...]
   --desktop           run the helper that shows rexplorer's context menu on the desktop
   --desktop-icons     show the desktop's icons in a rexplorer window (opt-in, primary monitor)
   --new-window        open a separate window (does not hand off; saves no session)
+  --restart           reopen the saved tabs (Windows starts rexplorer so after a restart for an update)
   --elevated          when started elevated, stay so (drive-wide indexed search) instead of restarting unelevated
   -h, --help          show this help
 ```
@@ -517,8 +624,10 @@ exit code alone. `--import-explorer` exits with 0 when done and 1 when it could 
 Folders can be paths, `shell:` names, `::{CLSID}` strings, UNC paths or .rar paths. A file path opens its folder with
 the file selected. Explorer-style arguments work too: `/select,<path>`, `/e,<path>`, `/root,<path>`, `/n` and
 `/separate`. A second launch passes its folders to the window that is already running and exits. An unknown option
-that starts with `-` shows an error and this list. Other arguments rexplorer does not understand (URLs such as
-`ms-settings:display`, an unknown `/` switch) are handed to `C:\Windows\explorer.exe`.
+that starts with `-` shows an error and this list; an unknown `/` switch is skipped. An `http:`, `https:`, `mailto:` or
+`ms-settings:` link (such as `ms-settings:display`) or an app (`shell:AppsFolder\<app>`) opens when it is the only
+argument. Beside other arguments it is refused with "Cannot open", as any other `scheme:` text always is: rexplorer
+never starts the program registered for such a link.
 
 ## Troubleshooting
 
@@ -531,6 +640,18 @@ says "Loading…". After about 120 ms the list shows placeholder rows that pulse
 folders, network drives and slow shell extensions can take a while. Wait, or press Back, or open another folder. F5
 tries again. If one path always hangs (for example a disconnected network share), open it in Windows Explorer with
 Ctrl+Shift+E.
+
+**"Access denied" or a share that wants a password.** When you open a folder yourself (a click, Enter, the address
+bar, the sidebar or the tree) and Windows refuses it, rexplorer asks Windows once more with its window, so Windows
+can ask you: "You don't currently have permission to access this folder" with Continue (which changes the folder's
+permissions for good, through the administrator prompt, as in Explorer), or its sign-in box for a share. Cancel
+leaves the "Access denied" message. A mapped drive letter that is not connected is not asked about yet: open it in
+Explorer with Ctrl+Shift+E. Nothing asks for a tab reopened at start, a refresh, or a folder opened in a new
+or background tab.
+
+**After a restart for an update.** When Windows is set to restart apps after signing in, it starts rexplorer again
+with the tabs it had (`--restart`), whatever "Reopen the last tabs at startup" says. A crash or a hang never does that:
+rexplorer's own recovery handles those.
 
 **The whole window stops responding.** Windows adds "(Not Responding)" to the title and the window ignores clicks.
 After 5 seconds rexplorer writes a line about it to `%APPDATA%\rexplorer\rexplorer.log`. rexplorer does not end
@@ -569,7 +690,9 @@ elevated folder window. To stay elevated, open Command Prompt with **Run as admi
 
 **My settings are broken.** Close rexplorer and edit or delete `%APPDATA%\rexplorer\settings.ini`. A fresh one is
 written with defaults at the next start. Unreadable values are ignored anyway. Backups made by `--import-explorer`
-are the `settings.ini.bak-<date>` files in the same folder.
+are the `settings.ini.bak-<date>` files in the same folder. A `settings.ini` that cannot be read as settings at all (not
+text, or none of its `[general]`, `[keys]` or `[profile ...]` sections) starts rexplorer with the defaults and a message
+saying so, once; the file is left as it was, with a copy as `settings.ini.bad` that no save touches.
 
 **It crashed.** It restarts itself and restores your tabs (`--recover`), except a tab that was still loading, which
 opens Home. The second crash within 60 seconds opens

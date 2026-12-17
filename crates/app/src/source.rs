@@ -40,6 +40,8 @@ const USN_LIMIT: usize = 5000;
 /// drive, which then share its index instead of building their own.
 pub(crate) type UsnCache = Arc<Mutex<HashMap<char, Arc<Mutex<Option<Arc<VolumeIndex>>>>>>>;
 
+// One per tab and never copied: a Box would add a hop to every row the list reads.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Source {
     Shell(Listing),
     Archive(ArchiveView),
@@ -81,6 +83,9 @@ pub(crate) struct SearchListing {
     pub sort: Option<(usize, bool)>,
     pub generation: u64,
     pub running: bool,
+    /// "Current folder only": the root folder alone is searched, not what is below it. Kept by every search this tab
+    /// makes from these results.
+    pub shallow: bool,
     cancel: Arc<AtomicBool>,
 }
 
@@ -629,6 +634,7 @@ pub(crate) unsafe fn activate(app: *mut App, index: usize) {
         Some(Source::Search(s)) => {
             let Some(r) = s.rows.get(index) else { return };
             let parsing = r.item.parsing_name();
+            keep_shown_search(app);
             if r.is_folder || (archive::is_rar(Path::new(&parsing)) && ui::is_fs_path(&parsing)) {
                 go(app, Target::Name(parsing), nav::History::Push);
             } else if let Some(menu) = list::selection_menu(app, &[index]) {
@@ -698,6 +704,7 @@ pub(crate) unsafe fn start_search(app: *mut App, t: usize, needle: &str, push: b
     tab.watch = None;
     let old = tab.source.take();
     let sort = kept_sort(push, old.as_ref());
+    let shallow = matches!(&old, Some(Source::Search(s)) if s.shallow);
     if let (true, Some(o)) = (push, old) {
         let left = tab.leave(o);
         tab.back.push(left);
@@ -707,7 +714,8 @@ pub(crate) unsafe fn start_search(app: *mut App, t: usize, needle: &str, push: b
     tab.crumbs = root_crumbs.clone();
     tab.crumbs.push(Crumb { name: trf("tabs.search", &[("needle", &needle)]), parsing: String::new(), pidl: None });
     tab.name = root_parsing.clone();
-    let drive = root_parsing.chars().next().filter(|_| usn::is_elevated() && root_parsing.len() == 3 && root_parsing.ends_with(":\\"));
+    // The drive's index and the Windows index answer for everything below a folder: a search of one folder skips them.
+    let drive = root_parsing.chars().next().filter(|_| !shallow && usn::is_elevated() && root_parsing.len() == 3 && root_parsing.ends_with(":\\"));
     let root_path = root_parsing.clone();
     let s = SearchListing {
         needle: needle.clone(),
@@ -720,6 +728,7 @@ pub(crate) unsafe fn start_search(app: *mut App, t: usize, needle: &str, push: b
         sort,
         generation,
         running: true,
+        shallow,
         cancel: cancel.clone(),
     };
     tabs::set_title((*app).strip, t, &trf("tabs.search", &[("needle", &needle)]));
@@ -732,7 +741,8 @@ pub(crate) unsafe fn start_search(app: *mut App, t: usize, needle: &str, push: b
 
     let hwnd = (*app).hwnd.0 as isize;
     let usn_cache = (*app).usn.clone();
-    let scope = search::Scope { system: (*app).profile.search_system, archives: (*app).profile.search_archives };
+    let p = &(*app).profile;
+    let scope = search::Scope { system: p.search_system, archives: p.search_archives, recursive: !shallow, hidden: p.show_hidden, protected: p.show_protected };
     std::thread::spawn(move || {
         let _com = ComInit::mta();
         let post = |rows: Vec<SearchRow>, done: bool| {
@@ -750,26 +760,29 @@ pub(crate) unsafe fn start_search(app: *mut App, t: usize, needle: &str, push: b
         // The drive's own index knows names only: a `content:` term goes elsewhere, and plain words are never read
         // there (the Windows index and the walk look in contents).
         let names_only = query.clone().with_deep(false);
-        let (mut found, track) = (HashSet::new(), wsearch::contents_pass_useful(&query));
+        let (mut found, track) = (HashSet::new(), wsearch::contents_pass_useful(&query) || query.reads_contents());
         let indexed = drive.is_some_and(|d| {
             !query.has_content()
-                && usn_search(&usn_cache, d, &names_only, &cancel, &mut |hits| {
-                    // Only a contents question after this one needs to know what was listed.
+                && usn_search(&usn_cache, d, &names_only, scope, &cancel, &mut |hits| {
+                    // Only a contents question or walk after this one needs to know what was listed.
                     if track {
-                        found.extend(hits.iter().map(|h| h.item.parsing_name().to_lowercase()));
+                        found.extend(hits.iter().map(|h| h.item.parsing_name()));
                     }
                     sink(hits)
                 })
                 .is_ok()
         });
-        let index = ui::is_fs_path(&root_path).then(wsearch::Index::open).and_then(|r| r.ok()).filter(|ix| ix.covers(&root_path));
+        let index = ui::is_fs_path(&root_path).then(wsearch::Index::open).and_then(|r| r.ok()).filter(|ix| !shallow && ix.covers(&root_path));
         let walk = match &index {
             Some(ix) => {
-                let mut ask = |pass| ix.query(&root_path, &query, pass, &cancel, &mut |paths| sink(index_hits(paths, &mut found)));
+                let mut ask = |pass| ix.query(&root_path, &query, pass, &cancel, &mut |paths| sink(index_hits(paths, scope, &mut found)));
                 index_part(&query, indexed, scope.archives, &mut ask, &|| ix.excluded_below(&root_path), &cancel)
             }
-            None if indexed || cancel.load(Ordering::Relaxed) => Walk::Folders(Vec::new()),
-            None => Walk::Root,
+            // Without the Windows index: as an index that answers nothing.
+            None => {
+                let none = || windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
+                index_part(&query, indexed, scope.archives, &mut |_| Err(none()), &|| Err(none()), &cancel)
+            }
         };
         let roots = match walk {
             Walk::Root => vec![root],
@@ -780,6 +793,18 @@ pub(crate) unsafe fn start_search(app: *mut App, t: usize, needle: &str, push: b
         }
         post(Vec::new(), true);
     });
+}
+
+/// Search options > "Current folder only" / "All subfolders" on the active tab's results: set, and searched again at once.
+pub(crate) unsafe fn set_scope(app: *mut App, shallow: bool) {
+    let needle = match &mut cur(app).source {
+        Some(Source::Search(s)) if s.shallow != shallow => {
+            s.shallow = shallow;
+            s.needle.clone()
+        }
+        _ => return,
+    };
+    start_search(app, (*app).active, &needle, false);
 }
 
 /// What a search walks after the indexes: its whole folder, or only these folders (none at all when the indexes
@@ -794,27 +819,30 @@ enum Walk {
 /// the names. `ask` puts one question to it (Err: it could not answer), `left_out` names the folders below that its
 /// rules leave out (AppData in a profile). Names come first, then a second question adds the files whose contents hold
 /// the words. Archives are walked into, which the index does not do. A failed names question walks the whole folder,
-/// as without the index; so does a failed contents question when `content:` asked it (a plain word keeps the names it
-/// has). Otherwise only the left-out folders are walked. Once `cancel` is set (the result limit, or a newer search)
-/// nothing more is asked or walked.
+/// as without the index; so does a failed contents question when the contents are read (`content:`, or a plain word
+/// with "Search file contents" on; else a plain word keeps the names it has). The drive's own index knows names only:
+/// after it, contents still read are asked of the Windows index and the left-out folders walked. Otherwise only the
+/// left-out folders are walked. Once `cancel` is set (the result limit, or a newer search) nothing more is asked or walked.
 fn index_part(query: &Query, indexed: bool, archives: bool, ask: &mut dyn FnMut(wsearch::Pass) -> Result<()>, left_out: &dyn Fn() -> Result<Vec<String>>, cancel: &AtomicBool) -> Walk {
     let stopped = || cancel.load(Ordering::Relaxed);
     let served = indexed || stopped() || !archives && (!wsearch::names_pass_useful(query) || ask(wsearch::Pass::Names).is_ok());
     let contents = stopped() || !wsearch::contents_pass_useful(query) || ask(wsearch::Pass::Contents).is_ok();
     if stopped() {
         Walk::Folders(Vec::new())
-    } else if !served || !contents && query.has_content() {
+    } else if !served || !contents && query.reads_contents() {
         Walk::Root
-    } else if indexed {
+    } else if indexed && !query.reads_contents() {
         Walk::Folders(Vec::new())
     } else {
         left_out().map_or(Walk::Root, Walk::Folders)
     }
 }
 
-/// Index paths not seen yet, as hits; `found` remembers them so the walk does not list them again.
-fn index_hits(paths: Vec<String>, found: &mut HashSet<String>) -> Vec<Hit> {
-    paths.into_iter().filter(|p| found.insert(p.to_lowercase())).filter_map(|p| hit_for_path(Path::new(&p))).collect()
+/// Index paths not seen yet that the search lists (`search::listed`), as hits; `found` remembers them so the walk does
+/// not list them again. Keyed by the shell's parsing name, which has the case on disk whatever case the index gave:
+/// one file named twice is one row, two files that differ only in case (a case-sensitive folder) are two.
+fn index_hits(paths: Vec<String>, scope: search::Scope, found: &mut HashSet<String>) -> Vec<Hit> {
+    paths.into_iter().filter_map(|p| hit_for_path(Path::new(&p))).filter(|h| search::listed(&h.item, scope) && found.insert(h.item.parsing_name())).collect()
 }
 
 /// Walk hits the index did not already give.
@@ -822,11 +850,11 @@ fn new_hits(hits: Vec<Hit>, found: &HashSet<String>) -> Vec<Hit> {
     if found.is_empty() {
         return hits;
     }
-    hits.into_iter().filter(|h| !found.contains(&h.item.parsing_name().to_lowercase())).collect()
+    hits.into_iter().filter(|h| !found.contains(&h.item.parsing_name())).collect()
 }
 
 /// Elevated search of a whole NTFS volume through its MFT index (built once per drive, kept for the session).
-fn usn_search(cache: &UsnCache, drive: char, query: &Query, cancel: &AtomicBool, sink: &mut dyn FnMut(Vec<Hit>)) -> Result<()> {
+fn usn_search(cache: &UsnCache, drive: char, query: &Query, scope: search::Scope, cancel: &AtomicBool, sink: &mut dyn FnMut(Vec<Hit>)) -> Result<()> {
     let slot = cache.lock().unwrap_or_else(|e| e.into_inner()).entry(drive).or_default().clone();
     let index = {
         let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -845,7 +873,7 @@ fn usn_search(cache: &UsnCache, drive: char, query: &Query, cancel: &AtomicBool,
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        if let Some(hit) = hit_for_path(&path) {
+        if let Some(hit) = hit_for_path(&path).filter(|h| search::listed(&h.item, scope)) {
             batch.push(hit);
         }
         if batch.len() >= 256 {
@@ -963,7 +991,8 @@ pub(crate) fn search_cmp(col: usize, a: &SearchRow, b: &SearchRow) -> std::cmp::
 
 /// Stable, so batches arriving later do not flip equal rows; the icon cache goes with the order.
 fn sort_rows(s: &mut SearchListing, col: usize, desc: bool) {
-    s.rows.sort_by(|a, b| {
+    // Its comparison ends in StrCmpLogicalW, not proven a total order: the shared sort cannot panic on it.
+    rexplorer_core::folder::stable_sort_by(&mut s.rows, |a, b| {
         let o = search_cmp(col, a, b);
         if desc { o.reverse() } else { o }
     });
@@ -1071,6 +1100,47 @@ pub(crate) unsafe fn cancel_search(app: *mut App) -> bool {
     }
 }
 
+/// The past searches kept.
+pub(crate) const PAST_SEARCHES: usize = 20;
+
+/// What a search is kept as in the past searches: its text, trimmed; None for nothing to search for.
+fn kept_search(needle: &str) -> Option<&str> {
+    Some(needle.trim()).filter(|n| !n.is_empty())
+}
+
+/// Keeps `needle` as the newest past search (the user pressed Enter in the box, or opened or selected one of its
+/// results; a search that only ran because typing paused is not). Nothing is kept with "Show recently used files" off.
+pub(crate) unsafe fn keep_search(app: *mut App, needle: &str) {
+    let Some(needle) = kept_search(needle).filter(|_| (*app).profile.show_recent) else { return };
+    if !(*app).secondary {
+        // Another window may have cleared or added since: write back the file's list, not this window's old copy.
+        (*app).searches.reload();
+    }
+    if (*app).searches.items().first().is_none_or(|s| s != needle) {
+        (*app).searches.push(needle);
+        if !(*app).secondary {
+            (*app).searches.save();
+        }
+    }
+    share_searches(app);
+}
+
+/// Hands the search box's drop-down what it may offer now. Call after any change to `searches` or to show_recent.
+pub(crate) unsafe fn share_searches(app: *mut App) {
+    let list = if (*app).profile.show_recent { (*app).searches.items().to_vec() } else { Vec::new() };
+    if let Ok(mut items) = (*app).search_items.lock() {
+        *items = list;
+    }
+}
+
+/// The search of the active tab, when it shows results.
+pub(crate) unsafe fn keep_shown_search(app: *mut App) {
+    if let Some(Source::Search(s)) = source(app) {
+        let needle = s.needle.clone();
+        keep_search(app, &needle);
+    }
+}
+
 /// As-you-type searches start at this many characters; Enter searches any non-empty text. Below it a showing search
 /// stays: going back to the folder would rewrite the box under the user's typing.
 const MIN_TYPED: usize = 2;
@@ -1101,12 +1171,15 @@ pub(crate) unsafe extern "system" fn search_subclass(hwnd: HWND, msg: u32, wpara
     match msg {
         WM_KEYDOWN if wparam.0 == VK_RETURN.0 as usize => {
             let text = window_text(hwnd);
+            keep_search(app, &text);
             let _ = SetFocus(Some(ui::view_hwnd(app)));
             // A search's own place in the history is its root folder, already recorded when it started.
             let push = !matches!(cur(app).source, Some(Source::Search(_)));
             start_search(app, (*app).active, &text, push);
             LRESULT(0)
         }
+        // An open list of past searches closes first; the next Escape leaves the box.
+        WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize && edit::suggestions_open() => DefSubclassProc(hwnd, msg, wparam, lparam),
         WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
             let _ = KillTimer(Some((*app).hwnd), crate::TIMER_SEARCH);
             cancel_search(app);
@@ -1192,6 +1265,14 @@ pub(crate) unsafe fn on_browser_nav(app: *mut App, pidl: Box<Pidl>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_past_search_is_its_trimmed_text() {
+        assert_eq!(kept_search("  budget 2026 "), Some("budget 2026"));
+        assert_eq!(kept_search("   "), None);
+        assert_eq!(kept_search(""), None);
+        assert_eq!(PAST_SEARCHES, 20);
+    }
 
     #[test]
     fn archive_up_goes_dir_root_folder() {
@@ -1365,6 +1446,7 @@ mod tests {
             sort: Some((1, true)),
             generation,
             running: true,
+            shallow: false,
             cancel: Arc::new(AtomicBool::new(false)),
         };
         let mut tab = nav::Tab {
@@ -1379,7 +1461,7 @@ mod tests {
             latest: Arc::default(),
             top: 7,
             selected: vec![r"C:\x\needle.txt".into()],
-            select_after: None,
+            select_after: Vec::new(),
             search_after: None,
             crumbs: Vec::new(),
             icon: (0, 0),
@@ -1415,14 +1497,25 @@ mod tests {
         let a = dir.join("needle-a.txt").display().to_string();
         let mut found = HashSet::new();
         // The index can name a file twice (case differs); it is one row.
-        let from_index = index_hits(vec![a.clone(), a.to_uppercase()], &mut found);
+        let from_index = index_hits(vec![a.clone(), a.to_uppercase()], search::Scope::default(), &mut found);
         let root = ShellFolder::parse(dir.to_str().unwrap()).unwrap().pidl;
         let mut walked = Vec::new();
         search::walk(&root, &Query::parse("needle"), search::Scope::default(), &AtomicBool::new(false), &mut |h| walked.extend(new_hits(h, &found))).unwrap();
         let walked: Vec<String> = walked.iter().map(|h| h.item.parsing_name()).collect();
+        // Two files that differ only in case, in a case-sensitive folder, are two rows.
+        let cs = dir.join("cs");
+        std::fs::create_dir_all(&cs).unwrap();
+        let on = std::process::Command::new("fsutil.exe").args(["file", "setCaseSensitiveInfo"]).arg(&cs).arg("enable").output().is_ok_and(|o| o.status.success());
+        let twins = on.then(|| {
+            for n in ["Needle-c.txt", "needle-c.txt"] {
+                std::fs::write(cs.join(n), b"x").unwrap();
+            }
+            index_hits(["Needle-c.txt", "needle-c.txt"].iter().map(|n| cs.join(n).display().to_string()).collect(), search::Scope::default(), &mut found).len()
+        });
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(from_index.len(), 1);
         assert_eq!(walked, [dir.join("needle-b.txt").display().to_string()], "the walk adds only what the index lacked");
+        assert!(twins.is_none_or(|n| n == 2), "{twins:?}");
     }
 
     #[test]
@@ -1430,7 +1523,7 @@ mod tests {
         use wsearch::Pass::{Contents, Names};
         let fail = || Err(windows::core::Error::from(windows::Win32::Foundation::E_FAIL));
         // Runs the index part with an index that answers `names` and `contents` (after setting the limit on `limit_at`).
-        let run = |text: &str, indexed: bool, archives: bool, names: Result<()>, contents: Result<()>, limit_at: Option<wsearch::Pass>| {
+        let run = |query: Query, indexed: bool, archives: bool, names: Result<()>, contents: Result<()>, limit_at: Option<wsearch::Pass>| {
             let cancel = AtomicBool::new(false);
             let (mut asked, walked_left_out) = (Vec::new(), std::cell::Cell::new(false));
             let mut ask = |pass| {
@@ -1444,25 +1537,31 @@ mod tests {
                 walked_left_out.set(true);
                 Ok(vec![r"C:\p\AppData".to_string()])
             };
-            let walk = index_part(&Query::parse(text), indexed, archives, &mut ask, &left_out, &cancel);
+            let walk = index_part(&query, indexed, archives, &mut ask, &left_out, &cancel);
             (asked, walk, walked_left_out.get())
         };
         let appdata = Walk::Folders(vec![r"C:\p\AppData".into()]);
         // The limit reached by the names: no contents question, no left-out folders, no walk.
-        assert_eq!(run("the", false, false, Ok(()), Ok(()), Some(Names)), (vec![Names], Walk::Folders(vec![]), false));
+        assert_eq!(run(Query::parse("the"), false, false, Ok(()), Ok(()), Some(Names)), (vec![Names], Walk::Folders(vec![]), false));
         // ... nor after a failed names question, which would otherwise walk everything.
-        assert_eq!(run("the", false, false, fail(), Ok(()), Some(Names)), (vec![Names], Walk::Folders(vec![]), false));
+        assert_eq!(run(Query::parse("the"), false, false, fail(), Ok(()), Some(Names)), (vec![Names], Walk::Folders(vec![]), false));
         // Reached by the contents: no walk of the left-out folders.
-        assert_eq!(run("the", false, false, Ok(()), Ok(()), Some(Contents)), (vec![Names, Contents], Walk::Folders(vec![]), false));
+        assert_eq!(run(Query::parse("the"), false, false, Ok(()), Ok(()), Some(Contents)), (vec![Names, Contents], Walk::Folders(vec![]), false));
         // Reached by the drive's own index before the Windows index was asked.
-        assert_eq!(run("the", true, false, Ok(()), Ok(()), None).0, [Contents]);
+        assert_eq!(run(Query::parse("the"), true, false, Ok(()), Ok(()), None).0, [Contents]);
         // Not reached: as before.
-        assert_eq!(run("the", false, false, Ok(()), Ok(()), None), (vec![Names, Contents], appdata.clone(), true));
-        assert_eq!(run("the", false, false, fail(), Ok(()), None).1, Walk::Root, "a failed names question walks everything");
-        assert_eq!(run("the", false, false, Ok(()), fail(), None).1, appdata, "a plain word keeps the names it has");
-        assert_eq!(run("content:the", false, false, Ok(()), fail(), None), (vec![Contents], Walk::Root, false), "content: walks");
-        assert_eq!(run("the", false, true, Ok(()), Ok(()), None), (vec![Contents], Walk::Root, false), "archives are walked into");
-        assert_eq!(run("the", true, false, Ok(()), Ok(()), None).1, Walk::Folders(vec![]), "the drive's index walked nothing");
-        assert_eq!(run("*.txt", false, false, Ok(()), Ok(()), None).0, [Names], "a wildcard is for names only");
+        assert_eq!(run(Query::parse("the"), false, false, Ok(()), Ok(()), None), (vec![Names, Contents], appdata.clone(), true));
+        assert_eq!(run(Query::parse("the"), false, false, fail(), Ok(()), None).1, Walk::Root, "a failed names question walks everything");
+        assert_eq!(run(Query::parse("the"), false, false, Ok(()), fail(), None).1, appdata, "a plain word keeps the names it has");
+        assert_eq!(run(Query::parse("content:the"), false, false, Ok(()), fail(), None), (vec![Contents], Walk::Root, false), "content: walks");
+        assert_eq!(run(Query::parse("the"), false, true, Ok(()), Ok(()), None), (vec![Contents], Walk::Root, false), "archives are walked into");
+        assert_eq!(run(Query::parse("the"), true, false, Ok(()), Ok(()), None).1, Walk::Folders(vec![]), "the drive's index walked nothing");
+        assert_eq!(run(Query::parse("*.txt"), false, false, Ok(()), Ok(()), None).0, [Names], "a wildcard is for names only");
+        // "Search file contents" on: a plain word is read in contents, so the contents are never skipped.
+        let deep = || Query::parse("the").with_deep(true);
+        assert_eq!(run(deep(), false, false, Ok(()), fail(), None).1, Walk::Root, "a failed contents question walks the indexed area too");
+        assert_eq!(run(deep(), true, false, Ok(()), Ok(()), None), (vec![Contents], appdata.clone(), true), "after the drive's index: contents asked, left-out folders walked");
+        assert_eq!(run(deep(), true, false, Ok(()), fail(), None).1, Walk::Root, "the drive's index alone (no Windows index): its names, then a walk for contents");
+        assert_eq!(run(deep(), false, false, Ok(()), Ok(()), None), (vec![Names, Contents], appdata, true));
     }
 }

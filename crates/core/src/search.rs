@@ -28,12 +28,23 @@ pub struct Scope {
     pub system: bool,
     /// Archives the shell opens as folders (ZIP, CAB...).
     pub archives: bool,
+    /// Folders below the root: false searches the root folder alone ("Current folder only").
+    pub recursive: bool,
+    /// The two view settings, "Show hidden items" and "Show protected operating system files" (see `listed`).
+    pub hidden: bool,
+    pub protected: bool,
 }
 
 impl Default for Scope {
     fn default() -> Scope {
-        Scope { system: true, archives: false }
+        Scope { system: true, archives: false, recursive: true, hidden: false, protected: false }
     }
+}
+
+/// Whether a search lists `item` (and walks into it): hidden items always, as 1.0.0 did; protected operating system
+/// files (hidden and system) only when the list would show them, with both settings on (`ShellItem::is_shown`).
+pub fn listed(item: &ShellItem, scope: Scope) -> bool {
+    item.is_shown(true, scope.hidden && scope.protected)
 }
 
 const PKEY_DATE_MODIFIED: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xB725F130_47EF_101A_A5F1_02608C9EEBAC), pid: 14 };
@@ -46,15 +57,33 @@ const READ_LIMIT: u64 = 16 << 20;
 /// shortcut: text files only (UTF-8, UTF-16 with a mark, the ANSI code page); Office and PDF files outside the index
 /// need their IFilter, so they never match here. Upgrade by loading the IFilter of the extension.
 pub fn read_text(path: &Path) -> Option<String> {
+    read_text_with(path, &|| {})
+}
+
+/// `read_text`, with `between` run between its two openings (a test swaps the file there).
+fn read_text_with(path: &Path, between: &dyn Fn()) -> Option<String> {
     use std::io::Read;
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, GetFileInformationByHandle};
     const SKIP: u32 = FILE_ATTRIBUTE_OFFLINE.0 | FILE_ATTRIBUTE_RECALL_ON_OPEN.0 | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
     // `is_file` is false for a link: one can lead to another computer or to a pipe that never ends.
     let readable = |m: &std::fs::Metadata| m.is_file() && m.file_attributes() & SKIP == 0 && m.len() <= READ_LIMIT;
-    std::fs::symlink_metadata(path).ok().filter(readable)?;
+    let id = |f: &std::fs::File| {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(windows::Win32::Foundation::HANDLE(f.as_raw_handle()), &mut info) }.ok()?;
+        Some((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+    };
+    // The name itself, a link at it not followed: refused when it is one.
+    let named = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES.0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_OPEN_NO_RECALL.0).open(path).ok()?;
+    named.metadata().ok().filter(readable)?;
+    let want = id(&named)?;
+    between();
+    // Opened again to read (a cloud file's data comes through its filter): a link or another file put at the name
+    // meanwhile has another file id and is not read. The file can still grow.
     let file = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_NO_RECALL.0).open(path).ok()?;
-    // Asked again of the open file, which can no longer be swapped; it can still grow.
     file.metadata().ok().filter(readable)?;
+    (id(&file)? == want).then_some(())?;
     let mut bytes = Vec::new();
     file.take(READ_LIMIT + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 > READ_LIMIT {
@@ -133,9 +162,13 @@ pub fn walk(
             if !scope.system && attrs & SFGAO_HIDDEN.0 != 0 && item.parsing_name().starts_with(r"C:\$") {
                 continue;
             }
+            if attrs & SFGAO_HIDDEN.0 != 0 && !listed(&item, scope) {
+                continue;
+            }
             let skip = SFGAO_LINK.0 | if scope.archives { 0 } else { SFGAO_STREAM.0 };
-            // Junction loops reach the same folder again under a new path; the visited set ends them.
-            if attrs & SFGAO_FOLDER.0 != 0 && attrs & skip == 0 && seen.insert(item.parsing_name().to_lowercase()) {
+            // Junction loops reach the same folder again under a new path; the visited set ends them. Keyed by the
+            // exact name: two folders that differ only in case are two folders in a case-sensitive directory.
+            if scope.recursive && attrs & SFGAO_FOLDER.0 != 0 && attrs & skip == 0 && seen.insert(item.parsing_name()) {
                 queue.push_back(folder.child_pidl(&item));
             }
             if hit(&item, attrs, query) {
@@ -182,6 +215,92 @@ mod tests {
         let x = hits.iter().find(|h| bare(h.item.display_name()) == "needle-x").unwrap();
         assert!(x.folder.ends_with('b'), "{}", x.folder);
         assert!(unsafe { windows::Win32::UI::Shell::ILIsEqual(want.as_ptr(), x.pidl.as_ptr()) }.as_bool(), "the hit carries its folder's PIDL");
+    }
+
+    #[test]
+    fn a_walk_that_is_not_recursive_stays_in_the_root_folder() {
+        let _c = ComInit::mta();
+        let dir = temp_root("shallow");
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        for p in ["a/needle-deep.txt", "needle-top.txt"] {
+            std::fs::write(dir.join(p), b"x").unwrap();
+        }
+        let root = ShellFolder::parse(dir.to_str().unwrap()).unwrap().pidl;
+        let names = |recursive| {
+            let mut out = Vec::new();
+            let scope = Scope { recursive, ..Scope::default() };
+            walk(&root, &Query::parse("needle"), scope, &AtomicBool::new(false), &mut |h| out.extend(h.iter().map(|h| h.item.file_name()))).unwrap();
+            out.sort();
+            out
+        };
+        let got = (names(true), names(false));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got.0, ["needle-deep.txt", "needle-top.txt"]);
+        assert_eq!(got.1, ["needle-top.txt"]);
+    }
+
+    #[test]
+    fn a_file_swapped_between_the_two_openings_is_not_read() {
+        let dir = temp_root("swap");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "magic").unwrap();
+        std::fs::write(dir.join("b.txt"), "other").unwrap();
+        let plain = read_text_with(&dir.join("a.txt"), &|| {});
+        let swapped = read_text_with(&dir.join("a.txt"), &|| std::fs::rename(dir.join("b.txt"), dir.join("a.txt")).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(plain.as_deref(), Some("magic"));
+        assert_eq!(swapped, None, "another file at the name is not what was checked");
+    }
+
+    #[test]
+    fn a_walk_lists_protected_files_only_when_both_settings_show_them() {
+        use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, SetFileAttributesW};
+        let _c = ComInit::mta();
+        let dir = temp_root("protected");
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["needle.txt", "needle-h.txt", "needle-p.txt"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let set = |n: &str, a| unsafe { SetFileAttributesW(&windows::core::HSTRING::from(dir.join(n).as_os_str()), a) }.unwrap();
+        set("needle-h.txt", FILE_ATTRIBUTE_HIDDEN);
+        set("needle-p.txt", FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+        let root = ShellFolder::parse(dir.to_str().unwrap()).unwrap().pidl;
+        let names = |hidden, protected| {
+            let mut out = Vec::new();
+            walk(&root, &Query::parse("needle"), Scope { hidden, protected, ..Scope::default() }, &AtomicBool::new(false), &mut |h| out.extend(h.iter().map(|h| h.item.file_name()))).unwrap();
+            out.sort();
+            out
+        };
+        let got = [names(false, false), names(true, false), names(false, true), names(true, true)];
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Hidden items are listed whatever the settings, as in 1.0.0.
+        for g in &got[..3] {
+            assert_eq!(g, &["needle-h.txt", "needle.txt"]);
+        }
+        assert_eq!(got[3], ["needle-h.txt", "needle-p.txt", "needle.txt"]);
+    }
+
+    #[test]
+    fn a_walk_enters_both_of_two_folders_that_differ_only_in_case() {
+        let _c = ComInit::mta();
+        let dir = temp_root("case");
+        std::fs::create_dir_all(&dir).unwrap();
+        let on = std::process::Command::new("fsutil.exe").args(["file", "setCaseSensitiveInfo"]).arg(&dir).arg("enable").output().is_ok_and(|o| o.status.success());
+        if !on {
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("skipped: this volume has no case-sensitive folders");
+            return;
+        }
+        for d in ["Sub", "sub"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+            std::fs::write(dir.join(d).join("needle.txt"), b"x").unwrap();
+        }
+        let root = ShellFolder::parse(dir.to_str().unwrap()).unwrap().pidl;
+        let mut folders = Vec::new();
+        walk(&root, &Query::parse("needle"), Scope::default(), &AtomicBool::new(false), &mut |h| folders.extend(h.into_iter().map(|h| h.folder))).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        folders.sort();
+        assert_eq!(folders, [dir.join("Sub").display().to_string(), dir.join("sub").display().to_string()]);
     }
 
     #[test]

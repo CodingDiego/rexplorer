@@ -340,6 +340,70 @@ pub fn invoke(clsid: &GUID, paths: &[String]) -> Result<()> {
     unsafe { cmd.Invoke(&array, None) }
 }
 
+/// Windows 11's own "Compress to" command (CommandStore verb Windows.CompressTo): a parent handler whose
+/// subcommands are the ZIP, 7z and TAR files and the options dialog. Explorer lists it from its own table, so the
+/// shell's context menu does not carry it. Older Windows has no such handler.
+const COMPRESS_TO: GUID = GUID::from_u128(0x7AE6900F_6EB0_44A2_9CA1_DB2F7EF352AF);
+
+/// How many items of a selection the "Compress to" handler is asked about (state, titles); its command then runs on
+/// all of them. Parsing every path of a big selection would hold the menu up for nothing.
+const COMPRESS_ASKED: usize = 16;
+
+/// The enabled subcommands of "Compress to" for `paths` (title, command), the parent's own title first, as the handler
+/// answers for the first `COMPRESS_ASKED` of them. None when the handler is missing, hidden or disabled for the
+/// selection, or lists nothing.
+fn compress_subs(paths: &[String]) -> Option<(String, Vec<(String, IExplorerCommand)>)> {
+    let parent = create(&COMPRESS_TO).ok()?;
+    let array = array_of(&paths[..paths.len().min(COMPRESS_ASKED)]).ok()?;
+    // 0 = ECS_ENABLED; hidden (2) and disabled (1) both leave it out.
+    if unsafe { parent.GetState(&array, true) }.ok()? != 0 || unsafe { parent.GetFlags() }.ok()? & 1 == 0 {
+        return None;
+    }
+    let title = unsafe { take_cotaskmem_string(parent.GetTitle(&array).ok()?) };
+    let list = unsafe { parent.EnumSubCommands() }.ok()?;
+    let mut subs = Vec::new();
+    loop {
+        let mut one = [None];
+        if unsafe { list.Next(&mut one, None) }.0 != 0 {
+            break;
+        }
+        let Some(cmd) = one[0].take() else { break };
+        let enabled = unsafe { cmd.GetState(&array, true) }.is_ok_and(|s| s == 0);
+        let sub = unsafe { cmd.GetTitle(&array) }.ok().map(|p| unsafe { take_cotaskmem_string(p) }).filter(|t| !t.is_empty());
+        if let (true, Some(sub)) = (enabled, sub) {
+            subs.push((sub, cmd));
+        }
+    }
+    (!title.is_empty() && !subs.is_empty()).then_some((title, subs))
+}
+
+/// The "Compress to" entry for a selection of file system `paths`: its title and its enabled subcommands' titles,
+/// asked on a thread with a deadline like `query`. Empty when this Windows has none for the selection.
+pub fn compress_to(paths: &[String]) -> Option<(String, Vec<String>)> {
+    if crate::elevation::is_elevated() {
+        return None;
+    }
+    let (tx, rx) = channel();
+    let paths = paths.to_vec();
+    std::thread::spawn(move || {
+        let _com = ComInit::mta();
+        let _ = tx.send(compress_subs(&paths).map(|(t, subs)| (t, subs.into_iter().map(|s| s.0).collect::<Vec<_>>())));
+    });
+    rx.recv_timeout(DEADLINE).ok().flatten()
+}
+
+/// Runs subcommand `index` (as `compress_to` listed it) of "Compress to" on all of `paths`.
+pub fn compress_invoke(paths: &[String], index: usize) -> Result<()> {
+    compress_invoke_on(paths, &array_of(paths)?, index)
+}
+
+/// `compress_invoke` on `items`, the same selection as `paths` already made an item array.
+pub fn compress_invoke_on(paths: &[String], items: &IShellItemArray, index: usize) -> Result<()> {
+    let (_, subs) = compress_subs(paths).ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+    let (_, cmd) = subs.get(index).ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))?;
+    unsafe { cmd.Invoke(items, None) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

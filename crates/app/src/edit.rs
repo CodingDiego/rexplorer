@@ -9,10 +9,22 @@ pub(crate) unsafe fn attach(edit: HWND) {
     let _ = SetWindowSubclass(edit, Some(subclass), SUBCLASS_ID, 0);
 }
 
+/// Takes `attach` back, to put it on again above a later subclass.
+pub(crate) unsafe fn detach(edit: HWND) {
+    let _ = RemoveWindowSubclass(edit, Some(subclass), SUBCLASS_ID);
+}
+
 /// Explorer's address bar suggestions: paths and typed URLs as you type; forced on/off so the per-user AutoSuggest/Append keys do not decide.
 pub(crate) unsafe fn autocomplete(edit: HWND) -> Result<()> {
     use windows::Win32::UI::Shell::{SHACF_AUTOAPPEND_FORCE_OFF, SHACF_AUTOSUGGEST_FORCE_ON, SHACF_FILESYSTEM, SHACF_URLALL, SHAutoComplete};
     SHAutoComplete(edit, SHACF_FILESYSTEM | SHACF_URLALL | SHACF_AUTOSUGGEST_FORCE_ON | SHACF_AUTOAPPEND_FORCE_OFF)
+}
+
+/// The search box's drop-down of past searches (the system's own, as the address bar's): suggested without appending,
+/// and Down in the empty box opens it. Nothing is offered while "Show recently used files" is off.
+pub(crate) unsafe fn search_suggestions(edit: HWND, app: *mut App) -> Result<()> {
+    source::share_searches(app);
+    rexplorer_core::suggest::attach(edit, (*app).search_items.clone())
 }
 
 /// Whether the address bar's suggestion list shows: SHAutoComplete's popup, a top-level window of this thread.

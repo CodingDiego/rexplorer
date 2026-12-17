@@ -154,6 +154,11 @@ impl Log {
         self.redo.clear();
     }
 
+    /// Whether Ctrl+Z has something to reverse.
+    pub fn can_undo(&self) -> bool {
+        !self.busy && !self.undo.is_empty()
+    }
+
     /// The newest entry of undo (or redo); None while another one runs.
     pub fn take(&mut self, redo: bool) -> Option<Vec<Op>> {
         if self.busy {

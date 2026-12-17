@@ -14,6 +14,8 @@ use crate::folder::ShellFolder;
 pub struct ChangeWatch {
     id: u32,
     folder: Pidl,
+    /// The registration on the parent for the folder's own removal (`watch_gone`); 0 for none.
+    gone: u32,
 }
 
 impl ChangeWatch {
@@ -21,7 +23,21 @@ impl ChangeWatch {
         let entry = SHChangeNotifyEntry { pidl: folder.pidl.as_ptr() as *mut _, fRecursive: false.into() };
         let sources = SHCNRF_SOURCE(SHCNRF_ShellLevel.0 | SHCNRF_InterruptLevel.0 | SHCNRF_NewDelivery.0);
         let id = unsafe { SHChangeNotifyRegister(hwnd, sources, SHCNE_ALLEVENTS.0 as i32, msg, 1, &entry) };
-        (id != 0).then(|| ChangeWatch { id, folder: folder.pidl.clone() })
+        (id != 0).then(|| ChangeWatch { id, folder: folder.pidl.clone(), gone: 0 })
+    }
+
+    /// Also delivers, as message `msg`, the removal or rename of the folder itself: the folder's own registration
+    /// does not see it, its parent's does. Only folder removals and renames there, so the parent's other changes cost
+    /// nothing.
+    pub fn watch_gone(&mut self, hwnd: HWND, msg: u32) {
+        let mut parent = self.folder.clone();
+        if parent.is_empty() || !unsafe { windows::Win32::UI::Shell::ILRemoveLastID(Some(parent.as_mut_ptr())) }.as_bool() {
+            return;
+        }
+        let entry = SHChangeNotifyEntry { pidl: parent.as_ptr() as *mut _, fRecursive: false.into() };
+        let sources = SHCNRF_SOURCE(SHCNRF_ShellLevel.0 | SHCNRF_InterruptLevel.0 | SHCNRF_NewDelivery.0);
+        let events = windows::Win32::UI::Shell::SHCNE_RMDIR.0 | windows::Win32::UI::Shell::SHCNE_RENAMEFOLDER.0;
+        self.gone = unsafe { SHChangeNotifyRegister(hwnd, sources, events as i32, msg, 1, &entry) };
     }
 
     /// Whether this watch is on `folder`.
@@ -65,6 +81,9 @@ impl ChangeWatch {
 impl Drop for ChangeWatch {
     fn drop(&mut self) {
         let _ = unsafe { SHChangeNotifyDeregister(self.id) };
+        if self.gone != 0 {
+            let _ = unsafe { SHChangeNotifyDeregister(self.gone) };
+        }
     }
 }
 
@@ -88,7 +107,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("a.txt"), b"x").unwrap();
         std::fs::write(dir.join("sub").join("b.txt"), b"x").unwrap();
-        let w = ChangeWatch { id: 0, folder: pidl(&dir) };
+        let w = ChangeWatch { id: 0, folder: pidl(&dir), gone: 0 };
         assert!(w.is_on(&pidl(&dir)) && !w.is_on(&pidl(&dir.join("sub"))));
         assert!(w.concerns(&pidl(&dir)) && w.concerns(&pidl(&dir.join("a.txt"))) && w.concerns(&pidl(&dir.join("sub"))));
         assert!(!w.concerns(&pidl(&dir.join("sub").join("b.txt"))), "grandchildren are another folder's");

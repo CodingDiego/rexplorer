@@ -11,8 +11,8 @@ use windows::Win32::UI::Shell::{
     SHGetDesktopFolder, SHGetKnownFolderPath, SHMultiFileProperties,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, DeleteMenu, DestroyMenu, GMDI_GOINTOPOPUPS, GetMenuDefaultItem, GetMenuItemCount, GetMenuItemID,
-    GetMenuItemInfoW, GetMenuStringW, GetSubMenu, HMENU, InsertMenuItemW, MENUITEMINFOW, MF_BYPOSITION, MFT_SEPARATOR, MFT_STRING, MIIM_BITMAP, MIIM_FTYPE, MIIM_ID, MIIM_STRING, SW_SHOWNORMAL, TPM_LAYOUTRTL, TPM_RETURNCMD,
+    CreatePopupMenu, DeleteMenu, DestroyMenu, GET_MENU_DEFAULT_ITEM_FLAGS, GMDI_GOINTOPOPUPS, GetMenuDefaultItem, GetMenuItemCount, GetMenuItemID,
+    GetMenuItemInfoW, GetMenuStringW, GetSubMenu, HMENU, InsertMenuItemW, InsertMenuW, MENUITEMINFOW, MF_BYPOSITION, MF_POPUP, MF_STRING, MFT_SEPARATOR, MFT_STRING, MIIM_BITMAP, MIIM_FTYPE, MIIM_ID, MIIM_STRING, SW_SHOWNORMAL, TPM_LAYOUTRTL, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_INITMENUPOPUP,
 };
 use windows::core::{HSTRING, Interface, PCSTR, PCWSTR, PSTR, PWSTR, Result};
@@ -26,6 +26,9 @@ const ID_FIRST: u32 = 1;
 // Below the packaged commands' ids (PACKAGED_FIRST..OWN_FIRST); the shell never gets more than this many.
 const ID_LAST: u32 = 0x6FFF;
 const PACKAGED_FIRST: u32 = 0x7000;
+/// The "Compress to" submenu's subcommands take ids from here (at most `COMPRESS_MAX`), above the packaged commands'.
+const COMPRESS_FIRST: u32 = 0x7F00;
+const COMPRESS_MAX: usize = 16;
 /// The caller's own entries (`show_in`) take ids from here, above the shell's range.
 pub const OWN_FIRST: u32 = 0x8000;
 
@@ -57,6 +60,8 @@ pub struct ContextMenu {
     scattered: Vec<Pidl>,
     /// Canonical verbs of shell entries `show_in` leaves out (the caller shows its own entry for them).
     hidden: Vec<&'static str>,
+    /// The caller's entries (id, text) placed right after the shell's Open, in this order, else first among the shell's.
+    after_open: Vec<(usize, String)>,
 }
 
 /// What the menu was built for, so `show_in` can ask the packaged commands about the same selection.
@@ -123,7 +128,7 @@ impl ContextMenu {
 
     fn new(menu: IContextMenu, built: Built) -> Result<Self> {
         let hmenu = unsafe { CreatePopupMenu()? };
-        Ok(ContextMenu { menu2: menu.cast().ok(), menu3: menu.cast().ok(), menu, hmenu, built, scattered: Vec::new(), hidden: Vec::new() })
+        Ok(ContextMenu { menu2: menu.cast().ok(), menu3: menu.cast().ok(), menu, hmenu, built, scattered: Vec::new(), hidden: Vec::new(), after_open: Vec::new() })
     }
 
     /// Shows the caller's `menu` at screen point (x, y) with the shell's entries inserted at position `at`, and
@@ -137,7 +142,9 @@ impl ContextMenu {
         unsafe {
             self.menu.QueryContextMenu(menu, at, ID_FIRST, ID_LAST, flags).ok()?;
             self.drop_hidden(menu, at);
+            self.insert_after_open(menu, at);
             let (selection, cmds) = self.add_packaged(menu, at);
+            let compress = self.add_compress(menu, at);
             // TPM_LAYOUTRTL mirrors the alignment too: left alignment then opens the menu leftwards from the point.
             let rtl = if crate::i18n::is_rtl() { TPM_LAYOUTRTL.0 } else { 0 };
             let picked = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0 | rtl, x, y, hwnd, None).0 as u32;
@@ -149,7 +156,11 @@ impl ContextMenu {
             if picked >= OWN_FIRST {
                 return Ok(Picked::Own((picked - OWN_FIRST) as usize));
             }
-            if (PACKAGED_FIRST..OWN_FIRST).contains(&picked) {
+            if (COMPRESS_FIRST..OWN_FIRST).contains(&picked) {
+                packaged::compress_invoke_on(&compress, &self.item_array()?, (picked - COMPRESS_FIRST) as usize)?;
+                return Ok(Picked::Invoked(String::new()));
+            }
+            if (PACKAGED_FIRST..COMPRESS_FIRST).contains(&picked) {
                 let Some(cmd) = cmds.get((picked - PACKAGED_FIRST) as usize) else { return Ok(Picked::Cancelled) };
                 packaged::invoke(&cmd.clsid, &selection.1)?;
                 return Ok(Picked::Invoked(String::new()));
@@ -174,9 +185,47 @@ impl ContextMenu {
         }
     }
 
+    /// Whether the shell's menu has an entry for the canonical `verb` (it is built and read, not shown).
+    pub fn has_verb(&self, verb: &str) -> bool {
+        unsafe {
+            if self.menu.QueryContextMenu(self.hmenu, 0, ID_FIRST, ID_LAST, CMF_NORMAL).ok().is_err() {
+                return false;
+            }
+            (0..GetMenuItemCount(Some(self.hmenu)).max(0))
+                .map(|i| GetMenuItemID(self.hmenu, i))
+                .any(|id| (ID_FIRST..=ID_LAST).contains(&id) && self.verb_of(id - ID_FIRST).eq_ignore_ascii_case(verb))
+        }
+    }
+
     /// Leaves the shell's entry for `verb` out of `show_in`'s menu (the caller has its own, as Pin to Home).
     pub fn hide_verb(&mut self, verb: &'static str) {
         self.hidden.push(verb);
+    }
+
+    /// Puts the caller's entry `id` (returned as `Picked::Own(id)`) after the shell's "open" entry in `show_in`'s menu,
+    /// behind the entries added before it.
+    pub fn add_after_open(&mut self, id: usize, text: &str) {
+        self.after_open.push((id, text.to_string()));
+    }
+
+    unsafe fn insert_after_open(&self, menu: HMENU, at: u32) {
+        if self.after_open.is_empty() {
+            return;
+        }
+        let n = unsafe { GetMenuItemCount(Some(menu)) }.max(0) as u32;
+        let is_open = |p: &u32| {
+            let i = unsafe { GetMenuItemID(menu, *p as i32) };
+            (ID_FIRST..=ID_LAST).contains(&i) && self.verb_of(i - ID_FIRST).eq_ignore_ascii_case("open")
+        };
+        // Inside a ZIP the shell's first entry carries no "open" verb: its default entry is that Open.
+        let default = || Some(unsafe { GetMenuDefaultItem(menu, 1, GET_MENU_DEFAULT_ITEM_FLAGS(0)) }).filter(|&p| p != u32::MAX && p >= at && p < n);
+        let mut pos = (at..n).find(is_open).or_else(default).map_or(at, |p| p + 1);
+        for (id, text) in &self.after_open {
+            let t = HSTRING::from(text.as_str());
+            if unsafe { InsertMenuW(menu, pos, MF_BYPOSITION | MF_STRING, OWN_FIRST as usize + id, PCWSTR(t.as_ptr())) }.is_ok() {
+                pos += 1;
+            }
+        }
     }
 
     /// Deletes the top-level shell entries at or past `at` whose verb is hidden.
@@ -251,7 +300,7 @@ impl ContextMenu {
             .map(|id| self.verb_of(id - ID_FIRST))
             .collect();
         let mut cmds = packaged::query(&packaged::to_query(regs, &verbs), &selection.0, &selection.1);
-        cmds.truncate((OWN_FIRST - PACKAGED_FIRST) as usize);
+        cmds.truncate((COMPRESS_FIRST - PACKAGED_FIRST) as usize);
         let is_sep = |i: u32| {
             let mut mii = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_FTYPE, ..Default::default() };
             unsafe { GetMenuItemInfoW(menu, i, true, &mut mii) }.is_ok() && mii.fType.0 & MFT_SEPARATOR.0 != 0
@@ -273,6 +322,64 @@ impl ContextMenu {
             }
         }
         (selection, cmds)
+    }
+
+    /// The drive-letter paths a "Compress to" would act on: the selected file system items, however many (the handler
+    /// is asked about the first few, `packaged::compress_to`), none in the Recycle Bin. A mix of files and folders is
+    /// fine (Windows' own command takes it); a share's path, also by a mapped drive letter, is left out, as parsing it
+    /// can block.
+    fn compress_paths(&self) -> Option<Vec<String>> {
+        let Built::Items(items) = &self.built else { return None };
+        if items.is_empty() {
+            return None;
+        }
+        let paths: Vec<String> = items.iter().map(|i| i.parsing_name()).collect();
+        // A mapped network drive is a share too (GetDriveTypeW reads no drive).
+        const DRIVE_REMOTE: u32 = 4;
+        let remote = |p: &String| unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(&HSTRING::from(&p[..3])) } == DRIVE_REMOTE;
+        let fits = |p: &String| p.as_bytes().get(1..3) == Some(b":\\") && p.as_bytes()[0].is_ascii_alphabetic() && !in_recycle_bin(p) && !remote(p);
+        paths.iter().all(fits).then_some(paths)
+    }
+
+    /// Inserts Windows 11's "Compress to" submenu (ZIP, 7z, TAR, more options) where the packaged commands go. Returns
+    /// the paths its subcommands act on (empty: none shown).
+    unsafe fn add_compress(&self, menu: HMENU, at: u32) -> Vec<String> {
+        // "compressto" is no shell verb: a caller that hides it (the sidebar) asks for no such submenu.
+        let Some(paths) = self.compress_paths().filter(|_| !self.hidden.contains(&"compressto")) else { return Vec::new() };
+        let Some((title, subs)) = packaged::compress_to(&paths) else { return Vec::new() };
+        let Ok(sub) = (unsafe { CreatePopupMenu() }) else { return Vec::new() };
+        for (n, text) in subs.iter().take(COMPRESS_MAX).enumerate() {
+            let t = HSTRING::from(text.as_str());
+            let _ = unsafe { InsertMenuW(sub, n as u32, MF_BYPOSITION | MF_STRING, (COMPRESS_FIRST as usize) + n, PCWSTR(t.as_ptr())) };
+        }
+        let count = unsafe { GetMenuItemCount(Some(menu)) }.max(0) as u32;
+        let is_sep = |i: u32| {
+            let mut mii = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_FTYPE, ..Default::default() };
+            unsafe { GetMenuItemInfoW(menu, i, true, &mut mii) }.is_ok() && mii.fType.0 & MFT_SEPARATOR.0 != 0
+        };
+        let pos = (at..count).find(|&i| is_sep(i)).map_or(count, |i| i + 1);
+        let t = HSTRING::from(title.as_str());
+        // The popup now belongs to `menu`, which destroys it with itself.
+        if unsafe { InsertMenuW(menu, pos, MF_BYPOSITION | MF_STRING | MF_POPUP, sub.0 as usize, PCWSTR(t.as_ptr())) }.is_err() {
+            let _ = unsafe { DestroyMenu(sub) };
+            return Vec::new();
+        }
+        paths
+    }
+
+    /// The selected items as a shell item array, from the PIDLs the menu holds: parsing 1,000 paths again takes 2 s.
+    fn item_array(&self) -> Result<windows::Win32::UI::Shell::IShellItemArray> {
+        let Built::Items(items) = &self.built else { return Err(windows::Win32::Foundation::E_INVALIDARG.into()) };
+        let Some(first) = items.first() else { return Err(windows::Win32::Foundation::E_INVALIDARG.into()) };
+        unsafe {
+            if self.scattered.is_empty() {
+                let pidls: Vec<_> = items.iter().map(|i| i.pidl.as_ptr()).collect();
+                windows::Win32::UI::Shell::SHCreateShellItemArray(None, &first.parent, Some(&pidls))
+            } else {
+                let pidls: Vec<_> = self.scattered.iter().map(Pidl::as_ptr).collect();
+                SHCreateShellItemArrayFromIDLists(&pidls)
+            }
+        }
     }
 
     /// One Properties sheet for items of several folders; false when this menu is not over such items.
@@ -432,7 +539,7 @@ impl Drop for ContextMenu {
 /// A Recycle Bin item: its parsing name is the deleted file's store path (`C:\$Recycle.Bin\<sid>\$R1234.txt`), a file
 /// system path no app should open as the user's file. Any segment: `\\?\` paths, a share's bin and a volume mounted
 /// in a folder put it deeper than a drive's root.
-fn in_recycle_bin(path: &str) -> bool {
+pub fn in_recycle_bin(path: &str) -> bool {
     path.split(['\\', '/']).any(|dir| dir.eq_ignore_ascii_case("$Recycle.Bin"))
 }
 
@@ -562,6 +669,38 @@ mod tests {
         assert!(verbs.iter().any(|v| v.eq_ignore_ascii_case("properties")), "{verbs:?}");
         assert!(ran.is_ok(), "{ran:?}");
         // Not removed: the sheet reads the files on its own thread after the verb returns.
+    }
+
+    #[test]
+    fn compress_to_is_asked_for_drive_paths_and_the_menu_can_be_asked_for_a_verb() {
+        let _l = crate::com::SHELL_UI.lock();
+        let _c = ComInit::sta();
+        let dir = std::env::temp_dir().join(format!("rexplorer-compress-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        // More than the 16 items the handler is asked about: zipping 50 photos is the common case.
+        for n in 0..20 {
+            std::fs::write(dir.join(format!("a{n}.txt")), "a").unwrap();
+        }
+        let (f, items) = list(dir.to_str().unwrap()).unwrap();
+        let all: Vec<&ShellItem> = items.iter().collect();
+        let on_items = ContextMenu::for_items(&f, &all, HWND::default()).unwrap();
+        // Files and a folder together are fine; the folder's background is no selection.
+        let paths = on_items.compress_paths();
+        // What the command then runs on: every item, from the menu's PIDLs.
+        let array_count = on_items.item_array().and_then(|a| unsafe { a.GetCount() }).ok();
+        let on_background = ContextMenu::for_background(&f, HWND::default()).unwrap();
+        let on_background_has_paths = on_background.compress_paths().is_some();
+        let (properties, undelete) = (on_background.has_verb("properties"), on_background.has_verb("undelete"));
+        let asked = paths.as_ref().and_then(|p| packaged::compress_to(p));
+        drop((on_items, on_background));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((paths.map(|p| p.len()), array_count), (Some(21), Some(21)));
+        assert!(!on_background_has_paths, "the background is no selection");
+        assert!(properties && !undelete, "a folder's background has Properties and no Restore");
+        // Windows 11 answers with its ZIP, 7z and TAR entries; older Windows with nothing.
+        if let Some((title, subs)) = asked {
+            assert!(!title.is_empty() && (1..=COMPRESS_MAX).contains(&subs.len()), "{title}: {subs:?}");
+        }
     }
 
     #[test]

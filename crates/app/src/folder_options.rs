@@ -51,13 +51,21 @@ const ID_SYSTEM: i32 = 130;
 const ID_ARCHIVES: i32 = 131;
 const ID_CONTENTS: i32 = 133;
 const ID_UPDATES: i32 = 132;
+const ID_APPLY_FOLDERS: i32 = 134;
+const ID_RESET_FOLDERS: i32 = 135;
+const ID_PROTECTED: i32 = 136;
+const ID_COMPACT: i32 = 137;
+const ID_NO_THUMBS: i32 = 138;
+const ID_FULL_PATH: i32 = 139;
+const ID_TIPS: i32 = 140;
+const ID_WIN_E_WINDOW: i32 = 141;
 
 const PAGES: [&str; 3] = ["fo.page_general", "fo.page_view", "fo.page_search"];
 const TAB: (i32, i32, i32, i32) = (12, 12, 72, 28);
 /// Client size and page rectangle (x, y, w, h) in 96-DPI pixels; the controls are placed relative to the page.
-const CLIENT: (i32, i32) = (480, 480);
+const CLIENT: (i32, i32) = (520, 600);
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_CLIPCHILDREN.0);
-const PAGE: (i32, i32, i32, i32) = (12, 40, 456, 390);
+const PAGE: (i32, i32, i32, i32) = (12, 40, 496, 510);
 const BUTTON: (i32, i32) = (84, 26);
 const ROW: i32 = 24;
 const DROP_ROWS: i32 = 7;
@@ -89,42 +97,47 @@ const fn c(page: usize, kind: Kind, id: i32, text: &'static str, x: i32, y: i32,
     Ctl { page, kind, id, text, r: (x, y, w, h) }
 }
 
-const RESTORE: (i32, i32, i32, i32) = (324, 352, 120, 26);
+const RESTORE: (i32, i32, i32, i32) = (364, 352, 120, 26);
 
-const CTLS: [Ctl; 32] = [
+const CTLS: [Ctl; 37] = [
     c(0, Kind::Label, -1, "fo.open_to", 12, 12, 180, 26),
     c(0, Kind::Combo, ID_START, "", 200, 12, 232, 26),
-    c(0, Kind::Header, -1, "fo.click_items", 12, 52, 432, 20),
-    c(0, Kind::Radio(1), ID_SINGLE, "fo.single_click", 24, 76, 408, ROW),
-    c(0, Kind::Radio(2), ID_UL_ALWAYS, "fo.underline_always", 48, 100, 384, ROW),
-    c(0, Kind::Radio(2), ID_UL_HOVER, "fo.underline_hover", 48, 124, 384, ROW),
-    c(0, Kind::Radio(1), ID_DOUBLE, "fo.double_click", 24, 148, 408, ROW),
-    c(0, Kind::Header, -1, "fo.privacy", 12, 188, 432, 20),
-    c(0, Kind::Check, ID_RECENT, "fo.show_recent", 24, 212, 408, ROW),
-    c(0, Kind::Check, ID_FREQ, "fo.show_frequent", 24, 236, 408, ROW),
+    c(0, Kind::Header, -1, "fo.click_items", 12, 52, 472, 20),
+    c(0, Kind::Radio(1), ID_SINGLE, "fo.single_click", 24, 76, 448, ROW),
+    c(0, Kind::Radio(2), ID_UL_ALWAYS, "fo.underline_always", 48, 100, 424, ROW),
+    c(0, Kind::Radio(2), ID_UL_HOVER, "fo.underline_hover", 48, 124, 424, ROW),
+    c(0, Kind::Radio(1), ID_DOUBLE, "fo.double_click", 24, 148, 448, ROW),
+    c(0, Kind::Header, -1, "fo.privacy", 12, 188, 472, 20),
+    c(0, Kind::Check, ID_RECENT, "fo.show_recent", 24, 212, 448, ROW),
+    c(0, Kind::Check, ID_FREQ, "fo.show_frequent", 24, 236, 448, ROW),
     c(0, Kind::Label, -1, "fo.clear_recent", 24, 268, 300, 26),
-    c(0, Kind::Push, ID_CLEAR, "fo.clear", 344, 268, 88, 26),
-    c(0, Kind::Header, -1, "fo.startup", 12, 304, 432, 20),
+    c(0, Kind::Push, ID_CLEAR, "fo.clear", 384, 268, 88, 26),
+    c(0, Kind::Header, -1, "fo.startup", 12, 304, 472, 20),
     c(0, Kind::Check, ID_RESTORE_TABS, "fo.restore_tabs", 24, 328, 296, ROW),
-    c(0, Kind::Check, ID_UPDATES, "fo.check_updates", 24, 352, 296, ROW),
+    c(0, Kind::Check, ID_WIN_E_WINDOW, "fo.win_e_window", 24, 352, 296, ROW),
+    c(0, Kind::Check, ID_UPDATES, "fo.check_updates", 24, 376, 296, ROW),
     c(0, Kind::Push, ID_RESTORE, "fo.restore_defaults", RESTORE.0, RESTORE.1, RESTORE.2, RESTORE.3),
-    c(1, Kind::Header, -1, "fo.advanced", 12, 12, 432, 20),
-    c(1, Kind::List, ID_LIST, "", 12, 36, 432, 200),
-    c(1, Kind::Header, -1, "fo.timing", 12, 252, 432, 20),
-    c(1, Kind::Label, -1, "fo.search_delay", 24, 280, 200, 26),
-    c(1, Kind::Edit, ID_SEARCH_DELAY, "", 240, 280, 72, 26),
-    c(1, Kind::Hint, -1, "fo.range_search", 324, 280, 120, 26),
-    c(1, Kind::Label, -1, "fo.hover_delay", 24, 314, 200, 26),
-    c(1, Kind::Edit, ID_HOVER_DELAY, "", 240, 314, 72, 26),
-    c(1, Kind::Hint, -1, "fo.range_hover", 324, 314, 120, 26),
-    c(1, Kind::Push, ID_RESTORE + 1, "fo.restore_defaults", RESTORE.0, RESTORE.1, RESTORE.2, RESTORE.3),
-    c(2, Kind::Header, -1, "fo.when_searching", 12, 12, 432, 20),
-    c(2, Kind::Check, ID_SYSTEM, "fo.include_system", 24, 36, 408, ROW),
-    c(2, Kind::Check, ID_ARCHIVES, "fo.include_archives", 24, 60, 408, ROW),
+    c(1, Kind::Header, -1, "fo.folder_views", 12, 12, 472, 20),
+    c(1, Kind::Hint, -1, "fo.folder_views_hint", 24, 36, 448, 40),
+    c(1, Kind::Push, ID_APPLY_FOLDERS, "fo.apply_folders", 24, 80, 210, 26),
+    c(1, Kind::Push, ID_RESET_FOLDERS, "fo.reset_folders", 242, 80, 210, 26),
+    c(1, Kind::Header, -1, "fo.advanced", 12, 124, 472, 20),
+    c(1, Kind::List, ID_LIST, "", 12, 148, 472, 200),
+    c(1, Kind::Header, -1, "fo.timing", 12, 364, 472, 20),
+    c(1, Kind::Label, -1, "fo.search_delay", 24, 392, 200, 26),
+    c(1, Kind::Edit, ID_SEARCH_DELAY, "", 240, 392, 72, 26),
+    c(1, Kind::Hint, -1, "fo.range_search", 364, 392, 120, 26),
+    c(1, Kind::Label, -1, "fo.hover_delay", 24, 426, 200, 26),
+    c(1, Kind::Edit, ID_HOVER_DELAY, "", 240, 426, 72, 26),
+    c(1, Kind::Hint, -1, "fo.range_hover", 364, 426, 120, 26),
+    c(1, Kind::Push, ID_RESTORE + 1, "fo.restore_defaults", RESTORE.0, 464, RESTORE.2, RESTORE.3),
+    c(2, Kind::Header, -1, "fo.when_searching", 12, 12, 472, 20),
+    c(2, Kind::Check, ID_SYSTEM, "fo.include_system", 24, 36, 448, ROW),
+    c(2, Kind::Check, ID_ARCHIVES, "fo.include_archives", 24, 60, 448, ROW),
     // Two rows: its label is longer than the page is wide.
-    c(2, Kind::Check, ID_CONTENTS, "fo.search_contents", 24, 84, 408, 2 * ROW),
+    c(2, Kind::Check, ID_CONTENTS, "fo.search_contents", 24, 84, 448, 2 * ROW),
     c(2, Kind::Push, ID_RESTORE + 2, "fo.restore_defaults", RESTORE.0, RESTORE.1, RESTORE.2, RESTORE.3),
-    c(2, Kind::Hint, -1, "fo.elevated_hint", 24, 144, 408, 40),
+    c(2, Kind::Hint, -1, "fo.elevated_hint", 24, 144, 448, 40),
 ];
 
 fn at(id: i32) -> usize {
@@ -271,9 +284,14 @@ fn list_rows() -> Vec<Row> {
         row(Kind::Radio(1), 2, ID_HIDDEN_SHOW, "fo.hidden_show"),
         row(Kind::Radio(1), 2, ID_HIDDEN_HIDE, "fo.hidden_hide"),
         row(Kind::Check, 1, ID_EXT, "fo.hide_ext"),
+        row(Kind::Check, 1, ID_PROTECTED, "fo.hide_protected"),
         row(Kind::Check, 1, ID_STATUS, "fo.show_status"),
         row(Kind::Check, 1, ID_PREVIEW, "fo.preview_handlers"),
         row(Kind::Check, 1, ID_CHECKS, "fo.check_boxes"),
+        row(Kind::Check, 1, ID_NO_THUMBS, "fo.never_thumbs"),
+        row(Kind::Check, 1, ID_COMPACT, "fo.compact"),
+        row(Kind::Check, 1, ID_FULL_PATH, "fo.full_path"),
+        row(Kind::Check, 1, ID_TIPS, "fo.item_tips"),
     ]
 }
 
@@ -606,6 +624,8 @@ unsafe fn create_children(hwnd: HWND, st: &mut State) {
     for h in [st.ok, st.cancel, st.apply] {
         let _ = ShowWindow(h, SW_SHOW);
     }
+    // The views of a folder type come from the folder the dialog was opened on: Home, a search or an archive has none.
+    let _ = EnableWindow(st.hw[at(ID_APPLY_FOLDERS)], nav::view_kind(st.app).is_some());
 }
 
 /// Names a box for screen readers after the painted label before it in `CTLS` (the label is not a window).
@@ -692,6 +712,7 @@ unsafe fn load(st: &mut State, p: &Profile, page: Option<usize>) {
             (ID_RECENT, p.show_recent),
             (ID_FREQ, p.show_frequent),
             (ID_RESTORE_TABS, p.restore_tabs),
+            (ID_WIN_E_WINDOW, p.win_e_window),
             (ID_UPDATES, p.check_updates),
         ] {
             set_on(st, id, on);
@@ -705,6 +726,11 @@ unsafe fn load(st: &mut State, p: &Profile, page: Option<usize>) {
             (ID_STATUS, p.show_status),
             (ID_PREVIEW, p.preview_handlers),
             (ID_CHECKS, p.item_checkboxes),
+            (ID_PROTECTED, !p.show_protected),
+            (ID_NO_THUMBS, p.never_thumbnails),
+            (ID_COMPACT, p.compact_view),
+            (ID_FULL_PATH, p.full_path_title),
+            (ID_TIPS, p.item_tips),
         ] {
             set_on(st, id, on);
         }
@@ -743,12 +769,18 @@ unsafe fn profile_of(st: &State, base: &Profile) -> Profile {
         show_recent: get_on(st, ID_RECENT),
         show_frequent: get_on(st, ID_FREQ),
         restore_tabs: get_on(st, ID_RESTORE_TABS),
+        win_e_window: get_on(st, ID_WIN_E_WINDOW),
         check_updates: get_on(st, ID_UPDATES),
         show_hidden: get_on(st, ID_HIDDEN_SHOW),
         show_extensions: !get_on(st, ID_EXT),
         show_status: get_on(st, ID_STATUS),
         preview_handlers: get_on(st, ID_PREVIEW),
         item_checkboxes: get_on(st, ID_CHECKS),
+        show_protected: !get_on(st, ID_PROTECTED),
+        never_thumbnails: get_on(st, ID_NO_THUMBS),
+        compact_view: get_on(st, ID_COMPACT),
+        full_path_title: get_on(st, ID_FULL_PATH),
+        item_tips: get_on(st, ID_TIPS),
         search_delay_ms: delay(ID_SEARCH_DELAY, base.search_delay_ms, 50, 5000),
         hover_preview_ms: delay(ID_HOVER_DELAY, base.hover_preview_ms, 200, 10000),
         search_system: get_on(st, ID_SYSTEM),
@@ -1035,6 +1067,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 ID_CLEAR => {
                     (*st.app).recent.clear();
                     (*st.app).recent.save();
+                    (*st.app).searches.clear();
+                    (*st.app).searches.save();
+                    source::share_searches(st.app);
                     // A disabled window cannot keep the focus: hand it on first or the dialog loses its keyboard.
                     // WM_NEXTDLGCTL would do nothing: this is a plain window, not DefDlgProc's.
                     if let Ok(next) = GetNextDlgTabItem(hwnd, Some(st.hw[i]), false) {
@@ -1042,6 +1077,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                     let _ = EnableWindow(st.hw[i], false);
                     let _ = InvalidateRect(Some(st.hw[i]), None, false);
+                }
+                ID_APPLY_FOLDERS | ID_RESET_FOLDERS => {
+                    // Read at the press: the box's message loop comes back into this procedure (`st` is not touched
+                    // after it), and the active folder may change while it is open.
+                    let (app, apply) = (st.app, id == ID_APPLY_FOLDERS);
+                    let view = if apply { folder_view(app) } else { None };
+                    if apply && view.is_none() {
+                        return LRESULT(0);
+                    }
+                    let q = HSTRING::from(if apply { loc("dlg.folders_apply") } else { loc("dlg.folders_reset") });
+                    if MessageBoxW(Some(hwnd), &q, w!("rexplorer"), crate::rtl::message_box() | MB_YESNO | MB_ICONQUESTION) == IDYES {
+                        match view {
+                            Some((kind, fv)) => apply_to_folders(app, kind, fv),
+                            None => reset_folders(app),
+                        }
+                    }
                 }
                 x if (ID_RESTORE..ID_RESTORE + 3).contains(&x) => {
                     load(st, &Profile::default_profile(), Some((x - ID_RESTORE) as usize));
@@ -1245,6 +1296,7 @@ pub(crate) fn sync(p: &Profile) {
     home::SHOW_RECENT.store(p.show_recent, Ordering::Relaxed);
     home::SHOW_FREQUENT.store(p.show_frequent, Ordering::Relaxed);
     preview_pane::HANDLERS.store(p.preview_handlers, Ordering::Relaxed);
+    views::COMPACT.store(p.compact_view, Ordering::Relaxed);
 }
 
 /// Makes `new` the profile: saves the keys that changed to settings.ini and applies them live.
@@ -1260,10 +1312,16 @@ unsafe fn apply_profile(app: *mut App, new: Profile) {
         ("show_recent", b(old.show_recent), b(new.show_recent)),
         ("show_frequent", b(old.show_frequent), b(new.show_frequent)),
         ("restore_tabs", b(old.restore_tabs), b(new.restore_tabs)),
+        ("win_e_window", b(old.win_e_window), b(new.win_e_window)),
         ("check_updates", b(old.check_updates), b(new.check_updates)),
         ("show_status", b(old.show_status), b(new.show_status)),
         ("preview_handlers", b(old.preview_handlers), b(new.preview_handlers)),
         ("item_checkboxes", b(old.item_checkboxes), b(new.item_checkboxes)),
+        ("show_protected", b(old.show_protected), b(new.show_protected)),
+        ("compact_view", b(old.compact_view), b(new.compact_view)),
+        ("never_thumbnails", b(old.never_thumbnails), b(new.never_thumbnails)),
+        ("full_path_title", b(old.full_path_title), b(new.full_path_title)),
+        ("item_tips", b(old.item_tips), b(new.item_tips)),
         ("search_system", b(old.search_system), b(new.search_system)),
         ("search_archives", b(old.search_archives), b(new.search_archives)),
         ("search_contents", b(old.search_contents), b(new.search_contents)),
@@ -1276,12 +1334,13 @@ unsafe fn apply_profile(app: *mut App, new: Profile) {
         }
     }
     sync(&new);
+    source::share_searches(app);
     if new.check_updates && !old.check_updates {
         check_updates((*app).hwnd);
     }
     for tab in &mut (*app).tabs {
-        // Show hidden files changes what a listing holds: the other tabs reload when shown.
-        tab.dirty |= old.show_hidden != new.show_hidden;
+        // Show hidden files (and protected ones) changes what a listing holds: the other tabs reload when shown.
+        tab.dirty |= old.show_hidden != new.show_hidden || old.show_protected != new.show_protected;
         // Show file extensions changes the Name column's text; the listings cached it.
         if old.show_extensions != new.show_extensions
             && let Some(Source::Shell(l)) = &mut tab.source {
@@ -1289,9 +1348,47 @@ unsafe fn apply_profile(app: *mut App, new: Profile) {
             }
     }
     ui::sync_list_style(app);
+    if old.compact_view != new.compact_view {
+        views::rebuild_tall(app);
+        let _ = InvalidateRect(Some((*app).sidebar), None, false);
+    }
+    if old.never_thumbnails != new.never_thumbnails {
+        views::forget_all(app);
+    }
     let _ = InvalidateRect(Some((*app).list), None, true);
     ui::layout(app);
     panes::schedule_preview(app);
+    nav::refresh(app);
+}
+
+/// A View menu pick: `change` edits a copy of the profile, which is then saved and applied as the dialog's OK does.
+pub(crate) unsafe fn flip(app: *mut App, change: impl FnOnce(&mut Profile)) {
+    let mut p = (*app).profile.clone();
+    change(&mut p);
+    apply_profile(app, p);
+}
+
+/// The active folder's type and its view, sort, grouping and columns: what "Apply to Folders" makes the default of
+/// that type. None where the button does not apply (`nav::view_kind`).
+unsafe fn folder_view(app: *mut App) -> Option<(nav::FolderKind, session::FolderView)> {
+    let (Some(kind), Some(Source::Shell(l))) = (nav::view_kind(app), nav::source(app)) else { return None };
+    Some((kind, session::FolderView { view: (*app).views.view.name().to_string(), sort: (l.sort_col, l.sort_desc), group: l.group, cols: l.layout.clone() }))
+}
+
+/// "Apply to Folders": `fv`, read from the folder active when the button was pressed (`folder_view`), becomes the
+/// default of folders of type `kind` (pictures or general), and what the folders of that type remember is forgotten.
+unsafe fn apply_to_folders(app: *mut App, kind: nav::FolderKind, fv: session::FolderView) {
+    let roots = nav::pictures_roots();
+    (*app).session.folders.retain(|(k, _)| k.starts_with('*') || nav::is_downloads(k) || !(ui::is_fs_path(k) && nav::kind_of(k, &roots) == kind));
+    (*app).session.remember(kind.key(), fv);
+    nav::session_changed(app);
+}
+
+/// "Reset Folders": every remembered folder view and both defaults are forgotten; the active folder opens by the built-in
+/// rules again.
+unsafe fn reset_folders(app: *mut App) {
+    (*app).session.folders.clear();
+    nav::session_changed(app);
     nav::refresh(app);
 }
 
@@ -1316,6 +1413,71 @@ mod tests {
     use super::*;
     use rexplorer_core::i18n::{ES, Table};
     use rexplorer_core::settings::Theme;
+
+    /// Every text of the dialog shows whole at 100 % and 225 % text size, in English and Spanish: each control inside the
+    /// page, each label, option, button and hint in its box, and each row of the advanced list in the list's width.
+    #[test]
+    fn every_text_of_the_dialog_fits_its_place_at_both_text_sizes_in_both_languages() {
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let scrollbar = GetSystemMetrics(SM_CXVSCROLL);
+            let mut cut = Vec::new();
+            // 96, 120 and 144 are the usual display scales; 216 is 225 % text size on a 100 % display.
+            for raw in [96, 120, 144, 168, 216] {
+                let font = theme::ui_font(&Theme::light(), raw);
+                let dpi = theme::text_dpi(raw) as i32;
+                for lang in [None, Some(ES)] {
+                    let table = Table::new(lang);
+                    let mut check = |what: &str, need: i32, have: i32| {
+                        if need > have {
+                            cut.push(format!("{} at {raw}: {what} needs {need} of {have}", lang.map_or("en", |_| "es")));
+                        }
+                    };
+                    let (page_w, page_h) = (PAGE.2 * dpi / 96, PAGE.3 * dpi / 96);
+                    for ctl in &CTLS {
+                        let r = pos(ctl.r, dpi);
+                        check(&format!("{} inside the page (right)", ctl.text), r.right, page_w);
+                        check(&format!("{} inside the page (bottom)", ctl.text), r.bottom, page_h);
+                        let label = table.get(ctl.text).to_string();
+                        let width = r.right - r.left;
+                        match ctl.kind {
+                            Kind::Push => check(ctl.text, text_width(dc, font, &label) + 16 * dpi / 96, width),
+                            Kind::Label => check(ctl.text, text_width(dc, font, &label), width),
+                            Kind::Hint if r.bottom - r.top > 30 * dpi / 96 => {
+                                let mut calc = RECT { bottom: 0, ..r };
+                                text_calc(dc, font, &label, &mut calc);
+                                check(ctl.text, calc.bottom - calc.top, r.bottom - r.top);
+                            }
+                            Kind::Hint => check(ctl.text, text_width(dc, font, &label), width),
+                            Kind::Check | Kind::Radio(_) => {
+                                let room = RECT { left: r.left + 24 * dpi / 96, ..r };
+                                let (_, w, _) = label_layout(dc, font, &label, room, dpi);
+                                check(ctl.text, w, room.right - room.left);
+                            }
+                            _ => {}
+                        }
+                    }
+                    // The advanced list: its text starts after the row's indent and box, and ends before the scroll bar.
+                    let list = pos(CTLS[at(ID_LIST)].r, dpi);
+                    for row in list_rows().iter().filter(|r| r.kind != Kind::Header) {
+                        let room = (list.right - list.left) - scrollbar * raw as i32 / 96 - 16 * dpi / 96 - row.level * 18 * dpi / 96 - 24 * dpi / 96;
+                        // A 4 % margin: the same text measures a little differently at each display scale.
+                        check(row.text, text_width(dc, font, table.get(row.text)) * 104 / 100, room);
+                    }
+                }
+                let _ = DeleteObject(font.into());
+            }
+            let _ = DeleteDC(dc);
+            assert!(cut.is_empty(), "{cut:#?}");
+        }
+    }
+
+    /// `r`'s bottom set to what `label` needs wrapped to its width.
+    unsafe fn text_calc(dc: HDC, font: HFONT, label: &str, r: &mut RECT) {
+        let old = SelectObject(dc, font.into());
+        theme::draw_text(dc, label, r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+        SelectObject(dc, old);
+    }
 
     #[test]
     fn folder_options_search_contents_label_shows_whole() {

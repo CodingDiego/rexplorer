@@ -52,6 +52,8 @@ struct Button {
     menu: bool,
     /// Press-and-hold or Down asks the parent for this button's menu (WM_CONTEXTMENU): Back and Forward's history.
     hold: bool,
+    /// Takes no room, is not drawn, tabbed to or read: a button the page shows only sometimes (`set_visible`).
+    hidden: bool,
 }
 
 /// Timer of a press that may become a hold.
@@ -62,6 +64,11 @@ const HOLD_MS: u32 = 500;
 impl Button {
     fn opens_menu(&self) -> bool {
         self.dropdown || self.menu
+    }
+
+    /// A button a person can reach: it sends a command and is not hidden.
+    fn is_item(&self) -> bool {
+        self.cmd != 0 && !self.hidden
     }
 
     fn is_separator(&self) -> bool {
@@ -129,8 +136,9 @@ fn hit(x: i32, lefts: &[i32], widths: &[i32]) -> Option<usize> {
     lefts.iter().zip(widths).position(|(&l, &w)| x >= l && x < l + w)
 }
 
-/// Left edges, widths and the width the entries need (the spacer at zero). The spacer takes the client width
-/// left over.
+/// Left edges, widths and the width the entries need with every label (the spacer at zero). The spacer takes the
+/// client width left over; when the entries need more than there is, labels go, the last first, so that every button
+/// stays in view in a narrow window or at a large text size (its name is in its tip).
 unsafe fn geometry(hwnd: HWND, s: &State) -> (Vec<i32>, Vec<i32>, i32) {
     let dpi = GetDpiForWindow(hwnd);
     let dc = GetDC(Some(hwnd));
@@ -140,7 +148,9 @@ unsafe fn geometry(hwnd: HWND, s: &State) -> (Vec<i32>, Vec<i32>, i32) {
         .buttons
         .iter()
         .map(|b| {
-            if b.is_separator() {
+            if b.hidden {
+                0
+            } else if b.is_separator() {
                 scale(17, dpi)
             } else if b.is_spacer() {
                 0
@@ -159,8 +169,20 @@ unsafe fn geometry(hwnd: HWND, s: &State) -> (Vec<i32>, Vec<i32>, i32) {
     let (_, need) = edges(&widths, &groups, scale(8, dpi));
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
+    let mut over = need - rc.right;
+    for (w, b) in widths.iter_mut().zip(&s.buttons).rev() {
+        // No client width: not laid out yet.
+        if over <= 0 || rc.right == 0 {
+            break;
+        }
+        if !b.hidden && !b.label.is_empty() {
+            let bare = labelled_width(0, b.dropdown, dpi);
+            over -= *w - bare;
+            *w = bare;
+        }
+    }
     if let Some(i) = s.buttons.iter().position(Button::is_spacer) {
-        widths[i] = (rc.right - need).max(0);
+        widths[i] = (-over).max(0);
     }
     let (lefts, _) = edges(&widths, &groups, scale(8, dpi));
     (lefts, widths, need)
@@ -199,6 +221,7 @@ pub fn create(parent: HWND, id: usize, buttons: &[(u32, u16, &str)]) -> Result<H
                     dropdown: false,
                     menu: false,
                     hold: false,
+                    hidden: false,
                 })
                 .collect(),
             groups: 0,
@@ -321,6 +344,28 @@ pub fn set_theme(hwnd: HWND, t: &Theme) {
     }
 }
 
+/// Shows or hides the button that sends `cmd`: hidden, it takes no room and nothing reaches it. The keyboard focus
+/// leaves it for the first button it can take.
+pub fn set_visible(hwnd: HWND, cmd: u16, visible: bool) {
+    unsafe {
+        let Some(s) = state(hwnd) else { return };
+        let mut changed = false;
+        for b in s.buttons.iter_mut().filter(|b| b.cmd == cmd && b.hidden == visible) {
+            b.hidden = !visible;
+            changed = true;
+        }
+        if !changed {
+            return;
+        }
+        if !s.buttons.get(s.focus).is_some_and(Button::is_item) {
+            s.focus = focusable(&s.buttons).iter().position(|&b| b).unwrap_or(0);
+        }
+        s.hover = None;
+        update_tool_rects(hwnd, s);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
 pub fn set_enabled(hwnd: HWND, cmd: u16, enabled: bool) {
     unsafe {
         if let Some(s) = state(hwnd) {
@@ -337,19 +382,19 @@ pub fn set_enabled(hwnd: HWND, cmd: u16, enabled: bool) {
 
 /// Index of the k-th button that sends a command (separators and the spacer are no accessible items).
 fn nth_button(buttons: &[Button], k: usize) -> Option<usize> {
-    buttons.iter().enumerate().filter(|(_, b)| b.cmd != 0).nth(k).map(|(i, _)| i)
+    buttons.iter().enumerate().filter(|(_, b)| b.is_item()).nth(k).map(|(i, _)| i)
 }
 
 /// Accessible item index of the button at `i`.
 fn item_of(buttons: &[Button], i: usize) -> usize {
-    buttons[..i].iter().filter(|b| b.cmd != 0).count()
+    buttons[..i].iter().filter(|b| b.is_item()).count()
 }
 
 /// Raises STATECHANGE for the buttons at `indexes` (button indexes, mapped to item indexes), after the change is done.
 fn state_changed(hwnd: HWND, indexes: &[usize]) {
     let Some(s) = (unsafe { state(hwnd) }) else { return };
     for &i in indexes {
-        if s.buttons[i].cmd != 0 {
+        if s.buttons[i].is_item() {
             access::event(EVENT_OBJECT_STATECHANGE, hwnd, Some(item_of(&s.buttons, i)));
         }
     }
@@ -370,7 +415,7 @@ fn step_focus(ok: &[bool], cur: usize, key: VIRTUAL_KEY) -> usize {
 }
 
 fn focusable(buttons: &[Button]) -> Vec<bool> {
-    buttons.iter().map(|b| b.cmd != 0 && b.enabled).collect()
+    buttons.iter().map(|b| b.is_item() && b.enabled).collect()
 }
 
 unsafe fn acc_tree(hwnd: HWND, s: &State, t: &mut access::Tree) {
@@ -379,8 +424,8 @@ unsafe fn acc_tree(hwnd: HWND, s: &State, t: &mut access::Tree) {
     t.name = String::from_utf16_lossy(&buf[..n]);
     t.role = ROLE_SYSTEM_TOOLBAR;
     t.focusable = true;
-    t.focus = (s.focused && s.focus < s.buttons.len() && s.buttons[s.focus].cmd != 0).then(|| item_of(&s.buttons, s.focus));
-    for (i, b) in s.buttons.iter().enumerate().filter(|(_, b)| b.cmd != 0) {
+    t.focus = (s.focused && s.focus < s.buttons.len() && s.buttons[s.focus].is_item()).then(|| item_of(&s.buttons, s.focus));
+    for (i, b) in s.buttons.iter().enumerate().filter(|(_, b)| b.is_item()) {
         let tip = String::from_utf16_lossy(b.tip.split(|&c| c == 0).next().unwrap_or_default());
         // "Back (Alt+Left)": a reader says the name, and the key hint only as the shortcut.
         let (name, shortcut) = match tip.strip_suffix(')').and_then(|t| t.rsplit_once(" (")) {
@@ -506,7 +551,7 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
     let ui_font = if s.ui_font.is_invalid() { HFONT(GetStockObject(DEFAULT_GUI_FONT).0) } else { s.ui_font };
     for (i, b) in s.buttons.iter().enumerate() {
         let r = rect(i);
-        if b.is_spacer() {
+        if b.is_spacer() || b.hidden {
             continue;
         }
         if b.is_separator() {
@@ -542,7 +587,8 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
         let glyph = |c: u32| -> Vec<u16> { char::from_u32(c).map(|c| crate::rtl::glyph(c).to_string()).unwrap_or_default().encode_utf16().collect() };
         let mut g = glyph(b.glyph);
         let flags = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
-        if b.label.is_empty() && !b.dropdown {
+        let label = !b.label.is_empty() && widths[i] > labelled_width(0, b.dropdown, dpi); // else `geometry` dropped it
+        if !label && !b.dropdown {
             let mut tr = r;
             DrawTextW(dc, &mut g, &mut tr, DT_CENTER | flags);
             continue;
@@ -552,7 +598,7 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
         let mut tr = RECT { left: x, right: x + scale(16, dpi), ..r };
         DrawTextW(dc, &mut g, &mut tr, DT_CENTER | flags);
         x = tr.right;
-        if !b.label.is_empty() {
+        if label {
             SelectObject(dc, ui_font.into());
             let mut label = b.label.clone();
             let mut tr = RECT { left: x + scale(8, dpi), right: r.right, ..r };
@@ -569,7 +615,7 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
         }
         SelectObject(dc, s.font.into());
     }
-    if s.focused && s.focus < s.buttons.len() && s.buttons[s.focus].cmd != 0 {
+    if s.focused && s.focus < s.buttons.len() && s.buttons[s.focus].is_item() {
         // DrawFocusRect inverts what is under it, so it shows on every fill and in the contrast themes.
         let r = rect(s.focus);
         let i = scale(4, dpi);
@@ -588,7 +634,7 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
 /// The button (not a separator or the spacer) under the mouse position in `lparam`.
 unsafe fn hit_at(hwnd: HWND, s: &State, lparam: LPARAM) -> Option<usize> {
     let (lefts, widths, _) = geometry(hwnd, s);
-    hit(lparam.0 as i16 as i32, &lefts, &widths).filter(|&i| s.buttons[i].cmd != 0)
+    hit(lparam.0 as i16 as i32, &lefts, &widths).filter(|&i| s.buttons[i].is_item())
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -638,7 +684,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let key = crate::rtl::key(VIRTUAL_KEY(wparam.0 as u16));
-            let cur = s.buttons.get(s.focus).filter(|b| b.cmd != 0 && b.enabled);
+            let cur = s.buttons.get(s.focus).filter(|b| b.is_item() && b.enabled);
             match key {
                 VK_LEFT | VK_RIGHT | VK_HOME | VK_END if msg == WM_KEYDOWN => {
                     let to = step_focus(&focusable(&s.buttons), s.focus, key);
@@ -680,11 +726,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         TBM_STATE => {
-            let Some(b) = s.buttons.iter().find(|b| b.cmd != 0 && b.cmd as usize == wparam.0) else { return LRESULT(-1) };
+            let Some(b) = s.buttons.iter().find(|b| b.is_item() && b.cmd as usize == wparam.0) else { return LRESULT(-1) };
             return LRESULT(b.enabled as isize | (b.checked as isize) << 1);
         }
         TBM_CENTER => {
-            let Some(i) = s.buttons.iter().position(|b| b.cmd != 0 && b.cmd as usize == wparam.0) else { return LRESULT(-1) };
+            let Some(i) = s.buttons.iter().position(|b| b.is_item() && b.cmd as usize == wparam.0) else { return LRESULT(-1) };
             let r = rect(hwnd, s, i);
             return LRESULT(((r.left + r.right) / 2) as isize);
         }
@@ -819,6 +865,59 @@ mod tests {
             assert_eq!(SendMessageW(tb, TBM_STATE, Some(WPARAM(0)), None).0, -1, "a separator is no button");
             let cx = SendMessageW(tb, TBM_CENTER, Some(WPARAM(3)), None).0 as i32;
             assert_eq!(cx, (600 - bw + 600) / 2);
+            DestroyWindow(parent).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_narrow_bar_drops_labels_from_the_end_and_keeps_every_button_in_view() {
+        unsafe {
+            let parent = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), PCWSTR::null(), WS_OVERLAPPEDWINDOW, 0, 0, 800, 200, None, None, None, None).unwrap();
+            let tb = create(parent, 7, &[(0xE710, 1, "New"), (0xE8CB, 2, "Sort"), (0xE712, 3, "More"), SPACER, (0xE7B3, 4, "Preview")]).unwrap();
+            for (cmd, label, menu) in [(1, "New", true), (2, "Sort by a long name", true), (4, "Preview", false)] {
+                set_label(tb, cmd, label, menu);
+            }
+            let dpi = GetDpiForWindow(tb);
+            let (bare, bare_menu) = (labelled_width(0, false, dpi), labelled_width(0, true, dpi));
+            let wide = |cmd| button_rect(tb, cmd).map(|r| r.right - r.left).unwrap();
+            let need = width(tb);
+            let end = |w: i32| {
+                let _ = MoveWindow(tb, 0, 0, w, 32, false);
+                let mut bar = RECT::default();
+                let _ = GetWindowRect(tb, &mut bar);
+                (button_rect(tb, 4).unwrap().right, bar.right)
+            };
+            let (right, bar) = end(need);
+            assert_eq!(right, bar);
+            assert!(wide(4) > bare, "every label fits");
+            let (right, bar) = end(need - 1);
+            assert!(right <= bar && wide(4) == bare && wide(2) > bare_menu, "the last label goes first");
+            let least = 2 * bare_menu + 2 * bare;
+            let (right, bar) = end(least);
+            assert_eq!((right, wide(1), wide(2)), (bar, bare_menu, bare_menu), "no label left, every button in view");
+            assert_eq!(width(tb), need, "the width asked for does not depend on the one there is");
+            DestroyWindow(parent).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_hidden_button_takes_no_room_and_nothing_reaches_it() {
+        unsafe {
+            let parent = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), PCWSTR::null(), WS_OVERLAPPEDWINDOW, 0, 0, 800, 200, None, None, None, None).unwrap();
+            let tb = create(parent, 7, &[(0xE710, 1, "New"), (0xE8C6, 2, "Options"), (0xE8C8, 3, "Copy")]).unwrap();
+            let _ = MoveWindow(tb, 0, 0, 600, 32, false);
+            let bw = button_width(GetDpiForWindow(tb));
+            assert_eq!(width(tb), 3 * bw);
+            set_visible(tb, 2, false);
+            assert_eq!(width(tb), 2 * bw, "its room is gone");
+            assert_eq!(SendMessageW(tb, TBM_STATE, Some(WPARAM(2)), None).0, -1, "no state, no centre");
+            assert_eq!(SendMessageW(tb, TBM_CENTER, Some(WPARAM(2)), None).0, -1);
+            assert_eq!(SendMessageW(tb, TBM_CENTER, Some(WPARAM(3)), None).0 as i32, bw + bw / 2, "the next one moved left");
+            let s = state(tb).unwrap();
+            assert_eq!((item_of(&s.buttons, 2), nth_button(&s.buttons, 1)), (1, Some(2)), "a reader counts the visible ones");
+            assert_eq!(focusable(&s.buttons), [true, false, true]);
+            set_visible(tb, 2, true);
+            assert_eq!((width(tb), SendMessageW(tb, TBM_STATE, Some(WPARAM(2)), None).0), (3 * bw, 1));
             DestroyWindow(parent).unwrap();
         }
     }
@@ -1094,7 +1193,7 @@ mod tests {
 
     #[test]
     fn nth_button_skips_separators_and_spacer() {
-        let b = |glyph, cmd| Button { glyph, cmd, tip: vec![0], enabled: true, checked: false, group: None, label: vec![], dropdown: false, menu: false, hold: false };
+        let b = |glyph, cmd| Button { glyph, cmd, tip: vec![0], enabled: true, checked: false, group: None, label: vec![], dropdown: false, menu: false, hold: false, hidden: false };
         let v = [b(1, 11), b(0, 0), b(2, 12), b(1, 0), b(3, 13)];
         assert_eq!([0, 1, 2, 3].map(|k| nth_button(&v, k)), [Some(0), Some(2), Some(4), None]);
     }
