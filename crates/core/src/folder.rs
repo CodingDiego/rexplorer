@@ -899,7 +899,7 @@ mod tests {
         }
         let (_, items) = list(dir.to_str().unwrap()).unwrap();
         let shown = |sh, sp| {
-            let mut v: Vec<String> = items.iter().filter(|i| i.is_shown(sh, sp)).map(|i| i.display_name()).collect();
+            let mut v: Vec<String> = items.iter().filter(|i| i.is_shown(sh, sp)).map(|i| i.file_name()).collect();
             v.sort();
             v
         };

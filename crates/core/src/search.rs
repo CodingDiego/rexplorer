@@ -300,7 +300,9 @@ mod tests {
         walk(&root, &Query::parse("needle"), Scope::default(), &AtomicBool::new(false), &mut |h| folders.extend(h.into_iter().map(|h| h.folder))).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         folders.sort();
-        assert_eq!(folders, [dir.join("Sub").display().to_string(), dir.join("sub").display().to_string()]);
+        // By name: %TEMP% may be spelled with 8.3 names (hosted runners).
+        let names: Vec<&str> = folders.iter().filter_map(|f| f.rsplit('\\').next()).collect();
+        assert_eq!(names, ["Sub", "sub"]);
     }
 
     #[test]

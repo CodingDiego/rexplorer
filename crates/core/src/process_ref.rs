@@ -8,8 +8,8 @@ use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::{SHCreateThreadRef, SHSetInstanceExplorer};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EnumWindows, GetWindowThreadProcessId, IsWindowVisible, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW,
-    QS_ALLINPUT, TranslateMessage,
+    DispatchMessageW, EnumWindows, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible, MSG, MsgWaitForMultipleObjects,
+    PM_REMOVE, PeekMessageW, QS_ALLINPUT, TranslateMessage, WS_EX_NOACTIVATE,
 };
 use windows::core::{BOOL, IUnknown};
 
@@ -36,6 +36,10 @@ pub fn others() -> i32 {
 /// a process with no window for ever: once no window of the process (the copy's own dialog, a question it asks) has
 /// shown for `idle`, it leaves anyway. Returns how long it waited.
 pub fn linger(own: Option<IUnknown>, idle: Duration) -> Duration {
+    linger_while(own, idle, any_window_shown)
+}
+
+fn linger_while(own: Option<IUnknown>, idle: Duration, window_shown: impl Fn() -> bool) -> Duration {
     let start = Instant::now();
     if own.is_none() {
         return Duration::ZERO;
@@ -43,7 +47,7 @@ pub fn linger(own: Option<IUnknown>, idle: Duration) -> Duration {
     drop(own);
     let mut shown = Instant::now();
     while others() > 0 && shown.elapsed() < idle {
-        if any_window_shown() {
+        if window_shown() {
             shown = Instant::now();
         }
         unsafe {
@@ -62,12 +66,13 @@ pub fn linger(own: Option<IUnknown>, idle: Duration) -> Duration {
     start.elapsed()
 }
 
-/// Whether a top-level window of this process is visible.
+/// Whether a top-level window of this process is visible. One that cannot be activated asks nothing and does not count:
+/// Windows puts the touch keyboard's (`UAC Input Indicator`) into a process and leaves it there.
 fn any_window_shown() -> bool {
     unsafe extern "system" fn each(hwnd: HWND, found: LPARAM) -> BOOL {
         let mut pid = 0;
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        if pid == unsafe { GetCurrentProcessId() } && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        if pid == unsafe { GetCurrentProcessId() } && unsafe { IsWindowVisible(hwnd) }.as_bool() && unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_NOACTIVATE.0 == 0 {
             unsafe { *(found.0 as *mut bool) = true };
             return false.into();
         }
@@ -103,7 +108,15 @@ mod tests {
         // A leaked reference and no window: it leaves after `idle`.
         let own = hold().expect("SHCreateThreadRef");
         let leaked = unsafe { windows::Win32::UI::Shell::SHGetInstanceExplorer() }.expect("the reference is set");
-        let waited = linger(Some(own), Duration::from_millis(400));
+        // The windows of tests running beside this one do not count here.
+        let waited = linger_while(Some(own), Duration::from_millis(400), || false);
+        assert!(waited >= Duration::from_millis(400) && waited < Duration::from_secs(2), "{waited:?}");
+        drop(leaked);
+        // A window on screen keeps it: the copy's dialog, gone after 300 ms here.
+        let own = hold().expect("SHCreateThreadRef");
+        let leaked = unsafe { windows::Win32::UI::Shell::SHGetInstanceExplorer() }.expect("the reference is set");
+        let start = Instant::now();
+        let waited = linger_while(Some(own), Duration::from_millis(200), || start.elapsed() < Duration::from_millis(300));
         assert!(waited >= Duration::from_millis(400) && waited < Duration::from_secs(2), "{waited:?}");
         drop(leaked);
         // Nothing held: no wait at all.
