@@ -59,10 +59,8 @@ fn linger_while(own: Option<IUnknown>, idle: Duration, window_shown: impl Fn() -
             }
         }
     }
-    // Past here nothing may take the reference: the object is gone once the count reached 0.
-    if others() <= 0 {
-        unsafe { SHSetInstanceExplorer(None::<&IUnknown>) };
-    }
+    // Past here nothing may take the reference: the object goes with its last holder, a leaked one's included.
+    unsafe { SHSetInstanceExplorer(None::<&IUnknown>) };
     start.elapsed()
 }
 
@@ -112,11 +110,11 @@ mod tests {
         let waited = linger_while(Some(own), Duration::from_millis(400), || false);
         assert!(waited >= Duration::from_millis(400) && waited < Duration::from_secs(2), "{waited:?}");
         drop(leaked);
-        // A window on screen keeps it: the copy's dialog, gone after 300 ms here.
+        // A window on screen keeps it: the copy's dialog, gone after 400 ms here.
         let own = hold().expect("SHCreateThreadRef");
         let leaked = unsafe { windows::Win32::UI::Shell::SHGetInstanceExplorer() }.expect("the reference is set");
         let start = Instant::now();
-        let waited = linger_while(Some(own), Duration::from_millis(200), || start.elapsed() < Duration::from_millis(300));
+        let waited = linger_while(Some(own), Duration::from_millis(200), || start.elapsed() < Duration::from_millis(400));
         assert!(waited >= Duration::from_millis(400) && waited < Duration::from_secs(2), "{waited:?}");
         drop(leaked);
         // Nothing held: no wait at all.
