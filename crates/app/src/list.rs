@@ -38,6 +38,11 @@ pub(crate) unsafe fn on_notify(app: *mut App, lparam: LPARAM) -> LRESULT {
                 set_item_state((*app).list, i, LIST_VIEW_ITEM_STATE_FLAGS(if selected { 0 } else { LVIS_SELECTED.0 }), LVIS_SELECTED);
             }
         }
+        LVN_GETINFOTIPW => {
+            let tip = &mut *(lparam.0 as *mut NMLVGETINFOTIPW);
+            TIP_ROW.store(tip.iItem, std::sync::atomic::Ordering::Relaxed);
+            copy_text(&info_tip(app, tip.iItem, tip.dwFlags.0 & LVGIT_UNFOLDED.0 == 0), tip.pszText, tip.cchTextMax);
+        }
         LVN_COLUMNCLICK => {
             let nm = &*(lparam.0 as *const NMLISTVIEW);
             on_column_click(app, nm.iSubItem as usize);
@@ -49,6 +54,11 @@ pub(crate) unsafe fn on_notify(app: *mut App, lparam: LPARAM) -> LRESULT {
             }
         }
         LVN_ITEMCHANGED | LVN_ODSTATECHANGED => {
+            // Only the user's own pick keeps the search: not a selection the program restores (tab switch, reload).
+            if hdr.code == LVN_ITEMCHANGED && (*(lparam.0 as *const NMLISTVIEW)).uNewState & LVIS_SELECTED.0 != 0 && USER_INPUT.get() {
+                source::keep_shown_search(app);
+            }
+            unselect_folded(app);
             SetTimer(Some((*app).hwnd), TIMER_STATUS, 100, None);
             panes::schedule_preview(app);
         }
@@ -99,12 +109,68 @@ pub(crate) unsafe fn on_notify(app: *mut App, lparam: LPARAM) -> LRESULT {
             }
             let needle = nm.lvfi.psz.to_string().unwrap_or_default();
             let wrap = nm.lvfi.flags.contains(LVFI_WRAP);
-            let found = find_prefix(s.len(), nm.iStart.max(0) as usize, wrap, &needle, |i| source::row_text(app, i, 0));
+            // A row inside a folded group is not there to land on.
+            let found = find_prefix(s.len(), nm.iStart.max(0) as usize, wrap, &needle, |i| {
+                if listing(app).is_some_and(|l| l.is_folded(i)) { String::new() } else { source::row_text(app, i, 0) }
+            });
             return LRESULT(found.map_or(-1, |i| i as isize));
         }
         _ => {}
     }
     LRESULT(0)
+}
+
+/// The row the list last asked an info tip for (-1 none).
+static TIP_ROW: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// The rows were replaced: comctl32 keeps the info tip it last asked for by row number and shows it again for that
+/// row without asking, so with the pointer resting there the old item's tip came back (measured with the real pointer;
+/// TTM_POP, TTM_UPDATE and resetting the tool's text do not reach that copy). LVM_SETINFOTIP replaces it with the tip
+/// of the item at that row now; a row past the end has no item to show a tip for. Call once the new rows are in place.
+pub(crate) unsafe fn forget_tip(app: *mut App) {
+    let row = TIP_ROW.load(std::sync::atomic::Ordering::Relaxed);
+    if row < 0 || row as isize >= SendMessageW((*app).list, LVM_GETITEMCOUNT, None, None).0 {
+        return;
+    }
+    let mut text: Vec<u16> = info_tip(app, row, false).encode_utf16().chain([0]).collect();
+    let set = LVSETINFOTIP { cbSize: size_of::<LVSETINFOTIP>() as u32, pszText: PWSTR(text.as_mut_ptr()), iItem: row, iSubItem: 0, ..Default::default() };
+    SendMessageW((*app).list, LVM_SETINFOTIP, None, Some(LPARAM(&set as *const _ as isize)));
+}
+
+/// The tip text of a list row: its full name when the list shows it cut off, then Type, Size and Date modified (the
+/// source's own columns, so the shell's titles), one per line. Read from the cells the row already has or the shell's
+/// column text, never from the file; empty for a row that is gone.
+unsafe fn info_tip(app: *mut App, row: i32, folded: bool) -> String {
+    let Some(s) = source(app) else { return String::new() };
+    let Ok(i) = usize::try_from(row) else { return String::new() };
+    if i >= s.len() {
+        return String::new();
+    }
+    let cols = s.columns();
+    // Shell columns by their property (`tip_columns`); the archive and search columns by position.
+    let positions = match &s {
+        Source::Shell(l) => tip_columns(&l.folder).map(|k| k.and_then(|k| l.columns.iter().position(|c| c.index == k))),
+        _ => [Some(2), Some(3), Some(1)],
+    };
+    let fields: Vec<(String, String)> = positions.into_iter().flatten().filter_map(|p| cols.get(p).map(|c| (c.title.clone(), source::row_text(app, i, p)))).collect();
+    tip_text(folded.then(|| source::row_text(app, i, 0)).as_deref(), &fields)
+}
+
+/// The shell columns of Type, Size and Date modified in `folder`, found by property key: a ZIP folder numbers its
+/// columns otherwise than a file system folder (its 1 to 3 are Type, Compressed size and Password protected).
+fn tip_columns(folder: &ShellFolder) -> [Option<u32>; 3] {
+    const STORAGE: GUID = GUID::from_u128(0xB725F130_47EF_101A_A5F1_02608C9EEBAC);
+    const SUMMARY: GUID = GUID::from_u128(0x28636AA6_953D_11D2_B5D6_00C04FD918D0);
+    let keys: Vec<(u32, (GUID, u32))> = (0..128).map_while(|c| folder.column_key(c).map(|k| (c, (k.fmtid, k.pid)))).collect();
+    let find = |want: &[(GUID, u32)]| keys.iter().find(|(_, k)| want.contains(k)).map(|(c, _)| *c);
+    // Type is (SUMMARY, 11) in a file system folder and System.ItemTypeText (STORAGE, 4) in a ZIP folder (measured).
+    [find(&[(SUMMARY, 11), (STORAGE, 4)]), find(&[(STORAGE, 12)]), find(&[(STORAGE, 14)])]
+}
+
+/// The name (when given), then each field with a value as `Title: value` on its own line.
+fn tip_text(name: Option<&str>, fields: &[(String, String)]) -> String {
+    let lines = name.into_iter().map(str::to_string).chain(fields.iter().filter(|(_, v)| !v.is_empty()).map(|(t, v)| format!("{t}: {v}")));
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 /// Makes `list`'s label edit select only the first `n` UTF-16 units: the first select-all it gets (the list's own,
@@ -310,27 +376,56 @@ pub(crate) unsafe fn set_groups(app: *mut App, on: bool) {
     let on = on && (*app).views.view != views::View::List; // comctl32 has no groups in list mode
     let list = (*app).list;
     SendMessageW(list, LVM_REMOVEALLGROUPS, None, None);
-    let (groups, rows) = listing(app).filter(|_| on).map_or((&[][..], 0), |l| (&l.groups[..], l.items.len()));
+    let shown = listing(app).filter(|l| on && !l.groups.is_empty());
     // The callback is set only while groups show: left set without them, comctl32 (CLVItemStore::OnGetItem) reads a
     // group that is not there once the item count changes. Without it the list refuses groups (-1).
-    if groups.is_empty() || !set_callback(app, true) || SendMessageW(list, LVM_ENABLEGROUPVIEW, Some(WPARAM(1)), None).0 < 0 {
+    let Some(l) = shown.filter(|_| set_callback(app, true) && SendMessageW(list, LVM_ENABLEGROUPVIEW, Some(WPARAM(1)), None).0 >= 0) else {
         SendMessageW(list, LVM_ENABLEGROUPVIEW, Some(WPARAM(0)), None);
         set_callback(app, false);
         return;
-    }
-    for (id, (label, first)) in groups.iter().enumerate() {
-        let end = groups.get(id + 1).map_or(rows, |g| g.1);
-        let mut header: Vec<u16> = label.encode_utf16().chain([0]).collect();
+    };
+    let tall = set_group_band(list);
+    for (id, (label, first)) in l.groups.iter().enumerate() {
+        let end = l.groups.get(id + 1).map_or(l.items.len(), |g| g.1);
+        let mut header: Vec<u16> = nav::group_header(label, *first, end).encode_utf16().chain([0]).collect();
+        let fold = if l.folded.contains(label) { LVGS_COLLAPSED.0 } else { 0 };
         let g = LVGROUP {
             cbSize: size_of::<LVGROUP>() as u32,
-            mask: LVGF_HEADER | LVGF_GROUPID | LVGF_ITEMS,
+            mask: LVGF_HEADER | LVGF_GROUPID | LVGF_ITEMS | LVGF_STATE | if tall { LVGF_TITLEIMAGE } else { LVGF_NONE },
             pszHeader: PWSTR(header.as_mut_ptr()),
+            iTitleImage: 0,
             iGroupId: id as i32,
             cItems: (end - *first) as u32,
+            state: LIST_VIEW_GROUP_STATE_FLAGS(LVGS_COLLAPSIBLE.0 | fold),
+            stateMask: LIST_VIEW_GROUP_STATE_FLAGS(LVGS_COLLAPSIBLE.0 | LVGS_COLLAPSED.0),
             ..Default::default()
         };
         SendMessageW(list, LVM_INSERTGROUP, Some(WPARAM(usize::MAX)), Some(LPARAM(&g as *const _ as isize)));
     }
+}
+
+/// comctl32 sizes a group header by a font of its own (21 px measured, whatever the list's font): at a larger text size
+/// the list's text would be cut. A title image as tall as that text makes the band so tall; `draw_group` paints the
+/// header, so the image never shows. At 100 % nothing changes. True when the groups must name the image.
+unsafe fn set_group_band(list: HWND) -> bool {
+    use windows::Win32::Graphics::Gdi::{GetDC, GetTextMetricsW, ReleaseDC, TEXTMETRICW};
+    use windows::Win32::UI::Controls::{ILC_COLOR32, ImageList_Create, ImageList_Destroy, LVSIL_GROUPHEADER};
+    let mut band = HIMAGELIST::default();
+    if theme::text_scale() > 100 {
+        let dc = GetDC(Some(list));
+        let font = SendMessageW(list, WM_GETFONT, None, None).0;
+        let old = SelectObject(dc, windows::Win32::Graphics::Gdi::HGDIOBJ(font as *mut c_void));
+        let mut tm = TEXTMETRICW::default();
+        let _ = GetTextMetricsW(dc, &mut tm);
+        SelectObject(dc, old);
+        ReleaseDC(Some(list), dc);
+        band = ImageList_Create(1, tm.tmHeight + 8 * GetDpiForWindow(list) as i32 / 96, ILC_COLOR32, 0, 1);
+    }
+    let old = HIMAGELIST(SendMessageW(list, LVM_SETIMAGELIST, Some(WPARAM(LVSIL_GROUPHEADER as usize)), Some(LPARAM(band.0))).0);
+    if !old.is_invalid() && old != band {
+        let _ = ImageList_Destroy(Some(old));
+    }
+    !band.is_invalid()
 }
 
 /// Sets (or clears) the virtual list's IOwnerDataCallback. Since Vista a virtual list ignores LVITEM.iGroupId and
@@ -555,11 +650,58 @@ fn extracted_for_transfer(path: &str, temp: &str) -> bool {
     zip || top.starts_with("rexplorer-archive") || top.starts_with("rexplorer-show-")
 }
 
+/// Marks folder row `row` (None: none) as where a drag would drop; the rows that change are drawn again.
+pub(crate) unsafe fn set_drop_row(app: *mut App, row: Option<usize>) {
+    let old = std::mem::replace(&mut (*app).drop_row, row);
+    for i in [old, row].into_iter().flatten().filter(|_| old != row) {
+        SendMessageW((*app).list, LVM_REDRAWITEMS, Some(WPARAM(i)), Some(LPARAM(i as isize)));
+    }
+}
+
+thread_local! {
+    /// The list's own drop target and the data the smoke hook drags with (`drop_hook`).
+    static LIST_DROP: RefCell<(Option<IDropTarget>, Option<IDataObject>)> = const { RefCell::new((None, None)) };
+}
+
+/// The smoke checks' hook on the drop mark, window messages only: WM_APP+0x63 drags the listing's first file over the
+/// list to the screen point `lparam` (x | y << 16) as a drag from outside would (wparam 0), leaves (1), or answers the
+/// marked row + 1, 0 for none (2). Any program of the user can send it, release builds too: it only hovers, as a drag
+/// held over the list does (marks a row); it never drops, so nothing is copied or moved.
+unsafe fn drop_hook(app: *mut App, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+    use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
+    let (target, data) = LIST_DROP.with_borrow(|d| d.clone());
+    let Some(target) = target else { return LRESULT(-1) };
+    let pt = POINTL { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
+    let keys = MODIFIERKEYS_FLAGS(MK_LBUTTON.0);
+    let mut effect = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+    match wparam.0 {
+        0 => match data {
+            Some(_) => LRESULT(target.DragOver(keys, pt, &mut effect).map_or(-1, |_| effect.0 as isize)),
+            None => {
+                let Some(l) = listing(app) else { return LRESULT(-1) };
+                let Some(file) = l.items.iter().find(|i| !i.is_folder()) else { return LRESULT(-1) };
+                let Ok(d) = dragdrop::data_object(&l.folder, &[file], (*app).hwnd) else { return LRESULT(-1) };
+                LIST_DROP.with_borrow_mut(|s| s.1 = Some(d.clone()));
+                LRESULT(target.DragEnter(&d, keys, pt, &mut effect).map_or(-1, |_| effect.0 as isize))
+            }
+        },
+        1 => {
+            LIST_DROP.with_borrow_mut(|s| s.1 = None);
+            let _ = target.DragLeave();
+            LRESULT(0)
+        }
+        _ => LRESULT((*app).drop_row.map_or(0, |r| r as isize + 1)),
+    }
+}
+
 /// Drops land on the folder item under the cursor, else on the current folder.
 pub(crate) unsafe fn register_drop(app: *mut App) {
     let ptr = app as usize;
     // The forwarder re-enters a target only when pick returns a different object, so reuse it per (listing, item).
-    let last: RefCell<Option<((String, isize), IDropTarget)>> = RefCell::new(None);
+    #[allow(clippy::type_complexity)] // a local drop-target cache, named once here
+    let last: std::rc::Rc<RefCell<Option<((String, Option<String>), IDropTarget)>>> = Default::default();
+    let cache = last.clone();
     let pick = move |pt: POINTL| -> Option<IDropTarget> {
         let app = ptr as *mut App;
         unsafe {
@@ -567,8 +709,9 @@ pub(crate) unsafe fn register_drop(app: *mut App) {
             let l = listing(app)?;
             let i = row_at(list, pt);
             let folder_item = usize::try_from(i).ok().and_then(|i| l.items.get(i)).filter(|it| it.is_folder());
-            // By parsing name: a PIDL's address can be reused by a later folder's allocation.
-            let key = (l.folder.parsing_name.clone(), if folder_item.is_some() { i } else { -1 });
+            // By parsing names, the item's too: a PIDL's address can be reused by a later folder's allocation, and a
+            // reload, sort or filter during the drag puts another item at the row.
+            let key = (l.folder.parsing_name.clone(), folder_item.map(|it| it.parsing_name()));
             if let Some((k, t)) = &*last.borrow()
                 && *k == key {
                     return Some(t.clone());
@@ -593,7 +736,54 @@ pub(crate) unsafe fn register_drop(app: *mut App) {
             .map_or_else(|| l.folder.parsing_name.clone(), |it| it.parsing_name());
         Some(record_drop(ptr, data, dest))
     };
-    let _ = dragdrop::register((*app).list, Box::new(pick), Some(Box::new(on_drop)));
+    let list = (*app).list;
+    // The rows move under the pointer: the target kept for the old row is dropped with the scroll.
+    let scroll = edge_scroller(list, move || list_scroll_area(list), move || GetWindowLongPtrW(list, GWL_STYLE) as u32 & WS_HSCROLL.0 != 0, move |dx, dy| unsafe {
+        let mut r = RECT::default();
+        let top = SendMessageW(list, LVM_GETTOPINDEX, None, None).0;
+        SendMessageW(list, LVM_GETITEMRECT, Some(WPARAM(top.max(0) as usize)), Some(LPARAM(&mut r as *mut _ as isize)));
+        let row = (r.bottom - r.top).max(16);
+        SendMessageW(list, LVM_SCROLL, Some(WPARAM((dx * row) as usize)), Some(LPARAM((dy * row) as isize)));
+        *cache.borrow_mut() = None;
+    });
+    // The folder row the forwarder's target is for; the folder itself (a drop on blank space or a file) is not marked.
+    let mark = move |pt: Option<POINTL>| unsafe {
+        let app = ptr as *mut App;
+        let row = pt.and_then(|pt| usize::try_from(row_at((*app).list, pt)).ok()).filter(|&i| listing(app).and_then(|l| l.items.get(i)).is_some_and(|it| it.is_folder()));
+        set_drop_row(app, row);
+    };
+    let target = dragdrop::register_scrolling(list, Box::new(pick), Some(Box::new(on_drop)), Some(scroll), Some(Box::new(mark))).ok();
+    LIST_DROP.with_borrow_mut(|s| s.0 = target);
+}
+
+/// Where the list scrolls for a drag at its edges: the client area below the column header.
+unsafe fn list_scroll_area(list: HWND) -> RECT {
+    let mut r = window_client(list);
+    let header = HWND(SendMessageW(list, LVM_GETHEADER, None, None).0 as *mut c_void);
+    let mut h = RECT::default();
+    if IsWindowVisible(header).as_bool() && GetWindowRect(header, &mut h).is_ok() {
+        let mut corner = POINT { x: h.left, y: h.bottom };
+        let _ = ScreenToClient(list, &mut corner);
+        r.top = r.top.max(corner.y);
+    }
+    r
+}
+
+/// The auto scroll of a drop target on `window` (`dragdrop::AutoScroll`): zones along the edges of `area` (client
+/// coordinates), sideways only while `horizontal` says the window can; `scroll(columns, rows)` moves it.
+pub(crate) fn edge_scroller(window: HWND, area: impl Fn() -> RECT + 'static, horizontal: impl Fn() -> bool + 'static, scroll: impl Fn(i32, i32) + 'static) -> dragdrop::AutoScroll {
+    let state = RefCell::new((dragdrop::EdgeScroll::default(), dragdrop::EdgeScroll::default()));
+    let scroll = std::rc::Rc::new(scroll);
+    Box::new(move |pt| unsafe {
+        let mut p = POINT { x: pt.x, y: pt.y };
+        let _ = ScreenToClient(window, &mut p);
+        let (a, dpi, now) = (area(), GetDpiForWindow(window), std::time::Instant::now());
+        let mut s = state.borrow_mut();
+        let dy = s.0.step(dragdrop::edge_zone(p.y - a.top, a.bottom - a.top, dpi), now);
+        let dx = s.1.step(if horizontal() { dragdrop::edge_zone(p.x - a.left, a.right - a.left, dpi) } else { 0 }, now);
+        let scroll = scroll.clone();
+        (dx != 0 || dy != 0).then(|| Box::new(move || scroll(dx, dy)) as Box<dyn FnOnce()>)
+    })
 }
 
 /// Plans a drop into `dest` before it runs; what it returns gives the undo entry once the target says what it did:
@@ -638,7 +828,9 @@ fn new_shortcuts(dir: &str, before: &std::collections::HashSet<String>) -> Vec<S
 
 /// Drops on `window` go into the folder `at` names under the screen point: a key for it (its parsing name) and
 /// where it is. One shell target per key, failures included, kept while the pointer stays on it.
-pub(crate) unsafe fn register_folder_drop(app: *mut App, window: HWND, at: impl Fn(*mut App, POINTL) -> Option<(String, nav::Target)> + 'static) {
+/// `scroll` moves the window by rows while a drag rests at its top or bottom edge; `mark` shows where a drag would drop
+/// (the screen point whose target takes it, None for none).
+pub(crate) unsafe fn register_folder_drop(app: *mut App, window: HWND, scroll: Option<fn(HWND, i32)>, mark: Option<fn(HWND, Option<POINT>)>, at: impl Fn(*mut App, POINTL) -> Option<(String, nav::Target)> + 'static) {
     let ptr = app as usize;
     // A key that does not resolve is cached too, or ShellFolder::parse would run on every DragOver.
     #[allow(clippy::type_complexity)] // a local drop-target cache, named once here
@@ -665,18 +857,41 @@ pub(crate) unsafe fn register_folder_drop(app: *mut App, window: HWND, at: impl 
         // A Home tile can be a file: a drop on it opens the file with the dropped items and copies nothing.
         std::path::Path::new(&dest).is_dir().then(|| record_drop(ptr, data, dest))
     };
-    let _ = dragdrop::register(window, Box::new(pick), Some(Box::new(on_drop)));
+    let scroll = scroll.map(|f| edge_scroller(window, move || unsafe { window_client(window) }, || false, move |_, dy| f(window, dy)));
+    let mark = mark.map(|f| Box::new(move |pt: Option<POINTL>| f(window, pt.map(|p| POINT { x: p.x, y: p.y }))) as dragdrop::Mark);
+    let _ = dragdrop::register_scrolling(window, Box::new(pick), Some(Box::new(on_drop)), scroll, mark);
+}
+
+unsafe fn window_client(window: HWND) -> RECT {
+    let mut r = RECT::default();
+    let _ = GetClientRect(window, &mut r);
+    r
+}
+
+/// Scrolls the sidebar by `rows` the way its mouse wheel does (one notch is three rows).
+fn scroll_sidebar(window: HWND, rows: i32) {
+    unsafe { SendMessageW(window, WM_MOUSEWHEEL, Some(WPARAM(((-rows * 40) as i16 as u16 as usize) << 16)), Some(LPARAM(0))) };
+}
+
+/// Scrolls the Home page by `rows` as its scroll bar's line buttons do.
+fn scroll_home(window: HWND, rows: i32) {
+    let cmd = if rows < 0 { SB_LINEUP } else { SB_LINEDOWN };
+    for _ in 0..rows.abs() {
+        unsafe { SendMessageW(window, WM_VSCROLL, Some(WPARAM(cmd.0 as usize)), Some(LPARAM(0))) };
+    }
 }
 
 /// Drop targets on the sidebar rows, the crumbs, the tabs and the Home tiles.
 #[allow(clippy::needless_borrow)] // the explicit borrow of a raw-pointer field silences rustc's dangerous_implicit_autorefs
 pub(crate) unsafe fn register_folder_drops(app: *mut App) {
-    register_folder_drop(app, (*app).sidebar, |app, pt| unsafe {
+    register_folder_drop(app, (*app).sidebar, Some(scroll_sidebar), Some(sidebar::drag_mark), |app, pt| unsafe {
         let s = (*app).sidebar;
-        let t = sidebar::target(s, sidebar::row_at_screen(s, pt.x, pt.y)?);
+        // A bookmark that has not answered takes no drop: asking it for a target would hold the window up.
+        let row = sidebar::row_at_screen(s, pt.x, pt.y).filter(|&i| !sidebar::is_plain(s, i))?;
+        let t = sidebar::target(s, row);
         (!t.is_empty()).then(|| (t.clone(), nav::Target::Name(t)))
     });
-    register_folder_drop(app, (*app).crumbs, |app, pt| unsafe {
+    register_folder_drop(app, (*app).crumbs, None, Some(breadcrumb::drag_mark), |app, pt| unsafe {
         // The bar shows the destination while loading (as CN_CRUMB ignores clicks then).
         if cur(app).loading.is_some() {
             return None;
@@ -685,7 +900,7 @@ pub(crate) unsafe fn register_folder_drops(app: *mut App) {
         // Archive crumbs have no pidl: no drop.
         Some((c.parsing.clone(), nav::Target::Pidl(c.pidl.clone()?)))
     });
-    register_folder_drop(app, (*app).strip, |app, pt| unsafe {
+    register_folder_drop(app, (*app).strip, None, None, |app, pt| unsafe {
         let hit = tabs::tab_at_screen((*app).strip, pt.x, pt.y);
         tabs::drag_hover((*app).strip, hit);
         let src = (&(*app).tabs).get(hit?)?.source.as_ref()?;
@@ -695,7 +910,7 @@ pub(crate) unsafe fn register_folder_drops(app: *mut App) {
             _ => None,
         }
     });
-    register_folder_drop(app, (*app).home, |app, pt| unsafe {
+    register_folder_drop(app, (*app).home, Some(scroll_home), Some(home::drag_mark), |app, pt| unsafe {
         // The tile's parsing name, not Entry::abs (a child of the virtual Home folder).
         let key = home::tile_key_at_screen((*app).home, pt.x, pt.y)?;
         Some((key.clone(), nav::Target::Name(key)))
@@ -747,6 +962,24 @@ pub(crate) unsafe fn show_menu(app: *mut App, on_item: bool, at: Option<POINT>) 
     };
     let Some(mut menu) = menu else { return };
     let home = listing(app).is_some_and(nav::is_home);
+    // A folder's own tab and window: the sidebar's entries and functions; the shell's would start explorer.exe.
+    let opens = if on_item { folder_targets(app, &sel) } else { Vec::new() };
+    let (tab_entry, window_entry) = folder_entries(opens.len());
+    if tab_entry {
+        menu.add_after_open(OPEN_TAB, tr("side.open_tab"));
+    }
+    if window_entry {
+        menu.add_after_open(OPEN_WINDOW, tr("side.open_window"));
+    }
+    if on_item {
+        for verb in ["opennewtab", "opennewwindow", "opennewprocess"] {
+            menu.hide_verb(verb);
+        }
+    }
+    let location = if on_item { location_target(app, &sel, home) } else { None };
+    if location.is_some() {
+        menu.add_after_open(OPEN_LOCATION, tr("menu.list.open_location"));
+    }
     let folders = listing(app).is_some_and(|l| sel.iter().filter_map(|&i| l.items.get(i)).any(|i| i.is_folder()));
     // On Home a selection with a pinned folder offers Unpin; frequent folders offer Pin.
     let pinned = home
@@ -791,6 +1024,10 @@ pub(crate) unsafe fn show_menu(app: *mut App, on_item: bool, at: Option<POINT>) 
     if own.iter().any(|e| e.id == CMD_PIN as usize) {
         menu.hide_verb(if pinned { "unpinfromhome" } else { "pintohome" });
     }
+    // The bin's background menu holds Empty and Properties; Restore all items is ours, unless the shell lists one.
+    if !on_item && bin_has_items(app) && !menu.has_verb("undelete") {
+        own.push(Entry::new(CMD_RESTORE_ALL as usize, tr("menu.more.restore_all"), 0xE777));
+    }
     if !own.is_empty() {
         own.push(Entry::sep());
     }
@@ -809,6 +1046,21 @@ pub(crate) unsafe fn show_menu(app: *mut App, on_item: bool, at: Option<POINT>) 
     let picked = track_menu(app, menu, &own, pt);
     match picked {
         Ok(Picked::Rename) => begin_rename(app),
+        Ok(Picked::Own(OPEN_LOCATION)) => {
+            if let Some(path) = location {
+                open_location(app, &path);
+            }
+        }
+        Ok(Picked::Own(OPEN_TAB)) => {
+            for p in opens.into_iter().take(MAX_TABS) {
+                nav::new_tab(app, nav::Target::Name(p), false, None);
+            }
+        }
+        Ok(Picked::Own(OPEN_WINDOW)) => {
+            if let [p] = &opens[..] {
+                instance::open_new_window(p);
+            }
+        }
         Ok(Picked::Own(_)) if home => {
             verb_on_selection(app, if pinned { "unpinfromhome" } else { "pintohome" }, false);
             panes::sidebar_changed(app);
@@ -866,6 +1118,98 @@ pub(crate) unsafe fn track_menu(app: *mut App, menu: ContextMenu, own: &[Entry],
 
 const HOME_RECENT: usize = 0x3001;
 const HOME_FREQUENT: usize = 0x3002;
+/// "Open file location", our entry in the shell's menu (an id of `ContextMenu::add_after_open`).
+const OPEN_LOCATION: usize = 0x3003;
+
+/// The Recycle Bin's own place.
+const RECYCLE_BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
+
+/// What "Restore all items" acts on: when the Recycle Bin is the folder shown, every item of it, the `shown` rows and
+/// those a filter holds back (`held`); elsewhere nothing.
+fn restore_all_items<'a>(folder: &str, shown: &'a [ShellItem], held: &'a [ShellItem]) -> Vec<&'a ShellItem> {
+    if folder.eq_ignore_ascii_case(RECYCLE_BIN) { shown.iter().chain(held).collect() } else { Vec::new() }
+}
+
+/// The Recycle Bin is open, loaded and not empty (what its background menu and More offer "Restore all items" for).
+pub(crate) unsafe fn bin_has_items(app: *mut App) -> bool {
+    cur(app).loading.is_none() && listing(app).is_some_and(|l| !restore_all_items(&l.folder.parsing_name, &l.items, &l.held).is_empty())
+}
+
+/// Restore all items: the shell's own `undelete` on every item of the open Recycle Bin, as Windows does it (no
+/// question first; deleting the files again undoes it). The change watch shows the emptied bin.
+pub(crate) unsafe fn restore_all(app: *mut App) {
+    let hwnd = (*app).hwnd;
+    // The menu holds its own references: the listing is let go before invoke_verb pumps messages (a reload may replace it).
+    let menu = if bin_has_items(app) { listing(app).and_then(|l| ContextMenu::for_items(&l.folder, &restore_all_items(&l.folder.parsing_name, &l.items, &l.held), hwnd).ok()) } else { None };
+    let done = menu.is_some_and(|m| m.invoke_verb(hwnd, "undelete", false).is_ok());
+    if done {
+        SetTimer(Some(hwnd), TIMER_REFRESH, 300, None);
+    } else {
+        let _ = MessageBeep(MB_OK);
+    }
+}
+
+/// "Open in new tab" and "Open in new window", our entries after the shell's Open on folders.
+const OPEN_TAB: usize = 0x3004;
+const OPEN_WINDOW: usize = 0x3005;
+/// Several folders open one tab each, at most this many, as Explorer does.
+const MAX_TABS: usize = 15;
+
+/// Which of the two entries a menu over `folders` selected folders (all the selection) shows: both for one folder, the
+/// tab alone for several (a window per folder would be a flood), none for nothing.
+fn folder_entries(folders: usize) -> (bool, bool) {
+    (folders > 0, folders == 1)
+}
+
+/// The parsing names of the selected `rows` when every one of them is a folder (a real one, a drive, a search result
+/// that is one); empty when any is not. shortcut: past 64 rows nothing is offered (each row is asked for its attributes
+/// on the UI thread); raise if a bigger selection of folders ever matters.
+unsafe fn folder_targets(app: *mut App, rows: &[usize]) -> Vec<String> {
+    if rows.len() > 64 {
+        return Vec::new();
+    }
+    let names: Option<Vec<String>> = match source(app) {
+        Some(Source::Shell(l)) => rows.iter().map(|&i| l.items.get(i).filter(|it| it.is_folder()).map(|it| it.parsing_name())).collect(),
+        Some(Source::Search(s)) => rows.iter().map(|&i| s.rows.get(i).filter(|r| r.is_folder).map(|r| r.item.parsing_name())).collect(),
+        _ => None,
+    };
+    openable_folders(names)
+}
+
+/// The folders `names` (None: not all folders) when every one opens in a tab: none is nameless or a Recycle Bin item
+/// (a deleted folder is restored, not browsed into a new tab).
+fn openable_folders(names: Option<Vec<String>>) -> Vec<String> {
+    names.filter(|n| n.iter().all(|p| !p.is_empty() && !rexplorer_core::menu::in_recycle_bin(p))).unwrap_or_default()
+}
+
+/// Whether the menu of `rows` offers "Open file location" for the item at `path`: one search result, or one file of
+/// Home's recent and favorite lists (`folder` says it is a folder; Home's folders open as they are). Not a shortcut: the
+/// shell's menu has an entry of that name for its target. Not a member of an archive (a folder above it is a file; only
+/// one with an extension is asked, so a plain or network path costs nothing): its folder would open inside the archive
+/// with nothing selected.
+fn offers_location(rows: usize, path: &str, folder: bool, home: bool) -> bool {
+    let parent = std::path::Path::new(path).parent().is_some_and(|p| !p.as_os_str().is_empty());
+    rows == 1 && ui::is_fs_path(path) && parent && !path.to_lowercase().ends_with(".lnk") && !(home && folder)
+        && !std::path::Path::new(path).ancestors().skip(1).any(|a| a.extension().is_some() && a.is_file())
+}
+
+/// The path "Open file location" would show in the menu of the selected `rows`.
+unsafe fn location_target(app: *mut App, rows: &[usize], home: bool) -> Option<String> {
+    let (path, folder) = match source(app)? {
+        Source::Search(s) => s.rows.get(*rows.first()?).map(|r| (r.item.parsing_name(), r.is_folder))?,
+        Source::Shell(l) if home => l.items.get(*rows.first()?).map(|i| (i.parsing_name(), i.is_folder()))?,
+        _ => return None,
+    };
+    offers_location(rows.len(), &path, folder, home).then_some(path)
+}
+
+/// Opens the folder that holds `path` in the active tab with the item selected and in view (what `--select` does in a
+/// new tab); Back returns to where the menu was opened.
+unsafe fn open_location(app: *mut App, path: &str) {
+    let Some(parent) = std::path::Path::new(path).parent().map(|p| p.to_string_lossy().into_owned()) else { return };
+    cur(app).select_after = vec![path.to_string()];
+    nav::go(app, nav::Target::Name(parent), nav::History::Push);
+}
 
 /// Home's background menu: the shell offers none, so it is all ours.
 unsafe fn home_menu(app: *mut App, pt: POINT) {
@@ -1028,12 +1372,23 @@ pub(crate) unsafe fn copy_as_path(app: *mut App) {
 
 /// Ctrl+Num+: every column of the details view to the width of its widest text, then the layout is saved.
 pub(crate) unsafe fn fit_columns(app: *mut App) {
+    fit(app, None);
+}
+
+/// The header menu's "Size column to fit": the column at header position `pos` alone.
+pub(crate) unsafe fn fit_column(app: *mut App, pos: Option<usize>) {
+    if pos.is_some() {
+        fit(app, pos);
+    }
+}
+
+unsafe fn fit(app: *mut App, only: Option<usize>) {
     if (*app).views.view != views::View::Details || !IsWindowVisible((*app).list).as_bool() {
         return;
     }
     let header = HWND(SendMessageW((*app).list, LVM_GETHEADER, None, None).0 as *mut c_void);
     let n = SendMessageW(header, HDM_GETITEMCOUNT, None, None).0.max(0) as usize;
-    for i in 0..n {
+    for i in (0..n).filter(|&i| only.is_none_or(|p| p == i)) {
         SendMessageW((*app).list, LVM_SETCOLUMNWIDTH, Some(WPARAM(i)), Some(LPARAM(LVSCW_AUTOSIZE as isize)));
     }
     SetTimer(Some((*app).hwnd), crate::TIMER_COLUMNS, 100, None);
@@ -1237,6 +1592,13 @@ pub(crate) unsafe fn invert_selection(app: *mut App) {
     let _ = InvalidateRect(Some(list), None, true);
 }
 
+/// More > Select all / Select none: every row of the list selected, or none.
+pub(crate) unsafe fn select_all(app: *mut App, on: bool) {
+    if !IsWindowVisible((*app).home).as_bool() {
+        set_item_state((*app).list, usize::MAX, LIST_VIEW_ITEM_STATE_FLAGS(if on { LVIS_SELECTED.0 } else { 0 }), LVIS_SELECTED);
+    }
+}
+
 /// Row `i` of the list when it can be renamed: shell items and search results.
 unsafe fn editable_item(app: *mut App, i: usize) -> Option<ShellItem> {
     match source(app) {
@@ -1425,7 +1787,8 @@ unsafe fn draw_item(app: *mut App, cd: &mut NMLVCUSTOMDRAW) -> u32 {
             let (list, t) = ((*app).list, &(*app).theme);
             let i = cd.nmcd.dwItemSpec;
             let state = SendMessageW(list, LVM_GETITEMSTATE, Some(WPARAM(i)), Some(LPARAM((LVIS_SELECTED.0 | LVIS_FOCUSED.0) as isize))).0 as u32;
-            let selected = state & LVIS_SELECTED.0 != 0;
+            // The folder a drag would drop into looks selected, as in Explorer (the hover is too faint in dark themes).
+            let selected = state & LVIS_SELECTED.0 != 0 || (*app).drop_row == Some(i);
             let hot = cd.nmcd.uItemState.0 & CDIS_HOT.0 != 0;
             // The keyboard focus is drawn here, since CDIS_FOCUS is stripped below. Contrast: a rectangle. Other
             // themes: an outline on a focused row that is not selected (Ctrl+arrows, Ctrl+Space), once the keyboard
@@ -1479,7 +1842,8 @@ unsafe fn draw_item(app: *mut App, cd: &mut NMLVCUSTOMDRAW) -> u32 {
             let t = &(*app).theme;
             let ink = if (*app).dim_row == Some(cd.nmcd.dwItemSpec) { t.secondary_text } else { t.text };
             // Only a contrast theme changes the selected row's text: normal themes skip the query per subitem.
-            let selected = t.contrast.is_some() && SendMessageW((*app).list, LVM_GETITEMSTATE, Some(WPARAM(cd.nmcd.dwItemSpec)), Some(LPARAM(LVIS_SELECTED.0 as isize))).0 != 0;
+            let selected = t.contrast.is_some()
+                && ((*app).drop_row == Some(cd.nmcd.dwItemSpec) || SendMessageW((*app).list, LVM_GETITEMSTATE, Some(WPARAM(cd.nmcd.dwItemSpec)), Some(LPARAM(LVIS_SELECTED.0 as isize))).0 != 0);
             cd.clrText = COLORREF(if selected { theme::on_selection(t, ink) } else { ink });
             cd.clrTextBk = COLORREF(CLR_NONE as u32);
             if cd.iSubItem > 0 {
@@ -1495,20 +1859,312 @@ unsafe fn draw_item(app: *mut App, cd: &mut NMLVCUSTOMDRAW) -> u32 {
 /// A date group's header band (rcText): its label in the theme's text colour over a thin rule. The system draws
 /// it for a light background whatever the theme.
 unsafe fn draw_group(app: *mut App, cd: &NMLVCUSTOMDRAW) -> u32 {
-    let Some((label, _)) = group_runs(app).get(cd.nmcd.dwItemSpec) else { return CDRF_DODEFAULT };
+    let id = cd.nmcd.dwItemSpec;
+    let Some((header, folded)) = listing(app).and_then(|l| Some((l.header(id)?, l.folded.contains(&l.groups.get(id)?.0)))) else { return CDRF_DODEFAULT };
     let (list, t, dc, r) = ((*app).list, &(*app).theme, cd.nmcd.hdc, cd.rcText);
     let dpi = GetDpiForWindow(list) as i32;
     let pad = 12 * dpi / 96;
+    // The chevron grows with the text it heads, and so does the zone a click folds it in (`chevron_hit`).
+    let tdpi = theme::text_dpi(dpi as u32) as i32;
+    let chevron = group_chevron(group_header_rect(list, id).map_or(r.left, |h| h.left), tdpi);
+    let icons = theme::icon_font(tdpi as u32, 12);
+    let old = SelectObject(dc, icons.into());
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, COLORREF(t.secondary_text));
+    let mut glyph = [crate::rtl::glyph(if folded { '\u{E76C}' } else { '\u{E70D}' }) as u16];
+    DrawTextW(dc, &mut glyph, &mut RECT { left: chevron.0, right: chevron.1, ..r }, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+    SelectObject(dc, old);
+    let _ = DeleteObject(icons.into());
     let font = SendMessageW(list, WM_GETFONT, None, None).0;
     let old = SelectObject(dc, windows::Win32::Graphics::Gdi::HGDIOBJ(font as *mut c_void));
-    SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, COLORREF(t.text));
-    crate::theme::draw_text(dc, label, &mut RECT { left: r.left + pad, ..r }, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    crate::theme::draw_text(dc, &header, &mut RECT { left: chevron.1 + pad / 2, ..r }, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
     SelectObject(dc, old);
     let b = CreateSolidBrush(COLORREF(t.border));
     FillRect(dc, &RECT { left: r.left + pad, top: r.bottom - dpi / 96, right: r.right - pad, bottom: r.bottom }, b);
     let _ = DeleteObject(b.into());
     CDRF_SKIPDEFAULT
+}
+
+// ---- header filters ----------------------------------------------------------------------------
+
+/// A filter's value menu: ids of the values from 1, then Clear.
+const FILTER_CLEAR: usize = 1000;
+
+/// What a click on a header must be to open the filter instead of sorting: the filter zone at its trailing edge,
+/// 20 px at 96 DPI, on a column at least 48 px wide. Returns the zone's (left, right) in the header's coordinates
+/// (a mirrored header counts them from the right, as its item rectangles do).
+fn filter_zone(item_left: i32, item_right: i32, dpi: i32) -> Option<(i32, i32)> {
+    (item_right - item_left >= 48 * dpi / 96).then(|| (item_right - 20 * dpi / 96, item_right))
+}
+
+/// Changes the active shell listing through `change` (its filters), then re-splits, sorts and groups it and puts the
+/// list back in step: groups off before the item count changes and on after it, the selection kept by item.
+pub(crate) unsafe fn refilter(app: *mut App, change: impl FnOnce(&mut nav::Listing)) {
+    let list = (*app).list;
+    set_groups(app, false);
+    let Some(Source::Shell(l)) = &mut cur(app).source else { return set_groups(app, true) };
+    // The count changes: no "everything is selected" shortcut (a row index may mean another item afterwards).
+    let carry = snapshot(list, usize::MAX, |i| l.items.get(i).map(|it| it.pidl.as_ptr() as usize));
+    change(l);
+    nav::apply_filters(l);
+    let n = l.items.len();
+    views::reset(app, n);
+    SendMessageW(list, LVM_SETITEMCOUNT, Some(WPARAM(n)), Some(LPARAM(LVSICF_NOSCROLL as isize)));
+    set_groups(app, true);
+    restore(list, &carry, l.items.iter().map(|it| it.pidl.as_ptr() as usize));
+    let _ = InvalidateRect(Some(list), None, true);
+    let header = HWND(SendMessageW(list, LVM_GETHEADER, None, None).0 as *mut c_void);
+    let _ = InvalidateRect(Some(header), None, false);
+    set_sort_arrow(app);
+    ui::update_status(app);
+    panes::schedule_preview(app);
+}
+
+/// Makes `labels` the group labels that pass in column `col` (none: the column is not filtered).
+pub(crate) unsafe fn set_filter(app: *mut App, col: u32, labels: Vec<String>) {
+    refilter(app, |l| {
+        l.filters.retain(|f| f.0 != col);
+        if !labels.is_empty() {
+            l.filters.push((col, labels));
+        }
+    });
+}
+
+/// Filter value `v` as its menu entry: past 60 characters its middle gives way to an ellipsis, so a long value cannot make
+/// the menu as wide as the screen (the value itself stays whole for the match); '&' doubled, as it would make an
+/// accelerator of the next letter.
+fn value_entry(v: &str) -> String {
+    const MAX: usize = 60;
+    let c: Vec<char> = v.chars().collect();
+    let shown = if c.len() > MAX { format!("{}\u{2026}{}", c[..MAX / 2].iter().collect::<String>(), c[c.len() - (MAX / 2 - 1)..].iter().collect::<String>()) } else { v.to_string() };
+    shown.replace('&', "&&")
+}
+
+/// `labels` with `value` taken out when it is in, else put in.
+fn toggled_label(labels: &[String], value: &str) -> Vec<String> {
+    if labels.iter().any(|l| l == value) { labels.iter().filter(|l| *l != value).cloned().collect() } else { labels.iter().cloned().chain([value.to_string()]).collect() }
+}
+
+/// The values of column `col`'s filter at screen point (x, y), the labels that pass checked: a pick checks or unchecks
+/// it and the menu opens again at once, until it is dismissed, so several can be picked; "Clear filter" ends it.
+pub(crate) unsafe fn filter_menu(app: *mut App, col: u32, x: i32, y: i32) {
+    if cur(app).loading.is_some() {
+        return;
+    }
+    let Some(folder) = listing(app).filter(|l| nav::filterable(l)).map(|l| l.folder.parsing_name.clone()) else { return };
+    loop {
+        // The menu pumps messages: a navigation that finished meanwhile shows another folder.
+        let Some(l) = listing(app).filter(|l| l.folder.parsing_name == folder) else { return };
+        let values = nav::filter_values(l, col);
+        let on: Vec<String> = l.filters.iter().find(|f| f.0 == col).map(|f| f.1.clone()).unwrap_or_default();
+        let mut entries: Vec<(usize, String)> = values.iter().enumerate().map(|(i, v)| (i + 1, value_entry(v))).collect();
+        let checked: Vec<usize> = values.iter().enumerate().filter(|(_, v)| on.contains(v)).map(|(i, _)| i + 1).collect();
+        // A filter whose items are all gone still has its "Clear filter".
+        if entries.is_empty() && on.is_empty() {
+            return;
+        }
+        if !on.is_empty() {
+            entries.extend([(0, String::new()), (FILTER_CLEAR, tr("menu.filter.clear").to_string())]);
+        }
+        let picked = ui::popup(app, &entries, &checked, x, y);
+        if picked == 0 || !listing(app).is_some_and(|l| l.folder.parsing_name == folder) {
+            return;
+        }
+        let labels = match values.get(picked.wrapping_sub(1)) {
+            Some(v) => toggled_label(&on, v),
+            None if picked == FILTER_CLEAR => Vec::new(),
+            None => return,
+        };
+        set_filter(app, col, labels);
+    }
+}
+
+/// The filter of header position `pos` at the header item's lower edge (a mirrored header's menu opens from its
+/// reading start).
+pub(crate) unsafe fn header_filter_menu(app: *mut App, header: HWND, pos: usize) {
+    let Some(col) = listing(app).and_then(|l| l.columns.get(pos)).map(|c| c.index) else { return };
+    let mut r = RECT::default();
+    SendMessageW(header, HDM_GETITEMRECT, Some(WPARAM(pos)), Some(LPARAM(&mut r as *mut _ as isize)));
+    // Both corners, as a mirrored header's client x runs the other way.
+    let mut p = [POINT { x: r.left, y: r.bottom }, POINT { x: r.right, y: r.bottom }];
+    windows::Win32::Graphics::Gdi::MapWindowPoints(Some(header), None, &mut p);
+    let below = RECT { left: p[0].x.min(p[1].x), right: p[0].x.max(p[1].x), top: p[0].y, bottom: p[0].y };
+    filter_menu(app, col, crate::rtl::menu_x(&below), below.bottom);
+}
+
+/// The Sort menu's "Filter by" pick for column `col`: at its header item when the header shows, else under the Sort
+/// button.
+pub(crate) unsafe fn filter_by(app: *mut App, pos: usize, fallback: (i32, i32)) {
+    let list = (*app).list;
+    let header = HWND(SendMessageW(list, LVM_GETHEADER, None, None).0 as *mut c_void);
+    let shown = (*app).views.view == views::View::Details && IsWindowVisible(header).as_bool() && SendMessageW(header, HDM_GETITEMCOUNT, None, None).0 as usize > pos;
+    if shown {
+        header_filter_menu(app, header, pos);
+    } else if let Some(col) = listing(app).and_then(|l| l.columns.get(pos)).map(|c| c.index) {
+        filter_menu(app, col, fallback.0, fallback.1);
+    }
+}
+
+/// The smoke checks' hooks on the list, window messages only: WM_APP+0x60 folds group `wparam` (toggling), answering 1
+/// when it is folded now, -1 when there is no such group; +0x61 answers what the list says of group `wparam` (bit 0
+/// folded) and the listing says (bit 1 folded); +0x62 where group `wparam`'s chevron is, as x | y << 16 in the list's
+/// client area (-1 for none). Any program of the user can send them, release builds too: they fold a group as its
+/// chevron does and read states, nothing more.
+unsafe fn group_hook(app: *mut App, msg: u32, wparam: WPARAM) -> LRESULT {
+    let list = (*app).list;
+    let id = wparam.0;
+    let folded = listing(app).and_then(|l| l.groups.get(id).map(|g| l.folded.contains(&g.0)));
+    match (msg - WM_APP, folded) {
+        (0x60, Some(was)) => {
+            set_folded(app, id, !was);
+            LRESULT(isize::from(!was))
+        }
+        (0x61, folded) => {
+            let list_says = SendMessageW(list, LVM_GETGROUPSTATE, Some(wparam), Some(LPARAM(LVGS_COLLAPSED.0 as isize))).0 as u32 & LVGS_COLLAPSED.0 != 0;
+            LRESULT(isize::from(list_says) | isize::from(folded == Some(true)) << 1)
+        }
+        (0x62, Some(_)) => group_header_rect(list, id).map_or(LRESULT(-1), |r| {
+            let z = chevron_zone(&r, theme::text_dpi(GetDpiForWindow(list)) as i32);
+            LRESULT(((z.left + z.right) / 2) as isize | (((z.top + z.bottom) / 2) as isize) << 16)
+        }),
+        _ => LRESULT(-1),
+    }
+}
+
+/// Group `id`'s header rectangle in the list's client coordinates.
+unsafe fn group_header_rect(list: HWND, id: usize) -> Option<RECT> {
+    let mut r = RECT { top: LVGGR_HEADER as i32, ..Default::default() };
+    (SendMessageW(list, LVM_GETGROUPRECT, Some(WPARAM(id)), Some(LPARAM(&mut r as *mut _ as isize))).0 != 0).then_some(r)
+}
+
+/// The x span of the chevron drawn in a group header that starts at `left`.
+fn group_chevron(left: i32, dpi: i32) -> (i32, i32) {
+    (left + 4 * dpi / 96, left + 22 * dpi / 96)
+}
+
+/// Where a click folds the group whose header is `r`: the chevron and a little around it.
+fn chevron_zone(r: &RECT, dpi: i32) -> RECT {
+    RECT { right: r.left + group_chevron(0, dpi).1 + 6 * dpi / 96, ..*r }
+}
+
+/// A click on a chevron is in progress: its button release is swallowed too.
+static FOLD_CLICK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The group whose chevron the client point `pt` is on.
+unsafe fn chevron_hit(app: *mut App, pt: POINT) -> Option<usize> {
+    let list = (*app).list;
+    let dpi = theme::text_dpi(GetDpiForWindow(list)) as i32;
+    let hit = |r: &RECT| (chevron_zone(r, dpi).left..chevron_zone(r, dpi).right).contains(&pt.x) && (r.top..r.bottom).contains(&pt.y);
+    (0..listing(app)?.groups.len()).find(|&id| group_header_rect(list, id).is_some_and(|r| hit(&r)))
+}
+
+/// The number of the group labelled `label` in `groups` (label, first row).
+fn group_named(groups: &[(String, usize)], label: &str) -> Option<usize> {
+    groups.iter().position(|g| g.0 == label)
+}
+
+/// The rows of group `id` of `groups` (label, first row) over `len` rows.
+pub(crate) fn group_span(groups: &[(String, usize)], len: usize, id: usize) -> std::ops::Range<usize> {
+    groups.get(id).map_or(0..0, |g| g.1..groups.get(id + 1).map_or(len, |n| n.1))
+}
+
+/// Set while `unselect_folded` deselects: each deselection notifies again.
+static UNSELECTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The one rule for folded groups and the selection, run after every selection change (a drag, Shift+click, Select
+/// all, Invert, a message): no row of a folded group stays selected, as the status bar, Delete, Copy and Properties
+/// all read the selection and nobody acts on rows they cannot see. Nothing to do when nothing is folded, so Select all
+/// stays one message there.
+unsafe fn unselect_folded(app: *mut App) {
+    let spans: Vec<std::ops::Range<usize>> = match listing(app) {
+        Some(l) if !l.folded.is_empty() => (0..l.groups.len()).filter(|&id| l.folded.contains(&l.groups[id].0)).map(|id| group_span(&l.groups, l.items.len(), id)).collect(),
+        _ => return,
+    };
+    if UNSELECTING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let list = (*app).list;
+    for rows in spans {
+        let mut i = rows.start as isize - 1;
+        loop {
+            i = SendMessageW(list, LVM_GETNEXTITEM, Some(WPARAM(i as usize)), Some(LPARAM(LVNI_SELECTED as isize))).0;
+            if i < 0 || i as usize >= rows.end {
+                break;
+            }
+            set_item_state(list, i as usize, LIST_VIEW_ITEM_STATE_FLAGS(0), LVIS_SELECTED);
+        }
+    }
+    UNSELECTING.store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The first row of the first group after `id` that is not folded.
+fn next_open_row(groups: &[(String, usize)], folded: &std::collections::HashSet<String>, id: usize) -> Option<usize> {
+    groups.iter().skip(id + 1).find(|g| !folded.contains(&g.0)).map(|g| g.1)
+}
+
+/// Folds or unfolds group `id` of the active listing: the list's state and the listing's own record of it. Folding takes
+/// the group's rows out of the selection (rows nobody can see must not be acted on) and moves the focus off them.
+pub(crate) unsafe fn set_folded(app: *mut App, id: usize, fold: bool) {
+    let Some(Source::Shell(l)) = &mut cur(app).source else { return };
+    let Some((label, _)) = l.groups.get(id) else { return };
+    if fold { l.folded.insert(label.clone()) } else { l.folded.remove(label) };
+    let rows = group_span(&l.groups, l.items.len(), id);
+    let next = next_open_row(&l.groups, &l.folded, id);
+    let list = (*app).list;
+    if fold {
+        unselect_folded(app);
+        let focus = SendMessageW(list, LVM_GETNEXTITEM, Some(WPARAM(usize::MAX)), Some(LPARAM(LVNI_FOCUSED as isize))).0;
+        if let Some(f) = usize::try_from(focus).ok().filter(|f| rows.contains(f)) {
+            match next {
+                Some(n) => set_item_state(list, n, LVIS_FOCUSED, LVIS_FOCUSED),
+                None => set_item_state(list, f, LIST_VIEW_ITEM_STATE_FLAGS(0), LVIS_FOCUSED),
+            }
+        }
+    }
+    let g = LVGROUP {
+        cbSize: size_of::<LVGROUP>() as u32,
+        mask: LVGF_STATE,
+        state: LIST_VIEW_GROUP_STATE_FLAGS(if fold { LVGS_COLLAPSED.0 } else { 0 }),
+        stateMask: LVGS_COLLAPSED,
+        ..Default::default()
+    };
+    SendMessageW(list, LVM_SETGROUPINFO, Some(WPARAM(id)), Some(LPARAM(&g as *const _ as isize)));
+    ui::update_status(app);
+}
+
+/// Folds or unfolds every group of the active listing (the Sort menu's entries).
+pub(crate) unsafe fn fold_all(app: *mut App, fold: bool) {
+    for id in 0..listing(app).map_or(0, |l| l.groups.len()) {
+        set_folded(app, id, fold);
+    }
+}
+
+/// The group whose header band holds the list's client point `pt`.
+unsafe fn group_at(app: *mut App, pt: POINT) -> Option<usize> {
+    let list = (*app).list;
+    (0..listing(app)?.groups.len()).find(|&id| group_header_rect(list, id).is_some_and(|r| (r.left..r.right).contains(&pt.x) && (r.top..r.bottom).contains(&pt.y)))
+}
+
+/// The menu of a right click on group `id`'s header, at the screen point `at`.
+unsafe fn group_menu(app: *mut App, id: usize, at: POINT) {
+    let Some(label) = listing(app).and_then(|l| l.groups.get(id)).map(|g| g.0.clone()) else { return };
+    let folded = listing(app).is_some_and(|l| l.folded.contains(&label));
+    let entries = [
+        (1, tr(if folded { "menu.group.expand" } else { "menu.group.collapse" }).to_string()),
+        (0, String::new()),
+        (2, tr("menu.sort.collapse_all").to_string()),
+        (3, tr("menu.sort.expand_all").to_string()),
+    ];
+    let picked = ui::popup(app, &entries, &[], at.x, at.y);
+    // The menu pumps messages: a reload meanwhile may have renumbered the groups, so the label finds the group again.
+    let Some(id) = listing(app).and_then(|l| group_named(&l.groups, &label)) else { return };
+    match picked {
+        1 => set_folded(app, id, !folded),
+        2 => fold_all(app, true),
+        3 => fold_all(app, false),
+        _ => {}
+    }
 }
 
 /// The list's own timer that restores full-row select during a marquee (an id the ListView's own timers do not use).
@@ -1533,7 +2189,25 @@ unsafe fn set_header_hot(hwnd: HWND, slot: usize) {
     }
 }
 
-pub(crate) unsafe extern "system" fn header_subclass(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, _data: usize) -> LRESULT {
+/// The header position whose filter zone the client point in `lparam` is in, where a click opens the filter instead of
+/// sorting; None off a filterable shell listing, on a divider (resizing wins) or in a column too narrow for the zone.
+unsafe fn filter_zone_at(app: *mut App, header: HWND, lparam: LPARAM) -> Option<usize> {
+    use windows::Win32::UI::Controls::{HDHITTESTINFO, HDM_HITTEST, HHT_ONDIVIDER, HHT_ONDIVOPEN, HHT_ONHEADER};
+    let l = listing(app).filter(|l| nav::filterable(l) && cur(app).loading.is_none())?;
+    let pt = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
+    let mut ht = HDHITTESTINFO { pt, ..Default::default() };
+    SendMessageW(header, HDM_HITTEST, None, Some(LPARAM(&mut ht as *mut _ as isize)));
+    if ht.flags.0 & HHT_ONHEADER.0 == 0 || ht.flags.0 & (HHT_ONDIVIDER.0 | HHT_ONDIVOPEN.0) != 0 {
+        return None;
+    }
+    let pos = usize::try_from(ht.iItem).ok().filter(|&p| p < l.columns.len())?;
+    let mut r = RECT::default();
+    SendMessageW(header, HDM_GETITEMRECT, Some(WPARAM(pos)), Some(LPARAM(&mut r as *mut _ as isize)));
+    let (from, to) = filter_zone(r.left, r.right, GetDpiForWindow(header) as i32)?;
+    (from..to).contains(&pt.x).then_some(pos)
+}
+
+pub(crate) unsafe extern "system" fn header_subclass(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, data: usize) -> LRESULT {
     use windows::Win32::UI::Controls::{HDHITTESTINFO, HDM_HITTEST, WM_MOUSELEAVE};
     use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
     use windows::Win32::UI::WindowsAndMessaging::RemovePropW;
@@ -1546,6 +2220,12 @@ pub(crate) unsafe extern "system" fn header_subclass(hwnd: HWND, msg: u32, wpara
             let _ = TrackMouseEvent(&mut tme);
         }
         WM_MOUSELEAVE => set_header_hot(hwnd, 0),
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            if let Some(pos) = filter_zone_at(data as *mut App, hwnd, lparam) {
+                header_filter_menu(data as *mut App, hwnd, pos);
+                return LRESULT(0);
+            }
+        }
         WM_NCDESTROY => {
             let _ = RemovePropW(hwnd, HEADER_HOT);
         }
@@ -1561,13 +2241,29 @@ pub(crate) unsafe extern "system" fn header_subclass(hwnd: HWND, msg: u32, wpara
     r
 }
 
+thread_local! {
+    /// The list is handling the user's own click or key (its modal drag-select loop included).
+    static USER_INPUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Puts `USER_INPUT` back as it was when dropped, whichever way the subclass returns.
+struct UserInput(bool);
+
+impl Drop for UserInput {
+    fn drop(&mut self) {
+        USER_INPUT.set(self.0);
+    }
+}
+
 /// Middle-click support (the ListView ignores the middle button), the flat header and the card's rounded corners.
 pub(crate) unsafe extern "system" fn subclass(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, data: usize) -> LRESULT {
+    let input = (WM_KEYFIRST..=WM_KEYLAST).contains(&msg) || ((WM_MOUSEFIRST..=WM_MOUSELAST).contains(&msg) && msg != WM_MOUSEMOVE);
+    let _user = input.then(|| UserInput(USER_INPUT.replace(true)));
     // Only the header's custom draw; the label tooltip sends NM_CUSTOMDRAW too.
     if msg == WM_NOTIFY && (*(lparam.0 as *const NMHDR)).code == NM_CUSTOMDRAW
         && (*(lparam.0 as *const NMHDR)).hwndFrom.0 == SendMessageW(hwnd, LVM_GETHEADER, None, None).0 as *mut _
     {
-        return LRESULT(draw_header(&(*(data as *mut App)).theme, &*(lparam.0 as *const NMCUSTOMDRAW)) as isize);
+        return LRESULT(draw_header(data as *mut App, &*(lparam.0 as *const NMCUSTOMDRAW)) as isize);
     }
     // The user finished resizing or dragging a column: read the header a moment later, once it has applied the change.
     if msg == WM_NOTIFY {
@@ -1575,6 +2271,16 @@ pub(crate) unsafe extern "system" fn subclass(hwnd: HWND, msg: u32, wparam: WPAR
         if matches!(nm.code, HDN_ENDTRACKW | HDN_ENDDRAG | HDN_DIVIDERDBLCLICKW) && nm.hwndFrom.0 as usize == SendMessageW(hwnd, LVM_GETHEADER, None, None).0 as usize {
             SetTimer(Some((*(data as *mut App)).hwnd), crate::TIMER_COLUMNS, 100, None);
         }
+    }
+    if (WM_APP + 0x60..=WM_APP + 0x62).contains(&msg) {
+        return group_hook(data as *mut App, msg, wparam);
+    }
+    if msg == WM_APP + 0x63 {
+        return drop_hook(data as *mut App, wparam, lparam);
+    }
+    // The marked row moves away from the pointer; the next DragOver marks the one under it.
+    if matches!(msg, WM_VSCROLL | WM_HSCROLL | WM_MOUSEWHEEL | WM_MOUSEHWHEEL | LVM_SCROLL) {
+        set_drop_row(data as *mut App, None);
     }
     if msg == WM_MBUTTONUP {
         let mut ht = LVHITTESTINFO { pt: POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 }, ..Default::default() };
@@ -1607,6 +2313,42 @@ pub(crate) unsafe extern "system" fn subclass(hwnd: HWND, msg: u32, wparam: WPAR
     if msg == WM_TIMER && wparam.0 == MARQUEE_TIMER {
         let _ = KillTimer(Some(hwnd), MARQUEE_TIMER);
         SendMessageW(hwnd, LVM_SETEXTENDEDLISTVIEWSTYLE, Some(WPARAM(full)), Some(LPARAM(full as isize)));
+        return LRESULT(0);
+    }
+    // A click on a group header's chevron folds the group; nothing else of the header is a button (the list's own
+    // hit test finds no group header on this list, measured).
+    if msg == WM_LBUTTONDOWN {
+        FOLD_CLICK.store(false, std::sync::atomic::Ordering::Relaxed); // a release that never came
+    }
+    // A double click anywhere on the header band folds or unfolds the group too, through the listing: comctl32 would fold
+    // it on its own, unknown to the listing. On the chevron the press before it already folded: the pair ends where two
+    // clicks would, as in Explorer.
+    let pt = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
+    let fold_at = match msg {
+        WM_LBUTTONDOWN => chevron_hit(app, pt),
+        WM_LBUTTONDBLCLK => group_at(app, pt),
+        _ => None,
+    };
+    if let Some(id) = fold_at {
+        let was = listing(app).and_then(|l| l.groups.get(id).map(|g| l.folded.contains(&g.0)));
+        set_folded(app, id, was == Some(false));
+        FOLD_CLICK.store(true, std::sync::atomic::Ordering::Relaxed);
+        return LRESULT(0);
+    }
+    // A right click on a group's header band (not only its chevron) has its own menu; the list sends no NM_RCLICK there,
+    // so it would open nothing, or the folder's menu. Every other empty spot keeps the folder's menu.
+    if matches!(msg, WM_RBUTTONDOWN | WM_RBUTTONUP) {
+        let mut pt = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
+        if let Some(id) = group_at(app, pt) {
+            if msg == WM_RBUTTONUP {
+                let _ = ClientToScreen(hwnd, &mut pt);
+                group_menu(app, id, pt);
+            }
+            return LRESULT(0);
+        }
+    }
+    // The button's release is ours too: the list would take it for a click on the header and select its group.
+    if msg == WM_LBUTTONUP && FOLD_CLICK.swap(false, std::sync::atomic::Ordering::Relaxed) {
         return LRESULT(0);
     }
     if msg == WM_LBUTTONDOWN && (*app).views.view == views::View::Details {
@@ -1656,8 +2398,8 @@ pub(crate) unsafe extern "system" fn subclass(hwnd: HWND, msg: u32, wparam: WPAR
         crate::panes::stop_hover(app);
     }
     let r = DefSubclassProc(hwnd, msg, wparam, lparam);
-    if msg == WM_SIZE && (*app).views.view == views::View::Content {
-        views::set_tile_info(app); // the tile is as wide as the list
+    if msg == WM_SIZE && views::tile_follows_width(app) {
+        views::set_tile_info(app); // the tile is as wide as the list, or at most as wide
     }
     theme::card_message(hwnd, msg, (*(data as *mut App)).theme.background);
     r
@@ -1665,7 +2407,8 @@ pub(crate) unsafe extern "system" fn subclass(hwnd: HWND, msg: u32, wparam: WPAR
 
 /// A flat header in both themes (the DarkMode header themes are ignored on this Windows build): surface fill,
 /// secondary-text labels, no dividers or bottom line; a hovered column gets a rounded hover fill.
-unsafe fn draw_header(t: &Theme, nm: &NMCUSTOMDRAW) -> u32 {
+unsafe fn draw_header(app: *mut App, nm: &NMCUSTOMDRAW) -> u32 {
+    let t = &(*app).theme;
     let fill = |r: &RECT, c: u32| {
         let b = CreateSolidBrush(COLORREF(c));
         FillRect(nm.hdc, r, b);
@@ -1681,8 +2424,8 @@ unsafe fn draw_header(t: &Theme, nm: &NMCUSTOMDRAW) -> u32 {
         CDDS_ITEMPREPAINT => {
             let r = nm.rc;
             fill(&r, t.surface);
-            let hot = windows::Win32::UI::WindowsAndMessaging::GetPropW(header, HEADER_HOT).0 as usize == nm.dwItemSpec + 1;
-            if hot || nm.uItemState.0 & CDIS_HOT.0 != 0 {
+            let hot = windows::Win32::UI::WindowsAndMessaging::GetPropW(header, HEADER_HOT).0 as usize == nm.dwItemSpec + 1 || nm.uItemState.0 & CDIS_HOT.0 != 0;
+            if hot {
                 let m = 4 * dpi / 96;
                 let hr = RECT { left: r.left + m, top: r.top + m, right: r.right - m, bottom: r.bottom - m };
                 theme::fill_round(nm.hdc, &hr, theme::hover(t), 6 * dpi / 96);
@@ -1695,7 +2438,14 @@ unsafe fn draw_header(t: &Theme, nm: &NMCUSTOMDRAW) -> u32 {
             SetBkMode(nm.hdc, TRANSPARENT);
             SetTextColor(nm.hdc, COLORREF(t.secondary_text));
             let p = 8 * dpi / 96;
-            let mut tr = RECT { left: r.left + p, right: r.right - p, ..r };
+            // The filter's glyph at the trailing edge: always on a filtered column, on a hovered one where a click
+            // would open the filter (`filter_zone`).
+            let filter_glyph = listing(app).filter(|l| nav::filterable(l)).and_then(|l| {
+                let filtered = l.columns.get(nm.dwItemSpec).is_some_and(|c| l.filters.iter().any(|f| f.0 == c.index));
+                if filtered { Some('\u{E71C}') } else { (hot && filter_zone(r.left, r.right, dpi).is_some()).then_some('\u{E70D}') }
+            });
+            let room = if filter_glyph.is_some() { 20 * dpi / 96 } else { 0 };
+            let mut tr = RECT { left: r.left + p, right: (r.right - p - room).max(r.left + p), ..r };
             let align = if hi.fmt.0 & HDF_RIGHT.0 != 0 { DT_RIGHT } else { Default::default() };
             DrawTextW(nm.hdc, &mut buf[..len], &mut tr, crate::rtl::text(DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | align));
             if hi.fmt.0 & (HDF_SORTUP.0 | HDF_SORTDOWN.0) != 0 {
@@ -1704,6 +2454,14 @@ unsafe fn draw_header(t: &Theme, nm: &NMCUSTOMDRAW) -> u32 {
                 let old = SelectObject(nm.hdc, font.into());
                 let mut gr = RECT { left: r.left, right: r.right, top: r.top, bottom: r.top + 12 * dpi / 96 };
                 DrawTextW(nm.hdc, &mut glyph, &mut gr, DT_SINGLELINE | DT_CENTER | DT_NOPREFIX);
+                SelectObject(nm.hdc, old);
+                let _ = DeleteObject(font.into());
+            }
+            if let Some(g) = filter_glyph {
+                let font = theme::icon_font(dpi as u32, 10);
+                let old = SelectObject(nm.hdc, font.into());
+                let zone = RECT { left: (r.right - 20 * dpi / 96).max(r.left), ..r };
+                DrawTextW(nm.hdc, &mut [g as u16], &mut RECT { right: zone.right - 2 * dpi / 96, ..zone }, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
                 SelectObject(nm.hdc, old);
                 let _ = DeleteObject(font.into());
             }
@@ -1781,6 +2539,110 @@ mod tests {
     use super::*;
 
     #[test]
+    fn folding_a_group_moves_the_focus_to_the_next_open_one() {
+        let groups: Vec<(String, usize)> = [("A", 0), ("B", 3), ("C", 5), ("D", 9)].iter().map(|&(l, r)| (l.to_string(), r)).collect();
+        let folded = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<std::collections::HashSet<String>>();
+        assert_eq!([group_span(&groups, 12, 0), group_span(&groups, 12, 3), group_span(&groups, 12, 4)], [0..3, 9..12, 0..0]);
+        assert_eq!(next_open_row(&groups, &folded(&["A"]), 0), Some(3));
+        assert_eq!(next_open_row(&groups, &folded(&["A", "B"]), 0), Some(5), "a folded group is skipped");
+        assert_eq!(next_open_row(&groups, &folded(&["A", "B", "C", "D"]), 0), None);
+        assert_eq!(next_open_row(&groups, &folded(&[]), 3), None, "none after the last");
+        // A reload while the group's menu was open put a new group first: the menu's pick finds its group by label.
+        let reloaded = [("New".to_string(), 0), ("A".to_string(), 1), ("B".to_string(), 4)];
+        assert_eq!(group_named(&reloaded, "A"), Some(1));
+        assert_eq!(group_named(&reloaded, "Gone"), None);
+    }
+
+    #[test]
+    fn open_file_location_is_for_one_file_that_is_not_a_shortcut() {
+        assert!(offers_location(1, r"C:\docs\a.txt", false, false), "a search result");
+        assert!(offers_location(1, r"C:\docs\sub", true, false), "a folder found by a search");
+        assert!(offers_location(1, r"\\srv\share\a.txt", false, true), "a recent file");
+        assert!(!offers_location(2, r"C:\docs\a.txt", false, false), "several items");
+        assert!(!offers_location(1, r"C:\docs\a.LNK", false, false), "the shell has its own entry for a shortcut");
+        assert!(!offers_location(1, r"C:\docs\sub", true, true), "a folder of Home opens as it is");
+        assert!(!offers_location(1, "C:\\", false, false), "no parent");
+        assert!(!offers_location(1, "::{645FF040-5081-101B-9F08-00AA002F954E}", false, true), "not a file system item");
+        let rar = std::env::temp_dir().join(format!("rexplorer-location-{}.rar", std::process::id()));
+        std::fs::write(&rar, b"x").unwrap();
+        let inside = format!("{}\\inner\\a.txt", rar.display());
+        assert!(!offers_location(1, &inside, false, false), "a member of an archive found by a search");
+        assert!(offers_location(1, &rar.display().to_string(), false, false), "the archive itself");
+        let _ = std::fs::remove_file(&rar);
+    }
+
+    #[test]
+    fn restore_all_takes_every_item_of_the_bin_with_those_a_filter_holds_back() {
+        let _com = ComInit::mta();
+        let dir = std::env::temp_dir().join(format!("rexplorer-restore-all-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["a.txt", "b.md", "c.md"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let items = ShellFolder::parse(&dir.display().to_string()).unwrap().enumerate().unwrap();
+        let (shown, held) = items.split_at(1);
+        assert_eq!(restore_all_items(RECYCLE_BIN, shown, held).len(), 3, "a filter on: the held items too");
+        assert_eq!(restore_all_items(&RECYCLE_BIN.to_lowercase(), &[], held).len(), 2, "every row filtered out: still offered");
+        assert!(restore_all_items(RECYCLE_BIN, &[], &[]).is_empty(), "an empty bin");
+        assert!(restore_all_items("C:/Users/u/Documents", shown, held).is_empty(), "another folder");
+        assert!(restore_all_items("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", shown, held).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_tip_finds_type_size_and_date_by_property_in_a_zip_too() {
+        let _com = ComInit::sta();
+        let dir = std::env::temp_dir().join(format!("rexplorer-tip-columns-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // An empty .zip: the end-of-central-directory record alone.
+        let zip = dir.join("e.zip");
+        std::fs::write(&zip, [b"PK\x05\x06".as_slice(), &[0u8; 18]].concat()).unwrap();
+        let fs = tip_columns(&ShellFolder::parse(&dir.display().to_string()).unwrap());
+        let zipped = tip_columns(&ShellFolder::parse(&zip.display().to_string()).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(fs, [Some(2), Some(1), Some(3)], "a file system folder: Type, Size, Date modified");
+        // Windows 11's ZIP folder: 1 Type, 2 Compressed size, 3 Password protected, 5 Size, 7 Date modified (measured).
+        assert!(zipped.iter().all(Option::is_some) && zipped[1] != Some(2) && zipped[2] != Some(3), "{zipped:?}");
+    }
+
+    #[test]
+    fn a_long_filter_value_is_cut_in_the_middle_of_its_menu_entry() {
+        assert_eq!(value_entry("Text Document"), "Text Document");
+        assert_eq!(value_entry("R&D"), "R&&D");
+        let long = format!("{}{}", "a".repeat(150), "z".repeat(149));
+        let e = value_entry(&long);
+        assert_eq!(e.chars().count(), 60, "{e}");
+        assert!(e.starts_with("aaa") && e.ends_with("zzz") && e.contains('\u{2026}'));
+        assert_eq!(value_entry(&"é".repeat(60)), "é".repeat(60), "60 characters fit, whatever their bytes");
+    }
+
+    #[test]
+    fn a_folder_in_the_recycle_bin_offers_no_tab_or_window() {
+        let v = |n: &[&str]| Some(n.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(openable_folders(v(&[r"C:\a", r"C:\b"])).len(), 2);
+        assert!(openable_folders(v(&[r"C:\$Recycle.Bin\S-1-5-21-1-2-3-1001\$RAB12CD"])).is_empty());
+        assert!(openable_folders(v(&[r"C:\a", r"D:\$RECYCLE.BIN\S-1-5-21-1-2-3-1001\$R1"])).is_empty(), "one bin item in the selection");
+        assert!(openable_folders(v(&[""])).is_empty() && openable_folders(None).is_empty());
+    }
+
+    #[test]
+    fn a_folders_menu_offers_a_tab_and_for_one_folder_a_window() {
+        assert_eq!(folder_entries(0), (false, false), "a file, or a mix, or nothing");
+        assert_eq!(folder_entries(1), (true, true));
+        assert_eq!(folder_entries(2), (true, false));
+        assert_eq!(folder_entries(40), (true, false));
+        assert_eq!(MAX_TABS, 15, "Explorer's limit");
+    }
+
+    #[test]
+    fn a_tip_has_the_name_only_when_cut_off_then_one_titled_line_per_value() {
+        let fields = [("Type".to_string(), "Text Document".to_string()), ("Size".to_string(), String::new()), ("Date modified".to_string(), "1/2/2026".to_string())];
+        assert_eq!(tip_text(None, &fields), "Type: Text Document\nDate modified: 1/2/2026");
+        assert_eq!(tip_text(Some("a long name.txt"), &fields), "a long name.txt\nType: Text Document\nDate modified: 1/2/2026");
+        assert_eq!(tip_text(None, &[]), "", "an invalid row has no tip");
+    }
+
+    #[test]
     fn a_rename_commit_follows_the_item_not_the_row() {
         let rows = |names: &'static [&'static str]| move |i: usize| names.get(i).map(|s| s.to_string());
         assert_eq!(edit_row(r"C:\b\x.txt", 1, 3, rows(&[r"C:\b\a", r"C:\b\x.txt", r"C:\b\z"])), Some(1));
@@ -1852,6 +2714,38 @@ mod tests {
         assert!(!extracted_for_transfer(r"c:\users\u\appdata\local\temp\temp_\a.txt", t));
         assert!(!extracted_for_transfer(r"d:\data\temp1_a.zip\a.txt", t), "outside %TEMP%");
         assert!(!extracted_for_transfer(r"c:\users\u\appdata\local\tempx\temp1_a.zip\a.txt", r"c:\users\u\appdata\local\temp"));
+    }
+
+    #[test]
+    fn the_filter_zone_is_the_last_20_px_of_a_column_of_48_or_more() {
+        assert_eq!(filter_zone(100, 300, 96), Some((280, 300)));
+        assert_eq!(filter_zone(100, 148, 96), Some((128, 148)), "48 px is wide enough");
+        assert_eq!(filter_zone(100, 147, 96), None, "47 is not");
+        // At 150 % the zone and the least width scale.
+        assert_eq!(filter_zone(0, 200, 144), Some((170, 200)));
+        assert_eq!(filter_zone(0, 71, 144), None);
+        // A mirrored header counts its x from the right: its item rectangles are plain left-to-right ranges of that
+        // axis, and the zone is at the end of the range all the same.
+        assert_eq!(filter_zone(0, 120, 96), Some((100, 120)));
+    }
+
+    #[test]
+    fn a_chevron_click_zone_spans_the_header_height() {
+        let r = RECT { left: 0, top: 40, right: 725, bottom: 66 };
+        let z = chevron_zone(&r, 96);
+        assert_eq!((z.top, z.bottom, z.left), (40, 66, 0));
+        let (from, to) = group_chevron(0, 96);
+        assert!(z.right > to && from > 0, "the zone holds the chevron: {from}..{to} in {}", z.right);
+        assert!(chevron_zone(&r, 192).right > 2 * to - 2);
+    }
+
+    #[test]
+    fn a_filter_value_toggles_in_the_labels() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(toggled_label(&[], "A"), ["A"]);
+        assert_eq!(toggled_label(&s(&["A"]), "B"), ["A", "B"]);
+        assert_eq!(toggled_label(&s(&["A", "B"]), "A"), ["B"]);
+        assert!(toggled_label(&s(&["A"]), "A").is_empty(), "the last one off: no filter");
     }
 
     #[test]

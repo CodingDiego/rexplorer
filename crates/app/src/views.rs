@@ -148,14 +148,29 @@ pub(crate) unsafe fn set_tile_info(app: *mut App) {
         cLines: tile_columns(view, usize::MAX).len() as i32,
         ..Default::default()
     };
-    if view == View::Content {
+    if tile_follows_width(app) {
         let dpi = GetDpiForWindow(a.hwnd);
         let mut rc = RECT::default();
         let _ = GetClientRect(a.list, &mut rc);
+        let width = content_width(rc.right, GetSystemMetricsForDpi(SM_CXVSCROLL, dpi), dpi as i32);
         info.dwFlags = LVTVIF_FIXEDWIDTH;
-        info.sizeTile.cx = content_width(rc.right, GetSystemMetricsForDpi(SM_CXVSCROLL, dpi), dpi as i32);
+        // Tiles: as wide as at 100 % for this text size, but never wider than the list.
+        info.sizeTile.cx = if view == View::Content { width } else { width.min(TILE_WIDTH * theme::text_dpi(dpi) as i32 / 96) };
     }
     SendMessageW(a.list, LVM_SETTILEVIEWINFO, None, Some(LPARAM(&info as *const _ as isize)));
+}
+
+/// A Tiles tile at a larger text size, 96 DPI: comctl32's own width (LVTVIF_AUTOSIZE) follows the longest text and
+/// may be wider than the list, so above 100 % the tile has this width, cut to the list's.
+const TILE_WIDTH: i32 = 280;
+
+/// The tile width is set from the list's width (Content always, Tiles above 100 % text size): again when it resizes.
+pub(crate) unsafe fn tile_follows_width(app: *mut App) -> bool {
+    match (*app).views.view {
+        View::Content => true,
+        View::Tiles => theme::text_scale() > 100,
+        _ => false,
+    }
 }
 
 /// (whole notches, remainder) after adding a wheel delta; 120 is one notch, high-resolution wheels send less.
@@ -240,8 +255,18 @@ impl Views {
     }
 }
 
-/// Details row height in 96-DPI pixels.
-const ROW: i32 = 28;
+/// Details row height in 96-DPI pixels, by density (Explorer's "Decrease space between items").
+pub(crate) const fn row_height(compact: bool) -> i32 {
+    if compact { 22 } else { 28 }
+}
+
+/// The profile's `compact_view`, for the list's row images and the sidebar's rows (see `folder_options::sync`).
+pub(crate) static COMPACT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The row height now in force.
+pub(crate) fn row() -> i32 {
+    row_height(COMPACT.load(std::sync::atomic::Ordering::Relaxed))
+}
 /// Small icon size in 96-DPI pixels.
 const SMALL: i32 = 16;
 /// What the list adds to its image height for a row, in pixels.
@@ -265,7 +290,7 @@ pub(crate) unsafe fn rebuild_tall(app: *mut App) {
     // size.
     let dpi = GetDpiForWindow(a.hwnd);
     let w = SMALL * dpi as i32 / 96;
-    let tall = ImageList_Create(w, (ROW * theme::text_dpi(dpi) as i32 / 96 - ROW_PAD).max(w), ILC_COLOR32, 64, 64);
+    let tall = ImageList_Create(w, (row() * theme::text_dpi(dpi) as i32 / 96 - ROW_PAD).max(w), ILC_COLOR32, 64, 64);
     let old = std::mem::replace(&mut a.views.tall, tall);
     a.views.tall_index.clear();
     SendMessageW(a.list, LVM_SETIMAGELIST, Some(WPARAM(LVSIL_SMALL as usize)), Some(LPARAM(tall.0)));
@@ -569,10 +594,21 @@ pub(crate) unsafe fn apply(app: *mut App) {
     let count = nav::source(app).map_or(0, |s| s.len());
     reset(app, count);
     let _ = InvalidateRect(Some(list), None, true);
+    ui::sync_view_buttons(app);
 }
 
 /// A new listing (navigation, refresh, tab switch) or a new view: every item goes back to the placeholder.
 pub(crate) unsafe fn reset(app: *mut App, count: usize) {
+    use windows::Win32::UI::Controls::{LVM_GETTOOLTIPS, TTM_POP};
+    // Every caller replaces or reorders the rows (navigation, sort, filter, refresh): a tip showing is put away, and
+    // the one the list keeps for its last row is replaced (`list::forget_tip`).
+    let tips = HWND(SendMessageW((*app).list, LVM_GETTOOLTIPS, None, None).0 as *mut c_void);
+    if !tips.is_invalid() {
+        SendMessageW(tips, TTM_POP, None, None);
+    }
+    crate::list::forget_tip(app);
+    // The rows a drag marked are other items now; the next DragOver marks the one under the pointer.
+    (*app).drop_row = None;
     let v = &mut (*app).views;
     v.token = (v.token + 1) & 0x7FFF_FFFF;
     v.member_bytes = 0;
@@ -683,6 +719,13 @@ fn is_key_of(key: &str, parsing: &str) -> bool {
     key.splitn(3, ':').nth(2).is_some_and(|p| p.eq_ignore_ascii_case(parsing))
 }
 
+/// "Never thumbnails" changed: the cached thumbnails (or icons) of every view are not what is asked for now.
+pub(crate) unsafe fn forget_all(app: *mut App) {
+    (*app).views.cache.forget(|_| true);
+    let n = (*app).views.slots.len();
+    reset(app, n);
+}
+
 /// WM_SHELL_CHANGE: the cached images of the notified items go (an edited picture), so their reload renders them again.
 pub(crate) unsafe fn forget_changed(app: *mut App, items: &[rexplorer_core::com::Pidl]) {
     use windows::Win32::UI::Shell::{SHGetNameFromIDList, SIGDN_DESKTOPABSOLUTEPARSING};
@@ -714,6 +757,7 @@ unsafe fn row_key(app: *mut App, i: usize) -> Option<String> {
 /// From the cache when possible (image index), else queued on the worker (placeholder until it lands).
 unsafe fn request(app: *mut App, i: usize) -> i32 {
     let Some(parsing) = row_key(app, i) else { return 0 };
+    let never = (*app).profile.never_thumbnails;
     let v = &mut (*app).views;
     let key = cache_key(v.view, v.size, &parsing);
     if let Some(bmp) = v.cache.get(&key) {
@@ -730,18 +774,18 @@ unsafe fn request(app: *mut App, i: usize) -> i32 {
     match nav::source(app) {
         Some(Source::Shell(l)) => {
             // These views show pictures as thumbnails and everything else as its icon.
-            let icon_only = matches!(v.view, View::Icons | View::Medium | View::Tiles | View::Content) && !is_picture(&parsing);
+            let icon_only = never || (matches!(v.view, View::Icons | View::Medium | View::Tiles | View::Content) && !is_picture(&parsing));
             t.request(id, l.folder.child_pidl(&l.items[i]), v.size, icon_only);
         }
         Some(Source::Search(s)) => {
-            let icon_only = matches!(v.view, View::Icons | View::Medium | View::Tiles | View::Content) && !is_picture(&parsing);
+            let icon_only = never || (matches!(v.view, View::Icons | View::Medium | View::Tiles | View::Content) && !is_picture(&parsing));
             t.request(id, source::row_pidl(&s.rows[i]), v.size, icon_only);
         }
         // A member is extracted (on the worker) only when it is a picture worth a thumbnail; the rest get their type's icon.
         Some(Source::Archive(a)) => {
             let e = &a.rows[i];
             let Some(abs) = archive_view::member_pidl(e) else { return 0 };
-            let picture = archive_view::showable(e, false);
+            let picture = !never && archive_view::showable(e, false);
             let cached = picture && archive_view::shown(&a.listing.archive, e);
             if cached || (picture && archive_view::thumbnail_fits(a.listing.solid, v.member_bytes, e.size)) {
                 if !cached {
@@ -956,16 +1000,16 @@ fn remove_ini_key(text: &str, section: &str, key: &str) -> String {
 /// Removes a key of the profile's section in settings.ini (a sidebar bookmark), comments and order kept.
 pub(crate) fn remove_profile_key(profile: &str, key: &str) {
     let path = settings::dir().join("settings.ini");
-    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let Ok(text) = settings::read_settings(&path) else { return };
     let _ = settings::write_atomic(&path, remove_ini_key(&text, &format!("profile {profile}"), key));
 }
 
 pub(crate) unsafe fn save_profile_key(profile: &str, key: &str, value: &str) {
     let path = settings::dir().join("settings.ini");
-    let text = match std::fs::read_to_string(&path) {
+    let text = match settings::text_to_change(&settings::dir()) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        // Locked or not UTF-8 right now: writing from an empty text would erase every other setting.
+        // Locked right now: writing from an empty text would erase every other setting.
         Err(_) => return,
     };
     let _ = settings::write_atomic(&path, set_ini_key(&text, &format!("profile {profile}"), key, value));
@@ -974,7 +1018,7 @@ pub(crate) unsafe fn save_profile_key(profile: &str, key: &str, value: &str) {
 /// Sets several keys of the profile's section in settings.ini in one write; an unreadable file is an error, not empty.
 pub(crate) fn try_save_profile_keys(profile: &str, pairs: &[(&str, String)]) -> std::io::Result<()> {
     let path = settings::dir().join("settings.ini");
-    let mut text = std::fs::read_to_string(&path)?;
+    let mut text = settings::text_to_change(&settings::dir())?;
     for (k, v) in pairs {
         text = set_ini_key(&text, &format!("profile {profile}"), k, v);
     }
@@ -1028,6 +1072,12 @@ fn starter_icon(name: &str, t: &Theme) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_are_22_px_compact_and_28_px_otherwise() {
+        assert_eq!((row_height(false), row_height(true)), (28, 22));
+        assert!(row_height(true) > SMALL, "the icon still fits its row");
+    }
 
     #[test]
     fn a_changed_item_names_its_images_in_every_view() {

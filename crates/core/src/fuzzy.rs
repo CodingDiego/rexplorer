@@ -61,14 +61,19 @@ pub fn rank<'a>(cands: &'a [Candidate], query: &str, limit: usize) -> Vec<(&'a C
 pub struct Recent {
     path: PathBuf,
     items: Vec<String>,
+    cap: usize,
 }
 
 impl Recent {
     pub fn load(path: PathBuf) -> Recent {
-        let items = std::fs::read_to_string(&path)
-            .map(|s| s.lines().filter(|l| !l.is_empty()).map(String::from).collect())
-            .unwrap_or_default();
-        Recent { path, items }
+        Recent::load_capped(path, RECENT_CAP)
+    }
+
+    /// A list of at most `cap` lines (the past searches keep 20).
+    pub fn load_capped(path: PathBuf, cap: usize) -> Recent {
+        let mut r = Recent { path, items: Vec::new(), cap };
+        r.reload();
+        r
     }
 
     pub fn push(&mut self, target: &str) {
@@ -78,7 +83,17 @@ impl Recent {
         }
         self.remove(target);
         self.items.insert(0, target.to_string());
-        self.items.truncate(RECENT_CAP);
+        self.items.truncate(self.cap);
+    }
+
+    /// Reads the file again: another window may have written it since. A file that cannot be read now (another
+    /// window is replacing it) leaves the list as it was; a missing one empties it.
+    pub fn reload(&mut self) {
+        match std::fs::read_to_string(&self.path) {
+            Ok(s) => self.items = s.lines().filter(|l| !l.is_empty()).map(String::from).take(self.cap).collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.items.clear(),
+            Err(_) => {}
+        }
     }
 
     pub fn items(&self) -> &[String] {
@@ -119,6 +134,41 @@ mod tests {
         assert_eq!(r.len(), 2);
         assert_eq!(r[0].0.text, "docs");
         assert_eq!(r[1].0.text, "Documents");
+    }
+
+    #[test]
+    fn a_second_list_keeps_its_own_file_and_cap() {
+        let dir = std::env::temp_dir().join(format!("rexplorer-fuzzy-two-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (folders, searches) = (dir.join("recent.txt"), dir.join("searches.txt"));
+        let (mut f, mut s) = (Recent::load(folders.clone()), Recent::load_capped(searches.clone(), 20));
+        f.push("C:\\a");
+        for i in 0..25 {
+            s.push(&format!("q{i}"));
+        }
+        s.push("Q24");
+        assert_eq!((s.items().len(), s.items()[0].as_str(), s.items()[1].as_str()), (20, "Q24", "q23"), "newest first, no repeat ignoring case");
+        f.save();
+        s.save();
+        s.clear();
+        assert_eq!(Recent::load_capped(searches.clone(), 20).items().len(), 20, "cleared in memory until saved");
+        s.save();
+        assert!(Recent::load_capped(searches.clone(), 20).items().is_empty());
+        // Two windows: the second read the file before the first cleared it; reloading before its push keeps the Clear.
+        let (mut one, mut two) = (Recent::load_capped(searches.clone(), 20), Recent::load_capped(searches.clone(), 20));
+        one.push("old");
+        one.save();
+        two.reload();
+        one.clear();
+        one.save();
+        two.reload();
+        two.push("new");
+        two.save();
+        assert_eq!(Recent::load_capped(searches, 20).items(), ["new"]);
+        assert_eq!(Recent::load(folders).items(), ["C:\\a"], "the other list is untouched");
+        std::fs::write(dir.join("long.txt"), (0..30).map(|i| format!("l{i}\n")).collect::<String>()).unwrap();
+        assert_eq!(Recent::load_capped(dir.join("long.txt"), 20).items().len(), 20, "a longer file is cut on load");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

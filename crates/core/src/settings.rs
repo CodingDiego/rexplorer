@@ -300,6 +300,8 @@ pub struct Profile {
     pub single_click: bool,
     /// Reopen the last session's tabs at a plain launch.
     pub restore_tabs: bool,
+    /// Win+E, the taskbar icon and Start open a new window while one is open, as Explorer does; off: a tab.
+    pub win_e_window: bool,
     pub search_delay_ms: u32,
     pub hover_preview_ms: u32,
     /// "hover" or "always": when single-click mode underlines item names.
@@ -309,6 +311,16 @@ pub struct Profile {
     pub show_status: bool,
     pub preview_handlers: bool,
     pub item_checkboxes: bool,
+    /// Hidden items that are also system files (protected) show only when this and `show_hidden` are on.
+    pub show_protected: bool,
+    /// List and sidebar rows at 22 px instead of 28 (Explorer's "Decrease space between items").
+    pub compact_view: bool,
+    /// File icons everywhere, never thumbnails.
+    pub never_thumbnails: bool,
+    /// The window title shows the folder's full path.
+    pub full_path_title: bool,
+    /// Pop-up description (type, size, date) when the pointer rests on an item.
+    pub item_tips: bool,
     pub search_system: bool,
     pub search_archives: bool,
     /// Plain words also match file contents where the Windows index does not answer (read from disk: slow).
@@ -337,6 +349,7 @@ impl Profile {
             show_extensions: true,
             single_click: false,
             restore_tabs: false,
+            win_e_window: false,
             search_delay_ms: 250,
             hover_preview_ms: 2000,
             underline_titles: "hover".into(),
@@ -345,6 +358,11 @@ impl Profile {
             show_status: true,
             preview_handlers: true,
             item_checkboxes: false,
+            show_protected: false,
+            compact_view: false,
+            never_thumbnails: false,
+            full_path_title: false,
+            item_tips: true,
             search_system: true,
             search_archives: false,
             search_contents: false,
@@ -369,6 +387,7 @@ impl Profile {
             ("show_extensions".to_string(), self.show_extensions.to_string()),
             ("single_click".to_string(), self.single_click.to_string()),
             ("restore_tabs".to_string(), self.restore_tabs.to_string()),
+            ("win_e_window".to_string(), self.win_e_window.to_string()),
             ("search_delay_ms".to_string(), self.search_delay_ms.to_string()),
             ("hover_preview_ms".to_string(), self.hover_preview_ms.to_string()),
             ("underline_titles".to_string(), self.underline_titles.clone()),
@@ -377,6 +396,11 @@ impl Profile {
             ("show_status".to_string(), self.show_status.to_string()),
             ("preview_handlers".to_string(), self.preview_handlers.to_string()),
             ("item_checkboxes".to_string(), self.item_checkboxes.to_string()),
+            ("show_protected".to_string(), self.show_protected.to_string()),
+            ("compact_view".to_string(), self.compact_view.to_string()),
+            ("never_thumbnails".to_string(), self.never_thumbnails.to_string()),
+            ("full_path_title".to_string(), self.full_path_title.to_string()),
+            ("item_tips".to_string(), self.item_tips.to_string()),
             ("search_system".to_string(), self.search_system.to_string()),
             ("search_archives".to_string(), self.search_archives.to_string()),
             ("search_contents".to_string(), self.search_contents.to_string()),
@@ -404,6 +428,7 @@ impl Profile {
                 "show_extensions" => p.show_extensions = parse_bool(v).unwrap_or(p.show_extensions),
                 "single_click" => p.single_click = parse_bool(v).unwrap_or(p.single_click),
                 "restore_tabs" => p.restore_tabs = parse_bool(v).unwrap_or(p.restore_tabs),
+                "win_e_window" => p.win_e_window = parse_bool(v).unwrap_or(p.win_e_window),
                 "search_delay_ms" => p.search_delay_ms = v.parse().unwrap_or(p.search_delay_ms),
                 "hover_preview_ms" => p.hover_preview_ms = v.parse().map_or(p.hover_preview_ms, |n: u32| n.clamp(200, 10000)),
                 "underline_titles" => p.underline_titles = if v.trim().eq_ignore_ascii_case("always") { "always" } else { "hover" }.into(),
@@ -412,6 +437,11 @@ impl Profile {
                 "show_status" => p.show_status = parse_bool(v).unwrap_or(p.show_status),
                 "preview_handlers" => p.preview_handlers = parse_bool(v).unwrap_or(p.preview_handlers),
                 "item_checkboxes" => p.item_checkboxes = parse_bool(v).unwrap_or(p.item_checkboxes),
+                "show_protected" => p.show_protected = parse_bool(v).unwrap_or(p.show_protected),
+                "compact_view" => p.compact_view = parse_bool(v).unwrap_or(p.compact_view),
+                "never_thumbnails" => p.never_thumbnails = parse_bool(v).unwrap_or(p.never_thumbnails),
+                "full_path_title" => p.full_path_title = parse_bool(v).unwrap_or(p.full_path_title),
+                "item_tips" => p.item_tips = parse_bool(v).unwrap_or(p.item_tips),
                 "search_system" => p.search_system = parse_bool(v).unwrap_or(p.search_system),
                 "search_archives" => p.search_archives = parse_bool(v).unwrap_or(p.search_archives),
                 "search_contents" => p.search_contents = parse_bool(v).unwrap_or(p.search_contents),
@@ -491,7 +521,59 @@ pub fn resolve_theme_name(name: &str, apps_dark: bool) -> &str {
     }
 }
 
+/// The text of settings.ini: UTF-8 (with or without a mark), UTF-16 with its mark, else the ANSI code page (an older
+/// Notepad's default, where one accented letter is no UTF-8), which the next save writes as UTF-8.
+pub fn decode(bytes: &[u8]) -> String {
+    let utf16 = |b: &[u8], f: fn([u8; 2]) -> u16| String::from_utf16_lossy(&b.as_chunks::<2>().0.iter().map(|c| f(*c)).collect::<Vec<u16>>());
+    match bytes {
+        [0xff, 0xfe, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xfe, 0xff, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        _ => std::str::from_utf8(bytes).map_or_else(|_| crate::dragdrop::ansi_to_string(bytes), str::to_string),
+    }
+}
+
+/// settings.ini holds something that cannot be read as settings: text (`decode`) with a line other than a comment but
+/// none of its sections (`[general]`, `[keys]`, `[profile ...]`) holding a key. An empty file, or one of comments
+/// only, is not damaged.
+pub fn is_damaged(bytes: &[u8]) -> bool {
+    let text = decode(bytes);
+    let known = |(n, k): &Section| !k.is_empty() && (n == "general" || n == "keys" || n.starts_with("profile "));
+    let content = text.lines().map(|l| l.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')).any(|l| !l.is_empty() && !l.starts_with([';', '#']));
+    content && !parse_ini(&text).iter().any(known)
+}
+
+/// settings.ini's text (`decode`); InvalidData when it is damaged (`is_damaged`).
+pub fn read_settings(path: &Path) -> std::io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    if is_damaged(&bytes) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "settings.ini cannot be read as settings"));
+    }
+    Ok(decode(&bytes))
+}
+
+/// settings.ini's text for a change the user makes: a damaged file counts as empty once its copy is kept
+/// (`Settings::keep_damaged`), so the change is saved; without that copy it is an error, and the file stays.
+pub fn text_to_change(dir: &Path) -> std::io::Result<String> {
+    let path = dir.join("settings.ini");
+    match read_settings(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            Settings::keep_damaged(dir);
+            if std::fs::read(dir.join("settings.ini.bad"))? == std::fs::read(&path)? { Ok(String::new()) } else { Err(e) }
+        }
+        read => read,
+    }
+}
+
 impl Settings {
+    /// Before anything reads or writes settings.ini: a damaged one (`is_damaged`), which loads as the defaults, is left
+    /// as it is and copied to `settings.ini.bad`, which no save touches. True when that copy was made now (once per
+    /// content), so the caller says so once.
+    pub fn keep_damaged(dir: &Path) -> bool {
+        let Ok(bytes) = std::fs::read(dir.join("settings.ini")) else { return false };
+        let bad = dir.join("settings.ini.bad");
+        is_damaged(&bytes) && !std::fs::read(&bad).is_ok_and(|b| b == bytes) && std::fs::write(&bad, &bytes).is_ok()
+    }
+
     pub fn load() -> Settings {
         Settings::load_from(&dir())
     }
@@ -499,7 +581,7 @@ impl Settings {
     /// Missing or unreadable files yield defaults; builtin themes are always present and
     /// replaced by same-named theme files.
     pub fn load_from(dir: &Path) -> Settings {
-        let mut s = Settings::from_ini(&std::fs::read_to_string(dir.join("settings.ini")).unwrap_or_default());
+        let mut s = Settings::from_ini(&read_settings(&dir.join("settings.ini")).unwrap_or_default());
         let mut files: Vec<PathBuf> = std::fs::read_dir(dir.join("themes"))
             .into_iter()
             .flatten()
@@ -555,8 +637,12 @@ impl Settings {
     /// A file from a newer format is left as it is: this build cannot write back a value it could not read.
     pub fn save_to(&self, dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir.join("themes"))?;
+        let p = dir.join("settings.ini");
         if self.format <= FORMAT {
-            write_atomic(&dir.join("settings.ini"), self.settings_text())?;
+            match text_to_change(dir) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => write_atomic(&p, self.settings_text())?,
+            }
         }
         for t in self.themes.iter().filter(|t| t.format <= FORMAT) {
             write_atomic(&theme_path(dir, &t.name), t.to_ini())?;
@@ -618,7 +704,8 @@ impl Settings {
         for (p, section) in std::iter::once((dir.join("settings.ini"), "general"))
             .chain(themes.filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("ini"))).map(|p| (p, "theme")))
         {
-            if let Some(text) = std::fs::read_to_string(&p).ok().and_then(|t| stamp_format(&t, section)) {
+            let text = if section == "general" { read_settings(&p) } else { std::fs::read_to_string(&p) };
+            if let Some(text) = text.ok().and_then(|t| stamp_format(&t, section)) {
                 let _ = write_atomic(&p, text);
             }
         }
@@ -642,6 +729,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(base.join(tag));
         // Only succeeds once the last test's folder is gone, so the per-process folder does not pile up in %TEMP%.
         let _ = std::fs::remove_dir(base);
+    }
+
+    #[test]
+    fn a_damaged_settings_file_is_kept_and_copied_once() {
+        assert!(is_damaged(&[0xff, 0xfe, 0x00, 0x41, 0x80]), "no UTF-8 text");
+        assert!(is_damaged(b"hello world\nfoo=bar\n[other]\nx=1\n"), "no known section");
+        assert!(!is_damaged(b"") && !is_damaged(b"  \r\n") && !is_damaged("\u{feff}".as_bytes()), "empty");
+        assert!(!is_damaged(b"[general]\nlanguage=en\n") && !is_damaged(b"[profile x]\nshow_hidden=true\n") && !is_damaged(b"; c\n[keys]\ncmd.x=Ctrl+T\n"));
+        assert!(!is_damaged(b"; only comments\r\n# here\r\n\r\n"), "comments only");
+        let d = tmp("damaged");
+        let bytes = [0xffu8, 0x00, 0x13, 0x37];
+        std::fs::write(d.join("settings.ini"), bytes).unwrap();
+        assert!(Settings::keep_damaged(&d), "copied and told");
+        assert!(!Settings::keep_damaged(&d), "told once");
+        assert_eq!(std::fs::read(d.join("settings.ini")).unwrap(), bytes, "left as it is");
+        assert_eq!(std::fs::read(d.join("settings.ini.bad")).unwrap(), bytes);
+        assert_eq!(Settings::load_from(&d).profiles, Settings::default().profiles, "the defaults");
+        Settings::ensure_files(&d);
+        assert_eq!(std::fs::read(d.join("settings.ini")).unwrap(), bytes, "not stamped over");
+        // Text with no known section: left byte for byte by the start; the user's own change is saved, the copy kept.
+        let text = b"hello world\nfoo=bar\n";
+        std::fs::write(d.join("settings.ini"), text).unwrap();
+        Settings::ensure_files(&d);
+        assert_eq!(std::fs::read(d.join("settings.ini")).unwrap(), text, "not stamped over");
+        assert!(read_settings(&d.join("settings.ini")).is_err());
+        Settings { language: "es".into(), ..Settings::default() }.save_to(&d).unwrap();
+        assert_eq!(Settings::load_from(&d).language, "es", "a change is not lost");
+        assert_eq!(std::fs::read(d.join("settings.ini.bad")).unwrap(), text, "the damaged file's copy");
+        std::fs::write(d.join("settings.ini"), "[general]\nlanguage=es\n").unwrap();
+        assert!(!Settings::keep_damaged(&d), "a good file");
+        cleanup("damaged");
+    }
+
+    #[test]
+    fn utf16_and_ansi_settings_files_are_read() {
+        let d = tmp("encodings");
+        let utf16: Vec<u8> = [0xff, 0xfe].into_iter().chain("[general]\r\nlanguage=es\r\n".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        std::fs::write(d.join("settings.ini"), &utf16).unwrap();
+        assert!(!is_damaged(&utf16));
+        assert_eq!(Settings::load_from(&d).language, "es");
+        // One byte above 0x7f in a value: no UTF-8, read in the ANSI code page; the other settings stay.
+        let ansi = b"[general]\r\nlanguage=es\r\n[profile default]\r\nbookmark.Caf\xe9=C:\\x\r\n";
+        std::fs::write(d.join("settings.ini"), ansi).unwrap();
+        assert!(!is_damaged(ansi) && !Settings::keep_damaged(&d));
+        assert_eq!(Settings::load_from(&d).language, "es");
+        Settings::ensure_files(&d);
+        assert!(std::str::from_utf8(&std::fs::read(d.join("settings.ini")).unwrap()).is_ok_and(|t| t.contains("language=es")), "saved as UTF-8");
+        cleanup("encodings");
     }
 
     #[test]
@@ -709,6 +844,7 @@ dark=false").contrast, None);
             show_extensions: false,
             single_click: true,
             restore_tabs: true,
+            win_e_window: true,
             search_delay_ms: 400,
             hover_preview_ms: 1500,
             underline_titles: "always".into(),
@@ -717,6 +853,11 @@ dark=false").contrast, None);
             show_status: false,
             preview_handlers: false,
             item_checkboxes: true,
+            show_protected: true,
+            compact_view: true,
+            never_thumbnails: true,
+            full_path_title: true,
+            item_tips: false,
             search_system: false,
             search_archives: true,
             search_contents: true,
@@ -743,7 +884,8 @@ dark=false").contrast, None);
         assert_eq!((p.search_delay_ms, p.hover_preview_ms), (250, 2000));
         assert_eq!(p.underline_titles, "hover");
         assert!(p.show_recent && p.show_frequent && p.show_status && p.preview_handlers && p.search_system);
-        assert!(!p.item_checkboxes && !p.search_archives && !p.search_contents && !p.restore_tabs);
+        assert!(!p.item_checkboxes && !p.search_archives && !p.search_contents && !p.restore_tabs && !p.win_e_window);
+        assert!(!p.show_protected && !p.compact_view && !p.never_thumbnails && !p.full_path_title && p.item_tips);
         assert!(!p.check_updates, "the update check is opt-in");
         assert!(!Profile::from_section("x", &[("check_updates".into(), "junk".into())]).check_updates);
         // Absent (or unreadable): the tree follows Explorer's "Expand to open folder"; set: the profile decides.
@@ -810,7 +952,7 @@ dark=false").contrast, None);
         let work = s.active_profile();
         assert_eq!((work.name.as_str(), work.theme.as_str(), work.view.as_str(), work.show_hidden), ("work", "sepia", "icons", true));
         assert_eq!(work.bookmarks, vec![("Repos".to_string(), r"C:\Users\x\My Repos".to_string())]);
-        assert!(!work.restore_tabs && work.extra.is_empty(), "keys added after 0.1.x take their defaults");
+        assert!(!work.restore_tabs && !work.win_e_window && work.extra.is_empty(), "keys added after 0.1.x take their defaults");
         assert_eq!((s.format, s.language.as_str(), s.keys.len(), s.extra.len()), (FORMAT, "system", 1, 0));
         let text = s.settings_text();
         assert!(text.starts_with("[general]\nformat=1\n"), "{text}");

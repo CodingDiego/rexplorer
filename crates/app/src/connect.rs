@@ -377,7 +377,12 @@ unsafe fn place(hwnd: HWND, st: &State) {
 
 /// Connect is an accent pill with white text, Cancel a background-colored one; pressed or focused buttons darken.
 unsafe fn draw_button(st: &State, di: &DRAWITEMSTRUCT) {
-    let t = &st.theme;
+    let ok = di.CtlID as i32 == IDOK.0;
+    draw_pill(&st.theme, st.font, if ok { &st.ok_text } else { tr("conn.cancel") }, di);
+}
+
+/// An owner-drawn dialog button: IDOK's is the accent pill with white text, any other a background-colored one.
+pub(crate) unsafe fn draw_pill(t: &Theme, font: HFONT, text: &str, di: &DRAWITEMSTRUCT) {
     let ok = di.CtlID as i32 == IDOK.0;
     let base = if ok { t.accent } else { t.background };
     let fill = if di.itemState.0 & ODS_SELECTED.0 != 0 {
@@ -401,9 +406,9 @@ unsafe fn draw_button(st: &State, di: &DRAWITEMSTRUCT) {
     }
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, COLORREF(contrast.unwrap_or(if ok { 0x00FF_FFFF } else { t.text })));
-    let old = SelectObject(dc, st.font.into());
+    let old = SelectObject(dc, font.into());
     let mut r = di.rcItem;
-    let mut text: Vec<u16> = if ok { st.ok_text.as_str() } else { tr("conn.cancel") }.encode_utf16().collect();
+    let mut text: Vec<u16> = text.encode_utf16().collect();
     DrawTextW(dc, &mut text, &mut r, crate::rtl::text(DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX));
     SelectObject(dc, old);
 }

@@ -42,7 +42,7 @@ static CMDLINE: OnceLock<CmdLine> = OnceLock::new();
 
 /// One argument double-quoted so `CommandLineToArgvW` gives it back unchanged: backslashes before a quote, and
 /// before the closing quote (`C:\` would otherwise escape it), are doubled.
-fn quote_arg(s: &str) -> String {
+pub fn quote_arg(s: &str) -> String {
     let mut out = String::from("\"");
     let mut slashes = 0;
     for c in s.chars() {

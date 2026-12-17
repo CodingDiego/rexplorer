@@ -433,7 +433,7 @@ unsafe fn reload(hwnd: HWND) {
         return;
     }
     let Ok(root) = ShellFolder::desktop() else { return };
-    let show_hidden = Settings::load().active_profile().show_hidden;
+    let (show_hidden, show_protected) = { let s = Settings::load(); (s.active_profile().show_hidden, s.active_profile().show_protected) };
     // A failed enumeration changes nothing: an empty list would overwrite the saved positions.
     let Ok(all) = root.enumerate() else { return };
     let folder = |id: &windows::core::GUID| rexplorer_core::install::known_folder(id).ok().map(|p| p.display().to_string().to_lowercase());
@@ -447,10 +447,10 @@ unsafe fn reload(hwnd: HWND) {
             if Some(p.to_lowercase()) == profile {
                 p = "::{59031a47-3f72-44a7-89c5-5595fe6b30ee}".into();
             }
-            shows_on_desktop(&p, i.is_hidden(), show_hidden, hide_value(&p), &desktops)
+            i.is_shown(show_hidden, show_protected) && shows_on_desktop(&p, i.is_hidden(), show_hidden, hide_value(&p), &desktops)
         })
         .collect();
-    items.sort_by(|a, b| root.compare(0, a, b));
+    rexplorer_core::folder::stable_sort_by(&mut items, |a, b| root.compare(0, a, b));
     let keys: Vec<String> = items.iter().map(|i| i.parsing_name().to_lowercase()).collect();
     let (_, _, dims) = metrics(list);
     // Known items keep their cells; the first load reads the file.

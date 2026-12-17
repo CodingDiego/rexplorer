@@ -11,7 +11,7 @@ use windows::Win32::UI::Shell::{
     INameSpaceTreeControlEvents, INameSpaceTreeControlEvents_Impl, IShellItem, IShellItemArray, NSTCGNI_PARENT, NSTCIS_EXPANDED, NSTCIS_SELECTED,
     NSTCRS_EXPANDED, NSTCRS_VISIBLE, NSTCS_AUTOHSCROLL, NSTCS_FADEINOUTEXPANDOS,
     NSTCS_FULLROWSELECT, NSTCS_HASEXPANDOS, NSTCS_NOINFOTIP, NSTCS_ROOTHASEXPANDO, NSTCS_SHOWSELECTIONALWAYS,
-    NamespaceTreeControl, SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN, SHCreateItemFromIDList, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+    NamespaceTreeControl, SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN, SHCONTF_INCLUDESUPERHIDDEN, SHCreateItemFromIDList, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
     SHGetIDListFromObject,
 };
 use windows::Win32::UI::Controls::{TVGN_CARET, TVM_SELECTITEM};
@@ -207,9 +207,9 @@ pub fn is_reparse_point(path: &str) -> bool {
 }
 
 /// Creates the tree under `parent`, with Quick Access (if available) and This PC as roots; `hidden` lists hidden
-/// folders too. `plan` reads each drop on a folder before the control runs it (for undo).
+/// folders too and `protected` hidden system ones. `plan` reads each drop on a folder before the control runs it (for undo).
 /// shortcut: `hidden` is read once, when the tree is made; a later change of the setting shows after a restart.
-pub fn create(parent: HWND, rect: RECT, hidden: bool, on_select: Box<dyn Fn(Pidl)>, plan: Option<PlanDrop>) -> Result<TreePane> {
+pub fn create(parent: HWND, rect: RECT, hidden: bool, protected: bool, on_select: Box<dyn Fn(Pidl)>, plan: Option<PlanDrop>) -> Result<TreePane> {
     unsafe {
         let tree: INameSpaceTreeControl2 = CoCreateInstance(&NamespaceTreeControl, None, CLSCTX_INPROC_SERVER)?;
         let style = NSTCS_HASEXPANDOS.0
@@ -228,7 +228,7 @@ pub fn create(parent: HWND, rect: RECT, hidden: bool, on_select: Box<dyn Fn(Pidl
         if drop.plan.is_some() {
             let _ = wrap_drop_target(&pane.tree, pane.hwnd(), drop);
         }
-        let folders = (SHCONTF_FOLDERS.0 | if hidden { SHCONTF_INCLUDEHIDDEN.0 } else { 0 }) as u32;
+        let folders = (SHCONTF_FOLDERS.0 | if hidden { SHCONTF_INCLUDEHIDDEN.0 } else { 0 } | if hidden && protected { SHCONTF_INCLUDESUPERHIDDEN.0 } else { 0 }) as u32;
         // Quick Access is absent on older Windows; its failure must not fail the pane.
         if let Ok(qa) = item_from_name("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}") {
             let _ = pane.tree.AppendRoot(&qa, folders, NSTCRS_VISIBLE.0 as u32, None);
@@ -373,7 +373,7 @@ mod tests {
         let _l = crate::com::SHELL_UI.lock();
         let _c = ComInit::sta();
         let p = parent();
-        let pane = create(p, RECT400, false, Box::new(|_| {}), None).unwrap();
+        let pane = create(p, RECT400, false, false, Box::new(|_| {}), None).unwrap();
         let h = pane.hwnd();
         assert!(!h.is_invalid());
         assert!(unsafe { IsWindow(Some(h)) }.as_bool());
@@ -456,12 +456,12 @@ mod tests {
         let _c = ComInit::ole();
         let p = parent();
         let view = |pane: &TreePane| unsafe { FindWindowExW(Some(pane.hwnd()), None, w!("SysTreeView32"), None) }.unwrap();
-        let pane = create(p, RECT400, false, Box::new(|_| {}), Some(Box::new(|_, _| None))).unwrap();
+        let pane = create(p, RECT400, false, false, Box::new(|_| {}), Some(Box::new(|_, _| None))).unwrap();
         // The control's own was revoked to make room for ours: a target is still there (revoking succeeds).
         assert!(unsafe { RevokeDragDrop(view(&pane)) }.is_ok());
         settle();
         drop(pane);
-        let pane = create(p, RECT400, false, Box::new(|_| {}), None).unwrap();
+        let pane = create(p, RECT400, false, false, Box::new(|_| {}), None).unwrap();
         assert!(unsafe { RevokeDragDrop(view(&pane)) }.is_ok(), "the control's own target stays");
         settle();
         drop(pane);
@@ -473,7 +473,7 @@ mod tests {
         let _l = crate::com::SHELL_UI.lock();
         let _c = ComInit::sta();
         let p = parent();
-        let pane = create(p, RECT400, false, Box::new(|_| {}), None).unwrap();
+        let pane = create(p, RECT400, false, false, Box::new(|_| {}), None).unwrap();
         pane.select(&ShellFolder::parse("shell:MyComputerFolder").unwrap().pidl, true).unwrap();
         settle();
         drop(pane);
@@ -496,14 +496,14 @@ mod tests {
         // A folder no root shows until its parents are expanded; a hidden one only when the tree lists hidden folders.
         let windir = std::env::var("SystemRoot").unwrap();
         let deep = format!(r"{windir}\System32\drivers\etc");
-        let pane = create(p, RECT400, false, Box::new(|_| {}), None).unwrap();
+        let pane = create(p, RECT400, false, false, Box::new(|_| {}), None).unwrap();
         pane.select(&ShellFolder::parse(&deep).unwrap().pidl, true).unwrap();
         assert!(selected(&pane).eq_ignore_ascii_case(&deep), "{}", selected(&pane));
         settle();
         drop(pane);
         // The shell answers with long names; %TEMP% can be a short one (RUNNER~1 on CI).
         let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap().to_string_lossy().trim_start_matches(r"\\?\").to_string();
-        let pane = create(p, RECT400, true, Box::new(|_| {}), None).unwrap();
+        let pane = create(p, RECT400, true, false, Box::new(|_| {}), None).unwrap();
         pane.select(&ShellFolder::parse(&temp).unwrap().pidl, true).unwrap();
         assert!(selected(&pane).eq_ignore_ascii_case(&temp), "{}", selected(&pane));
         settle();
@@ -519,7 +519,7 @@ mod tests {
         let windir = std::env::var("SystemRoot").unwrap();
         let (sys, deep) = (format!(r"{windir}\System32"), format!(r"{windir}\System32\drivers\etc"));
         let pidl = |s: &str| ShellFolder::parse(s).unwrap().pidl;
-        let pane = create(p, RECT400, false, Box::new(|_| {}), None).unwrap();
+        let pane = create(p, RECT400, false, false, Box::new(|_| {}), None).unwrap();
         let sel = |pane: &TreePane| unsafe {
             pane.tree.GetSelectedItems().ok().and_then(|a| a.GetItemAt(0).ok()).and_then(|i| i.GetDisplayName(SIGDN_FILESYSPATH).ok()).map(|s| take_cotaskmem_string(s))
         };
@@ -548,7 +548,7 @@ mod tests {
         let _c = ComInit::sta();
         let p = parent();
         let windir = std::env::var("SystemRoot").unwrap();
-        let pane = create(p, RECT400, false, Box::new(|_| {}), None).unwrap();
+        let pane = create(p, RECT400, false, false, Box::new(|_| {}), None).unwrap();
         pane.select(&ShellFolder::parse(&windir).unwrap().pidl, true).unwrap();
         let count = |pane: &TreePane| unsafe { pane.tree.GetSelectedItems().and_then(|a| a.GetCount()).unwrap_or(0) };
         let before = count(&pane);

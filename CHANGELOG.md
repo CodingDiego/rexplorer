@@ -6,6 +6,73 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 
 ## Unreleased
 
+- Fixed (in 1.0.0 too, once rexplorer is the default file manager): a program's "Show in folder" (Chrome's, a
+  download list's, an editor's "Open file location") opened the folder in rexplorer with nothing selected, and the
+  program then hung for over 15 seconds. Now the file is selected and in view, several files end up selected
+  together, and the program goes on at once. A tab already at that folder is used when it is the active one.
+- A folder you open yourself that Windows refuses ("Access denied") is asked about once more with the window, so
+  Windows shows its own "You don't currently have permission" question with Continue, or its sign-in box for a share,
+  as in Explorer. Nothing asks for a restored tab, a refresh or a background tab.
+- Folder options: "Open Win+E in a new window" (off by default). On, Win+E, the taskbar icon and Start's File
+  Explorer open a new window while one is open; a folder opened from another program stays a tab.
+- After a restart for an update Windows starts rexplorer again with its tabs (`--restart`), when Windows is set to
+  restart apps; never after a crash or a hang.
+- The sidebar has a scroll bar when its rows do not fit, as the list does, which also takes touch panning.
+- The sidebar fills in within about two seconds of rexplorer starting, also while the machine is busy; it used to wait
+  behind other programs for 30 seconds or more. In a narrow window or at a large text size the command bar drops its
+  labels, the last first, so More and every other button stay in view (1.0.0 cut them off).
+- Security (in 1.0.0 too): text that names a link, such as `scheme:...`, could start the program registered for it,
+  whether typed in the address bar, given on the command line or kept in a saved tab. It is refused now ("This is not
+  a folder"): rexplorer opens only what Windows calls a folder. From the command line an `http:`, `https:`, `mailto:`
+  or `ms-settings:` link or a `shell:AppsFolder` app opens only when it is the only argument, by itself; beside
+  anything else it is refused too, and Explorer gets only an `/idlist` line without a path. An unknown `/` switch is
+  skipped, as Explorer does (1.0.0 handed the line to Explorer). A name typed in the address
+  bar that Windows would read as another file (a trailing dot or space, a stream such as `x.txt:y`, a short 8.3 name)
+  is judged as the file Windows opens, so a script in the folder shown is not started that way either. Typing the path
+  of a `.zip` or `.rar` browses into it again, a folder of the typed name is opened by its path, and a program typed
+  while a ZIP is shown starts in your user folder.
+- When the folder a tab shows is deleted, renamed elsewhere or goes with its drive, the tab moves to the nearest folder
+  above it that still exists, or This PC, and Back returns to it (1.0.0 stayed on an empty, dead folder). A folder you
+  may not read and a share that does not answer stay. A `settings.ini` that cannot be read as settings starts
+  rexplorer with the defaults and a message saying so, once; the file is left as it was until you change a setting,
+  with a copy in `settings.ini.bad`. A file of comments only, one saved as UTF-16 or in the ANSI code page is read (and
+  saved as UTF-8). A copy the shell still runs for rexplorer when its last window closes keeps the process until it
+  ends (at most a minute after its last dialog). Inside a ZIP, Open in new tab and Open in new window come right after
+  Open; Compress to is not offered on a mapped network drive, and Restore all items no longer reads a listing a reload
+  may have replaced. A drop while the list reloads, sorts or filters goes into the folder under the pointer, not the one
+  that had that row before (1.0.0 too). Opening Control Panel no longer ends rexplorer (1.0.0 too): its sort order is not
+  consistent, and the standard sort gave up on it; every list sorted by the shell now uses a sort that takes any answer.
+- A folder's menu in the file list has **Open in new tab** and **Open in new window** right after Open (several folders:
+  one tab each, up to 15). While search results show, **Search options** in the command bar picks **Current folder only**
+  or **All subfolders** and sets a Kind, Date modified or Size filter in the search box; Sort and View stay. The
+  address bar starts a program (with arguments) found in App Paths or on PATH, opens a file or a `http:`, `https:`,
+  `mailto:` or `ms-settings:` link typed in it when the text is not a folder, and opens This PC, Network, Control
+  Panel, Recycle Bin, Home, Libraries, Desktop, Documents, Downloads, Music, Pictures or Videos by its name (in English
+  or in Windows' language; a folder of that name in the current folder wins). A relative name of a file that runs code
+  (programs, scripts, app packages, disk images, or what Windows itself calls dangerous) is refused, and an elevated
+  window does not take programs from the user's own App Paths. Files and folders on a drive get Windows 11's
+  **Compress to** (ZIP, 7z, TAR, Additional options), for any number of items, the sidebar shows **Gallery** under
+  Home when Windows has it, the Recycle Bin has **Restore all items** (background menu and More; it restores the items
+  a filter hides too), and the address bar has a right-click menu with **Copy address** and **Edit address**. Items in
+  the Recycle Bin have no Open in new tab or new window.
+- A drag held near the top or bottom edge of the file list, the Home page or the sidebar scrolls it (a list with a
+  horizontal scroll bar also at its left and right edges): after 300 ms one row every 60 ms, twice as fast at the very
+  edge. The Sort menu has **Collapse all groups** and **Expand all groups**, and a right click on a group's header opens
+  a menu with **Collapse group** or **Expand group** for it, as does a double click on the header. No row of a folded
+  group is ever selected: folding takes its rows out of the selection, and a drag, Shift+click, Select all or Invert
+  selection leaves them out. A
+  selected search result, or a recent or favorite file on Home, has **Open file location** in its menu right after
+  Open: it opens the folder in the same tab with the item selected, and Back returns to the results (not on an item
+  inside an archive). The search box offers your last 20 searches in Windows' own drop-down, which lists them
+  alphabetically (kept when you press Enter or open or select a result yourself, not while "Show recently used files"
+  is off); the Clear button in Folder options clears them with the recent folders, and another open window no longer
+  writes its old list back. A folder row, sidebar row, breadcrumb or Home tile a drag would drop into is marked.
+- The Details header has Explorer's column menu: **Size column to fit**, **Size all columns to fit** and **More...**,
+  which opens **Choose Details** with every column the folder knows (also **Choose details...** in the View menu while
+  Details shows a folder); more than 32 chosen columns now survive a restart. Each column header has a filter drop-down (also
+  "Filter by" in the Sort menu) that shows only the items with the chosen values; the status bar says "4 of 6
+  items". A filter stays until you clear it or leave the folder, also when you delete every item it shows ("0 of 4
+  items"). Group headers show their item count and fold with a chevron.
 - This PC shows each drive's free space as Explorer does: under the name a bar of the used part (red when less than
   10 % is free) and "120 GB free of 465 GB". A folder with no remembered view opens This PC in Tiles, grouped as
   Devices and drives, Network locations and Folders, and Network in Tiles grouped by category. The folders Windows 11
@@ -15,7 +82,9 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
   well as names (names are listed first, contents follow), and `content:word` always looks inside. Outside the index
   `content:` reads text files (UTF-8, UTF-16 or the system code page such as Windows-1252, up to 16 MB, never a cloud
   file that is not on the PC). A third check box in Folder options > Search, "Always search file names and contents",
-  makes plain words do that outside the index too.
+  makes plain words do that outside the index too, also in an elevated search of a whole drive. A search lists
+  protected operating system files only when the list would show them (both view settings on); hidden files as
+  before. Two folders or files whose names differ only in case (a case-sensitive folder) are both found.
 - `*` and `?` work in a search (`*.pdf`, `repo*`, `??.txt`; the pattern must fit the whole name), and so do `OR`,
   `AND`, `NOT` and `-word`, also on filters (`-ext:pdf`). A name hidden by "Hide extensions" is matched by its full
   file name too, so `report.pdf` finds `report`.
@@ -25,6 +94,29 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
   too long is refused with a message. Tab in that edit opens the next row's edit for that row alone.
 - Right-click any row of the sidebar, including drives, This PC and Network, for the shell's own menu (Properties,
   Eject, Map network drive...), under Open, Open in new tab and Open in new window.
+- A bookmark to a share that does not answer no longer empties the sidebar for 42 s: the other rows show at once, and
+  such a bookmark, one to a folder that is gone or one to a file keeps its row with a plain folder icon (1.0.0 gave them
+  no row). At a large Windows text size, group headers, their chevron, the status bar's view buttons and the check
+  boxes grow with the text, a tile is never wider than the list, and This PC opens at the top of its first tile. A
+  row's info tip no longer shows the previous folder's tip after a navigation, sort, filter or refresh. Some Spanish
+  labels now read as Windows' own.
+- Views as Explorer has them. The View menu ends with Compact view (rows 22 px instead of 28, in the list and the
+  sidebar) and, below it, Item check boxes, File name extensions and Hidden items, each ticked when on. Folder options >
+  View has five more options: hide protected operating system files, always show icons and never thumbnails, compact
+  view, the full path in the title bar (file system folders), and the pop-up description when the pointer rests on an
+  item (its name when cut off, then type, size and date modified). **Show hidden files no longer shows protected
+  system files** (hidden and system, such as `pagefile.sys` or a drive's `$RECYCLE.BIN`): they stay out of the list
+  until "Hide protected operating system files" (on by default, as in Explorer) is switched off; a breadcrumb's
+  drop-down follows the same two settings. `--import-explorer`
+  reads it (`ShowSuperHidden`) with the other four
+  (`UseCompactMode`, `IconsOnly`, `CabinetState\FullPath`, `ShowInfoTip`). The folder tree reads the two switches when
+  it is first shown, so a change shows there after a restart.
+- A folder with no remembered view opens in Large icons when it is your Pictures, Videos, Camera Roll or Screenshots
+  folder or inside one. Folder options > View has Apply to Folders (the open folder's view, sort, grouping and columns
+  become the default for every file system folder of its type, pictures or general, and what those folders remember is
+  forgotten) and Reset Folders (everything remembered and both defaults are forgotten). Both ask first.
+- The status bar ends with two buttons, Details and Large icons, the active view marked; not on Home. More starts with
+  Undo, Select all, Select none, Invert selection and Properties.
 
 ## 1.0.0 - 2026-11-14
 

@@ -289,6 +289,61 @@ type Pick = Box<dyn Fn(POINTL) -> Option<IDropTarget>>;
 /// effect the target reported (a right-drag menu's choice is known only then).
 pub type OnDrop = Box<dyn Fn(POINTL, &IDataObject) -> Option<AfterDrop>>;
 pub type AfterDrop = Box<dyn FnOnce(DROPEFFECT)>;
+/// Asked on every DragOver (before the target is picked): `Some` is a scroll to run now, with the drag image hidden.
+pub type AutoScroll = Box<dyn Fn(POINTL) -> Option<Box<dyn FnOnce()>>>;
+/// Where the window marks the drop target: `Some(pt)` while the target under `pt` takes the drop, None when no target
+/// does or the drag left, ended with Esc or dropped.
+pub type Mark = Box<dyn Fn(Option<POINTL>)>;
+
+/// Which way and how fast a window scrolls for a pointer `pos` px along an axis `len` px long, at `dpi`: 0 when it
+/// is not within 24 px (96 DPI) of either end, else -1 / 1 in the inner half of that zone and -2 / 2 in the outer
+/// half (nearer the edge; a pointer past it too). A window too small to leave a middle gives 0.
+pub fn edge_zone(pos: i32, len: i32, dpi: u32) -> i32 {
+    let zone = 24 * dpi.max(1) as i32 / 96;
+    if zone < 2 || len < 3 * zone {
+        return 0;
+    }
+    let (edge, sign) = if pos < zone { (pos, -1) } else if pos >= len - zone { (len - 1 - pos, 1) } else { return 0 };
+    sign * if edge < zone / 2 { 2 } else { 1 }
+}
+
+/// Paces an auto scroll along one axis: the pointer must stay in a zone 300 ms, then every 60 ms the window moves
+/// by the zone's rows. OLE calls DragOver over and over while the pointer rests, so no timer drives this.
+#[derive(Default)]
+pub struct EdgeScroll {
+    since: Option<(i32, std::time::Instant)>,
+    last: Option<std::time::Instant>,
+    seen: Option<std::time::Instant>,
+}
+
+impl EdgeScroll {
+    const DWELL: std::time::Duration = std::time::Duration::from_millis(300);
+    const STEP: std::time::Duration = std::time::Duration::from_millis(60);
+    /// A longer silence than this is another drag (OLE asks about every 63 ms, measured).
+    const GAP: std::time::Duration = std::time::Duration::from_millis(500);
+
+    /// The rows to scroll now for `zone` (`edge_zone`): signed, 0 when none is due.
+    pub fn step(&mut self, zone: i32, now: std::time::Instant) -> i32 {
+        if self.seen.is_some_and(|s| now.duration_since(s) > Self::GAP) {
+            *self = EdgeScroll::default();
+        }
+        self.seen = Some(now);
+        if zone == 0 {
+            *self = EdgeScroll { seen: Some(now), ..Default::default() };
+            return 0;
+        }
+        let (dir, since) = *self.since.get_or_insert((zone.signum(), now));
+        if dir != zone.signum() {
+            *self = EdgeScroll { since: Some((zone.signum(), now)), seen: Some(now), ..Default::default() };
+            return 0;
+        }
+        if now.duration_since(since) < Self::DWELL || self.last.is_some_and(|l| now.duration_since(l) < Self::STEP) {
+            return 0;
+        }
+        self.last = Some(now);
+        zone
+    }
+}
 
 /// One drop target registered on a window; forwards to whichever shell target `pick` returns.
 #[implement(IDropTarget)]
@@ -296,6 +351,8 @@ pub struct DropForwarder {
     hwnd: HWND,
     pick: Pick,
     on_drop: Option<OnDrop>,
+    scroll: Option<AutoScroll>,
+    mark: Option<Mark>,
     helper: Option<IDropTargetHelper>,
     current: RefCell<Option<IDropTarget>>,
     data: RefCell<Option<IDataObject>>,
@@ -306,7 +363,18 @@ impl DropForwarder {
         // The shell's drag image helper keeps the image moving over our own windows.
         // It is one object for the whole process, handed to every apartment without a proxy: drive it from one thread.
         let helper = unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) }.ok();
-        DropForwarder { hwnd, pick, on_drop: None, helper, current: RefCell::new(None), data: RefCell::new(None) }
+        DropForwarder { hwnd, pick, on_drop: None, scroll: None, mark: None, helper, current: RefCell::new(None), data: RefCell::new(None) }
+    }
+
+    fn mark(&self, at: Option<POINTL>) {
+        if let Some(m) = &self.mark {
+            m(at);
+        }
+    }
+
+    /// Marks `pt` when the target there answered with an effect, else nothing.
+    fn mark_taken(&self, r: &Result<()>, pt: POINTL, effect: *mut DROPEFFECT) {
+        self.mark((r.is_ok() && unsafe { *effect } != DROPEFFECT_NONE).then_some(pt));
     }
 }
 
@@ -325,6 +393,7 @@ impl IDropTarget_Impl for DropForwarder_Impl {
                 Ok(())
             }
         };
+        self.mark_taken(&r, *pt, pdweffect);
         if let Some(h) = &self.helper {
             let _ = unsafe { h.DragEnter(self.hwnd, data.as_ref(), &POINT { x: pt.x, y: pt.y }, *pdweffect) };
         }
@@ -332,6 +401,16 @@ impl IDropTarget_Impl for DropForwarder_Impl {
     }
 
     fn DragOver(&self, grfkeystate: MODIFIERKEYS_FLAGS, pt: &POINTL, pdweffect: *mut DROPEFFECT) -> Result<()> {
+        // The image must not be painted over rows that move; the row under the pointer changes, so pick runs after.
+        if let Some(run) = self.scroll.as_ref().and_then(|f| f(*pt)) {
+            if let Some(h) = &self.helper {
+                let _ = unsafe { h.Show(false) };
+            }
+            run();
+            if let Some(h) = &self.helper {
+                let _ = unsafe { h.Show(true) };
+            }
+        }
         let target = (self.pick)(*pt);
         let same = match (&target, &*self.current.borrow()) {
             (Some(a), Some(b)) => a.as_raw() == b.as_raw(),
@@ -339,6 +418,8 @@ impl IDropTarget_Impl for DropForwarder_Impl {
             _ => false,
         };
         if !same {
+            // Before the new target's DragEnter, which may fail and return here.
+            self.mark(None);
             let old = self.current.replace(target.clone());
             if let Some(old) = old {
                 let _ = unsafe { old.DragLeave() };
@@ -355,6 +436,7 @@ impl IDropTarget_Impl for DropForwarder_Impl {
                 Ok(())
             }
         };
+        self.mark_taken(&r, *pt, pdweffect);
         if let Some(h) = &self.helper {
             let _ = unsafe { h.DragOver(&POINT { x: pt.x, y: pt.y }, *pdweffect) };
         }
@@ -362,6 +444,8 @@ impl IDropTarget_Impl for DropForwarder_Impl {
     }
 
     fn DragLeave(&self) -> Result<()> {
+        // Esc ends a drag here too.
+        self.mark(None);
         if let Some(h) = &self.helper {
             let _ = unsafe { h.DragLeave() };
         }
@@ -378,6 +462,7 @@ impl IDropTarget_Impl for DropForwarder_Impl {
         if let Some(h) = &self.helper {
             let _ = unsafe { h.Drop(pdataobj.as_ref(), &POINT { x: pt.x, y: pt.y }, *pdweffect) };
         }
+        self.mark(None);
         *self.data.borrow_mut() = None;
         let current = self.current.take();
         // Before the target runs: the hook reads which destination names are free.
@@ -440,8 +525,13 @@ pub fn position_target(on_drop: Box<dyn Fn(POINTL)>) -> IDropTarget {
 
 /// Registers a forwarding drop target on `hwnd`. OLE must be initialized (`ComInit::ole`).
 pub fn register(hwnd: HWND, pick: Pick, on_drop: Option<OnDrop>) -> Result<()> {
-    let target: IDropTarget = DropForwarder { on_drop, ..DropForwarder::new(hwnd, pick) }.into();
-    unsafe { RegisterDragDrop(hwnd, &target) }
+    register_scrolling(hwnd, pick, on_drop, None, None).map(|_| ())
+}
+
+/// `register` with an auto scroll for the window (`AutoScroll`) and its mark on the target (`Mark`). Returns the target.
+pub fn register_scrolling(hwnd: HWND, pick: Pick, on_drop: Option<OnDrop>, scroll: Option<AutoScroll>, mark: Option<Mark>) -> Result<IDropTarget> {
+    let target: IDropTarget = DropForwarder { on_drop, scroll, mark, ..DropForwarder::new(hwnd, pick) }.into();
+    unsafe { RegisterDragDrop(hwnd, &target) }.map(|_| target)
 }
 
 /// Removes the drop target from `hwnd`; errors are ignored.
@@ -629,6 +719,150 @@ mod tests {
             fwd.Drop(&data, keys, POINTL { x: 300, y: 0 }, &mut effect).unwrap();
         }
         assert!(log.borrow().is_empty());
+    }
+
+    #[test]
+    fn forwarder_scrolls_before_it_looks_the_target_up_again() {
+        let _one = one_helper_user();
+        let _c = ComInit::ole();
+        let fx = fixture("scroll");
+        let f = ShellFolder::parse(fx.0.to_str().unwrap()).unwrap();
+        let items = f.enumerate().unwrap();
+        let data = data_object(&f, &[items.iter().find(|i| !i.is_folder()).unwrap()], HWND::default()).unwrap();
+        let log = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let inner: IDropTarget = Recorder(log.clone()).into();
+        let (pick_log, ask_log) = (log.clone(), log.clone());
+        let fwd: IDropTarget = DropForwarder {
+            scroll: Some(Box::new(move |p| {
+                ask_log.borrow_mut().push("asked");
+                let run_log = ask_log.clone();
+                (p.y > 100).then(|| Box::new(move || run_log.borrow_mut().push("scrolled")) as Box<dyn FnOnce()>)
+            })),
+            ..DropForwarder::new(HWND::default(), Box::new(move |_| {
+                pick_log.borrow_mut().push("pick");
+                Some(inner.clone())
+            }))
+        }
+        .into();
+        let keys = MODIFIERKEYS_FLAGS(MK_LBUTTON.0);
+        let mut effect = DROPEFFECT_COPY;
+        unsafe {
+            fwd.DragEnter(&data, keys, POINTL { x: 0, y: 0 }, &mut effect).unwrap();
+            log.borrow_mut().clear();
+            fwd.DragOver(keys, POINTL { x: 0, y: 200 }, &mut effect).unwrap();
+            assert_eq!(*log.borrow(), ["asked", "scrolled", "pick"]);
+            log.borrow_mut().clear();
+            fwd.DragOver(keys, POINTL { x: 0, y: 5 }, &mut effect).unwrap();
+            assert_eq!(*log.borrow(), ["asked", "pick"]);
+            fwd.DragLeave().unwrap();
+        }
+    }
+
+    /// A shell target that answers `effect` everywhere; `refuse` fails its DragEnter.
+    #[implement(IDropTarget)]
+    struct Answers(DROPEFFECT, bool);
+
+    impl IDropTarget_Impl for Answers_Impl {
+        fn DragEnter(&self, _: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, _: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
+            unsafe { *e = self.0 };
+            if self.1 { Err(windows::Win32::Foundation::E_FAIL.into()) } else { Ok(()) }
+        }
+        fn DragOver(&self, _: MODIFIERKEYS_FLAGS, _: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
+            unsafe { *e = self.0 };
+            Ok(())
+        }
+        fn DragLeave(&self) -> Result<()> {
+            Ok(())
+        }
+        fn Drop(&self, _: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, _: &POINTL, e: *mut DROPEFFECT) -> Result<()> {
+            unsafe { *e = self.0 };
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn forwarder_marks_only_a_target_that_takes_the_drop_and_clears_it_on_every_way_out() {
+        let _one = one_helper_user();
+        let _c = ComInit::ole();
+        let fx = fixture("mark");
+        let f = ShellFolder::parse(fx.0.to_str().unwrap()).unwrap();
+        let items = f.enumerate().unwrap();
+        let data = data_object(&f, &[items.iter().find(|i| !i.is_folder()).unwrap()], HWND::default()).unwrap();
+        // x < 100 takes the drop, 100..200 refuses it (NONE), 200..300 fails its DragEnter, beyond: no target.
+        let (takes, refuses, fails): (IDropTarget, IDropTarget, IDropTarget) = (Answers(DROPEFFECT_COPY, false).into(), Answers(DROPEFFECT_NONE, false).into(), Answers(DROPEFFECT_COPY, true).into());
+        let log = std::rc::Rc::new(RefCell::new(Vec::<Option<i32>>::new()));
+        let seen = log.clone();
+        let fwd: IDropTarget = DropForwarder {
+            mark: Some(Box::new(move |p| seen.borrow_mut().push(p.map(|p| p.x)))),
+            ..DropForwarder::new(HWND::default(), Box::new(move |p| match p.x {
+                0..100 => Some(takes.clone()),
+                100..200 => Some(refuses.clone()),
+                200..300 => Some(fails.clone()),
+                _ => None,
+            }))
+        }
+        .into();
+        let keys = MODIFIERKEYS_FLAGS(MK_LBUTTON.0);
+        let mut effect = DROPEFFECT_COPY;
+        let last = || *log.borrow().last().unwrap();
+        unsafe {
+            fwd.DragEnter(&data, keys, POINTL { x: 10, y: 0 }, &mut effect).unwrap();
+            assert_eq!(last(), Some(10), "a target that takes it is marked at once");
+            fwd.DragOver(keys, POINTL { x: 20, y: 0 }, &mut effect).unwrap();
+            assert_eq!(last(), Some(20));
+            fwd.DragOver(keys, POINTL { x: 150, y: 0 }, &mut effect).unwrap();
+            assert_eq!(last(), None, "a target that refuses it is not");
+            fwd.DragOver(keys, POINTL { x: 10, y: 0 }, &mut effect).unwrap();
+            assert!(fwd.DragOver(keys, POINTL { x: 250, y: 0 }, &mut effect).is_err());
+            assert_eq!(last(), None, "a failing DragEnter leaves no mark");
+            fwd.DragOver(keys, POINTL { x: 400, y: 0 }, &mut effect).unwrap();
+            assert_eq!(last(), None, "no target");
+            fwd.DragOver(keys, POINTL { x: 30, y: 0 }, &mut effect).unwrap();
+            assert_eq!(last(), Some(30));
+            fwd.DragLeave().unwrap();
+            assert_eq!(last(), None, "leave (and Esc, which ends as a leave)");
+            fwd.DragEnter(&data, keys, POINTL { x: 40, y: 0 }, &mut effect).unwrap();
+            assert_eq!(last(), Some(40));
+            fwd.Drop(&data, keys, POINTL { x: 40, y: 0 }, &mut effect).unwrap();
+            assert_eq!(last(), None, "drop");
+        }
+    }
+
+    #[test]
+    fn edge_zone_has_an_inner_and_an_outer_half() {
+        // 96 DPI: zones of 24 px, outer half 12 px.
+        assert_eq!([edge_zone(0, 400, 96), edge_zone(11, 400, 96), edge_zone(12, 400, 96), edge_zone(23, 400, 96), edge_zone(24, 400, 96)], [-2, -2, -1, -1, 0]);
+        assert_eq!([edge_zone(375, 400, 96), edge_zone(376, 400, 96), edge_zone(387, 400, 96), edge_zone(388, 400, 96), edge_zone(399, 400, 96)], [0, 1, 1, 2, 2]);
+        assert_eq!(edge_zone(-5, 400, 96), -2, "past the top edge");
+        assert_eq!(edge_zone(405, 400, 96), 2, "past the bottom edge");
+        assert_eq!(edge_zone(200, 400, 96), 0);
+    }
+
+    #[test]
+    fn edge_zone_scales_with_dpi_and_needs_room() {
+        assert_eq!(edge_zone(40, 400, 192), -1, "48 px at 200%");
+        assert_eq!(edge_zone(40, 400, 96), 0);
+        assert_eq!(edge_zone(10, 71, 96), 0, "no middle left");
+        assert_eq!(edge_zone(10, 72, 96), -2);
+        assert_eq!(edge_zone(0, 0, 96), 0);
+    }
+
+    #[test]
+    fn edge_scroll_waits_300_ms_then_steps_every_60() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let mut s = EdgeScroll::default();
+        let got: Vec<i32> = [0, 100, 299, 300, 330, 360, 420, 480].iter().map(|&ms| s.step(1, at(ms))).collect();
+        assert_eq!(got, [0, 0, 0, 1, 0, 1, 1, 1]);
+        assert_eq!(s.step(2, at(540)), 2, "the outer half keeps the dwell and doubles the rows");
+        assert_eq!(s.step(0, at(600)), 0, "leaving the zone resets");
+        assert_eq!(s.step(1, at(610)), 0);
+        assert_eq!(s.step(1, at(900)), 0);
+        assert_eq!(s.step(1, at(911)), 1);
+        assert_eq!(s.step(-1, at(980)), 0, "the other edge starts over");
+        assert_eq!(s.step(-1, at(1290)), -1);
+        assert_eq!(s.step(-1, at(2000)), 0, "a long silence is another drag");
     }
 
     #[test]

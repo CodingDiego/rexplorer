@@ -173,7 +173,9 @@ Privacy switches (`show_recent`, `show_frequent`) and a Clear button for the Ctr
 (`check_updates`, off by default; see "Update check" below). View: hidden files, hide extensions (folder lists and search results alike; ZIP and CAB files count as files, and a
 rename keeps the hidden extension), status bar
 (`show_status`), shell preview handlers in the preview pane (`preview_handlers`), check boxes to select items
-(`item_checkboxes`), and the search and hover-preview delays (clamped to 50..5000 and 200..10000 ms). Search: whether a
+(`item_checkboxes`), hiding protected operating system files (`show_protected`), icons instead of thumbnails
+(`never_thumbnails`), compact view (`compact_view`), the full path in the title bar (`full_path_title`), pop-up
+descriptions (`item_tips`), Apply to Folders and Reset Folders, and the search and hover-preview delays (clamped to 50..5000 and 200..10000 ms). Search: whether a
 walk of a non-indexed place enters system folders (`search_system`) and archives such as ZIP and CAB (`search_archives`).
 Every change is written to the active profile in settings.ini and applies at once; Restore defaults resets one tab.
 
@@ -326,10 +328,11 @@ Folders may be paths, `shell:` names, `::{CLSID}` strings, UNC paths or .rar pat
 work too, since rexplorer made the default (`--register`) is started as `explorer.exe`: `/select,<path>` (also `/select,` followed by
 the path as the next argument), `/e,<path>`, `/root,<path>`, `/n`, `/separate`, chained with commas
 (`/n,/e,/select,C:\x`); a file path opens its folder with the file selected (.zip and .rar files open as folders); a
-trailing backslash, or the trailing quote some callers leave (`"C:\"` arrives as `C:"`), is dropped. Anything
-else Explorer-style (`/idlist,...`, an unknown `/` switch, URLs such as `ms-settings:display`,
-`shell:AppsFolder\<app>`) is handed verbatim to `C:\Windows\explorer.exe` (with CreateProcess, never through App
-Paths) and the process exits. A second launch hands its folders (and `--search`) to the running window and
+trailing backslash, or the trailing quote some callers leave (`"C:\"` arrives as `C:"`), is dropped; an unknown `/`
+switch is skipped, as Explorer does. An `http:`, `https:`, `mailto:` or `ms-settings:` link or `shell:AppsFolder\<app>`
+that is the only argument is opened by itself, and an `/idlist,...` without a path goes to `C:\Windows\explorer.exe`
+(with CreateProcess, never through App Paths), rebuilt from its switches and handle; the process then exits. A link
+beside anything else, or any other `scheme:` text, is refused ("Cannot open"). A second launch hands its folders (and `--search`) to the running window and
 exits (36-78 ms measured from process creation to the new tab's title); a second launch without folders (Win+E once
 it is the default) opens a tab at the profile's start place. One instance runs per settings folder, so a launch with
 another `%APPDATA%` (the smoke test) runs on its own. A plain first launch opens a tab at the start place, as
@@ -414,6 +417,11 @@ already there changes in place, a new one goes to the top of the profile's secti
 | `Advanced\ShowStatusBar` | `show_status` |
 | `Advanced\ShowPreviewHandlers` | `preview_handlers` |
 | `Advanced\AutoCheckSelect` | `item_checkboxes` |
+| `Advanced\ShowSuperHidden` | `show_protected` |
+| `Advanced\UseCompactMode` | `compact_view` |
+| `Advanced\IconsOnly` | `never_thumbnails` |
+| `Advanced\ShowInfoTip` | `item_tips` |
+| `CabinetState\FullPath` | `full_path_title` |
 | `Advanced\LaunchTo` (1 This PC, 2 Home, 3 Downloads) | `start` |
 | `ShowRecent`, `ShowFrequent` | `show_recent`, `show_frequent` |
 | `ShellState` flag "double-click to open" | `single_click` (when it is off) |
@@ -463,7 +471,8 @@ taskbar and the Start menu stay Explorer.
 | Win+E, the taskbar's File Explorer icon, Start's "File Explorer" | rexplorer, at the start place (Home) | `HKCU\Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\{open, opennewwindow}\command` = `"<exe>"` |
 | Programs that run `explorer.exe` by bare name through `ShellExecute` (`explorer.exe /select,<file>`, `explorer.exe <folder>`) | rexplorer, with the arguments above | `HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths\explorer.exe` = the exe, `Path` = its folder |
 | Right-click, Shift+F10 or the Menu key on the desktop | rexplorer's menu | `<Startup>\rexplorer desktop menu.lnk` runs `rexplorer --desktop` at sign-in; `--register` also starts it |
-| Programs that start `C:\Windows\explorer.exe` with `CreateProcess`, or call `SHOpenFolderAndSelectItems` (Chrome-style "Show in folder") | still Explorer | not reachable per-user |
+| Programs that call `SHOpenFolderAndSelectItems` (Chrome-style "Show in folder") | rexplorer, the files selected | Windows looks for a window at the folder in its window list (`IShellWindows`), where each rexplorer window is listed at its active tab's folder while rexplorer is the folder handler; with none there it starts the folder handler (first row) and waits for its window |
+| Programs that start `C:\Windows\explorer.exe` with `CreateProcess` | still Explorer | not reachable per-user |
 | The desktop itself (icons, wallpaper), the taskbar, Start, other programs' Open / Save dialogs, Explorer windows already open | still Explorer | untouched |
 
 Each command key also gets an empty `DelegateExecute` value, which stops Windows from using Explorer's own handler.
@@ -610,6 +619,9 @@ the version resource) with the newest Windows SDK `rc.exe` it finds. Without the
 
 ### Smoke test
 
+`scripts\headless.ps1 <script> [options]` runs either script below on a hidden desktop, so no window appears or takes
+the focus while you use the PC (checks that need the real desktop are skipped there).
+
 `scripts\smoke.ps1` drives the release exe: startup, the 100k-file folder (`%TEMP%\rexplorer-bench`, populated
 in about 300 ms from process start), columns, keyboard navigation, live update, the not-found fallback (error,
 no Explorer window), the Explorer hotkey, tabs, the single-instance hand-off, first-run settings, `--help`,
@@ -643,16 +655,15 @@ entry exist (no association key), after `--register` the five command keys, App 
 Startup shortcut appear, then all of it is gone, the scratch key included; the real keys, App Paths, Start menu and
 Startup folder are never written), install-scripts (`master-install.ps1 -Quiet` then `restore-explorer.ps1
 -RemoveProgram -Quiet` on the same scratch places: the install, both shortcuts, the folder keys and a `.reg` backup
-appear, then nothing of them is left) and explorer-args (`/select,<file>` selects it, `/e,<dir>` and `<dir>\` open
-it; `/idlist,x` and `/zzz /e,<dir>` exit within 2 s, handed to Explorer, which opens `<dir>` for the second; that
-window is closed). `-Only <regex>` runs the matching checks. The whole run uses a scratch `APPDATA` and
+appear, then nothing of them is left) and explorer-args (`/select,<file>` selects it; `/e,<dir>`, `<dir>\`,
+`/zzz /e,<dir>` and `/idlist,:0:0,<dir>` open it; no Explorer window). `-Only <regex>` runs the matching checks. The whole run uses a scratch `APPDATA` and
 `LOCALAPPDATA`, so the user's settings, window placement and open rexplorer window are never touched;
 `REXPLORER_INSTALL_DIR`, `REXPLORER_REG_BASE`, `REXPLORER_PROGRAMS_DIR` and `REXPLORER_STARTUP_DIR` point at
 scratch places for the whole run. The checks drive the app with `WM_COMMAND` posted to its own window instead of
 keystrokes; the dnd drag is the only real input, sent only after 5 s without keyboard or mouse input, and it is let
 go over rexplorer if the foreground leaves it. The clipboard is saved and restored around the command bar check.
 `-Hosted` (the CI job) SKIPs the checks that need a desktop someone could be using: perf and handoff (timings for a
-known machine), explorer-hotkey and explorer-args (windows in the user's Explorer shell), share (the foreground)
+known machine), explorer-hotkey (a window in the user's Explorer shell), share (the foreground)
 and dnd (real input). `pin` and `home-open` change this user's Quick Access, Recent
 list and file classes, so they SKIP unless `-UserState` is given. The `accessibility` check walks the MSAA tree of
 every visible child window on Home and in a folder with the preview pane on, and fails on any unnamed focusable or

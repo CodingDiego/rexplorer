@@ -33,6 +33,12 @@ pub const CN_DROPDOWN: u32 = 0x9013;
 /// A dropdown asked by keyboard for crumb `index`; place it with `menu_point`.
 pub const CN_DROPDOWN_KEY: u32 = 0x9014;
 
+/// The user right-clicked the bar: its Copy address and Edit address menu, at the cursor.
+pub const CN_CONTEXT: u32 = 0x9015;
+
+/// The same asked by keyboard (Shift+F10, the Menu key) with crumb `index` focused; place it with `menu_point`.
+pub const CN_CONTEXT_KEY: u32 = 0x9016;
+
 /// The `CN_DROPDOWN` index of the folder icon left of the crumbs: the desktop's places (Explorer's root chevron).
 pub const ROOT: usize = usize::MAX;
 
@@ -280,6 +286,17 @@ pub fn menu_point(hwnd: HWND, index: usize) -> POINT {
     }
 }
 
+/// Marks the crumb under screen point `pt` (None: none) as where a drag would drop, drawn as the hover: no mouse message
+/// reaches the bar during a drag.
+pub fn drag_mark(hwnd: HWND, pt: Option<POINT>) {
+    let crumb = pt.and_then(|p| crumb_at_screen(hwnd, p.x, p.y));
+    unsafe {
+        if let Some(st) = state(hwnd) {
+            set_hover(hwnd, st, crumb.map_or(Hit::Empty, Hit::Crumb));
+        }
+    }
+}
+
 /// Crumb under screen point (x, y); not a chevron, the overflow or the empty field.
 pub fn crumb_at_screen(hwnd: HWND, x: i32, y: i32) -> Option<usize> {
     unsafe {
@@ -400,6 +417,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                     _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
                 }
+            }
+            // The keyboard's menu comes with (-1, -1) in the low 32 bits only.
+            WM_CONTEXTMENU => {
+                let code = if lparam.0 as i32 == -1 { CN_CONTEXT_KEY } else { CN_CONTEXT };
+                notify(hwnd, code, st.focus.min(st.crumbs.len().saturating_sub(1)));
             }
             WM_MOUSEMOVE => {
                 if !st.tracking {
@@ -825,6 +847,13 @@ mod tests {
             NOTES.with(|n| n.borrow_mut().clear());
             SendMessageW(bc, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(LPARAM(click_x as isize | (5 << 16))));
             assert_eq!(NOTES.with(|n| n.borrow().clone()), [(CN_CRUMB, 1)], "Enter sends what a click on that crumb sends");
+            // The context menu: a right click's message (the cursor places it) and the keyboard's (-1, -1 in the low 32 bits,
+            // placed under the focused crumb).
+            NOTES.with(|n| n.borrow_mut().clear());
+            SendMessageW(bc, WM_CONTEXTMENU, Some(WPARAM(bc.0 as usize)), Some(LPARAM(100 | (50 << 16))));
+            SendMessageW(bc, WM_CONTEXTMENU, Some(WPARAM(bc.0 as usize)), Some(LPARAM(-1)));
+            SendMessageW(bc, WM_CONTEXTMENU, Some(WPARAM(bc.0 as usize)), Some(LPARAM(0xFFFF_FFFF)));
+            assert_eq!(NOTES.with(|n| n.borrow().clone()), [(CN_CONTEXT, 1), (CN_CONTEXT_KEY, 1), (CN_CONTEXT_KEY, 1)]);
             set_crumbs(bc, &["a".to_string()]);
             assert_eq!(at(), 0, "clamped when the crumbs shrink");
             NOTES.with(|n| n.borrow_mut().clear());

@@ -19,6 +19,9 @@ makes its 100,000-file folder; `-Only <regex>` for a subset). It runs every inst
 `%LOCALAPPDATA%`, so it does not touch your settings. CI runs it with `-Hosted` (see the README), then
 `scripts\budgets.ps1` with hosted values.
 
+To keep using the PC meanwhile, run either through `scripts\headless.ps1`, for example
+`scripts\headless.ps1 scripts\smoke.ps1`: it uses a hidden desktop, so no window appears or takes the focus.
+
 CI also builds with the minimum supported Rust (`rust-version` in `Cargo.toml`, the `msrv` job), so do not use an
 API newer than that version; raise `rust-version` on purpose if you must. Code outside tests may not call
 `unwrap()` or `expect()` (a crate-level clippy deny in both crates): handle the error, or degrade with a beep or a

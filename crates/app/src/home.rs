@@ -409,10 +409,13 @@ fn sort_text(e: &Entry, col: usize) -> &str {
 /// order. None keeps the shell's (newest opened first).
 fn order<'a>(shown: &mut [usize], sort: Option<(usize, bool)>, key: impl Fn(usize, usize) -> &'a str) {
     let Some((col, desc)) = sort else { return };
-    shown.sort_by(|&a, &b| {
+    // StrCmpLogicalW is the system's comparison, not proven a total order: the shared sort cannot panic on it.
+    let order = rexplorer_core::folder::sort_order(shown, |&a, &b| {
         let o = unsafe { windows::Win32::UI::Shell::StrCmpLogicalW(&HSTRING::from(key(a, col)), &HSTRING::from(key(b, col))) }.cmp(&0);
         if desc { o.reverse() } else { o }
     });
+    let sorted: Vec<usize> = order.iter().map(|&i| shown[i]).collect();
+    shown.copy_from_slice(&sorted);
 }
 
 /// Keyboard move over `n` entries (`tiles` tiles in rows of `per_row`, then the table's rows): Left/Right and
@@ -795,6 +798,22 @@ pub fn selection(hwnd: HWND) -> (Vec<usize>, Option<usize>) {
         let Some(s) = state(hwnd) else { return (Vec::new(), None) };
         let sel = (0..s.count()).filter(|&e| s.selected[e]).filter_map(|e| s.entry(e).map(|x| x.index)).collect();
         (sel, s.focus.and_then(|e| s.entry(e)).map(|x| x.index))
+    }
+}
+
+/// Marks the tile under screen point `pt` (None: none) as where a drag would drop, drawn as the hover: no mouse message
+/// reaches the page during a drag.
+pub fn drag_mark(hwnd: HWND, pt: Option<POINT>) {
+    unsafe {
+        let Some(s) = state(hwnd) else { return };
+        let h = pt.and_then(|mut p| {
+            let _ = ScreenToClient(hwnd, &mut p);
+            entry_at(hwnd, s, LPARAM(((p.y as isize) << 16) | (p.x as isize & 0xFFFF)))
+        });
+        if s.hover != h {
+            s.hover = h;
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
     }
 }
 

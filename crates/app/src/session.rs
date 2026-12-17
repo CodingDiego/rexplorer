@@ -41,16 +41,28 @@ pub struct FolderView {
     pub cols: Vec<(u32, i32)>,
 }
 
+/// folders.txt keys of the defaults "Apply to Folders" stores: no path starts with `*`, so an older build reads them
+/// as two folders nobody opens.
+pub const DEFAULT_GENERAL: &str = "*general";
+pub const DEFAULT_PICTURES: &str = "*pictures";
+
 const MAX_FOLDERS: usize = 500;
-const MAX_COLS: usize = 32;
-const MAX_LINE: usize = 2048;
+/// Every column the Choose Details dialog can check (core's `all_columns` asks up to 1000 indices). 1.0.0 kept 32 and
+/// skips a line longer than 2048 bytes: it still opens the file and forgets only that folder's view.
+const MAX_COLS: usize = 1000;
+/// Room for MAX_COLS `index:width` pairs and a long path.
+const MAX_LINE: usize = 16 * 1024;
 
 impl Session {
     /// Stores `fv` for the folder as the most recent, dropping the oldest past the cap.
     pub fn remember(&mut self, key: &str, fv: FolderView) {
         self.folders.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
         self.folders.insert(0, (key.to_string(), fv));
-        self.folders.truncate(MAX_FOLDERS);
+        // The oldest folder goes, never a default.
+        while self.folders.len() > MAX_FOLDERS {
+            let Some(i) = self.folders.iter().rposition(|(k, _)| !k.starts_with('*')) else { break };
+            self.folders.remove(i);
+        }
     }
 }
 
@@ -150,7 +162,8 @@ pub fn parse(text: &str) -> Session {
         match k {
             "format" => version = Some(v),
             "tab" => {
-                if !v.is_empty() {
+                // Longer than any Windows path: Windows takes 12 s to refuse a damaged 40,000-character one.
+                if !v.is_empty() && v.encode_utf16().count() < 32_767 {
                     s.tabs.push(v.to_string())
                 }
             }
@@ -232,6 +245,30 @@ pub fn load() -> Session {
     s
 }
 
+/// Windows starts the app again after a restart for an update or a patch, never after a crash or a hang (the crash
+/// handler's `--recover` does that).
+pub const RESTART_FLAGS: windows::Win32::System::Recovery::REGISTER_APPLICATION_RESTART_FLAGS =
+    windows::Win32::System::Recovery::REGISTER_APPLICATION_RESTART_FLAGS(windows::Win32::System::Recovery::RESTART_NO_CRASH.0 | windows::Win32::System::Recovery::RESTART_NO_HANG.0);
+
+/// The arguments Windows restarts a window's process with: the main window `--restart` (its tabs are in the session
+/// file); a separate window `--new-window` and its tabs' places, those a command line may carry (`new_window_args`),
+/// as many as fit Windows' 1024 characters.
+pub fn restart_command(secondary: bool, names: &[&str]) -> String {
+    if !secondary {
+        return "--restart".into();
+    }
+    let mut line = String::from("--new-window");
+    for n in names {
+        let Some(place) = crate::instance::new_window_args(n).into_iter().nth(1) else { continue };
+        let arg = format!(" {}", rexplorer_core::crash::quote_arg(&place));
+        if line.len() + arg.len() >= 1024 {
+            break;
+        }
+        line.push_str(&arg);
+    }
+    line
+}
+
 pub fn save(s: &Session) {
     let p = path();
     if let Some(dir) = p.parent() {
@@ -291,6 +328,66 @@ mod tests {
             preview_width: 500,
             ..Session::default()
         }
+    }
+
+    fn stored<'a>(s: &'a Session, key: &str) -> Option<&'a FolderView> {
+        s.folders.iter().find(|(k, _)| k == key).map(|(_, f)| f)
+    }
+
+    fn default_fv(view: &str, col: u32) -> FolderView {
+        FolderView { view: view.into(), sort: (col, true), group: Some(2), cols: vec![(0, 300), (3, 0)] }
+    }
+
+    #[test]
+    fn the_two_defaults_round_trip_through_folders_txt() {
+        let mut s = Session::default();
+        s.remember("C:\\a", default_fv("details", 1));
+        s.remember(DEFAULT_GENERAL, default_fv("tiles", 3));
+        s.remember(DEFAULT_PICTURES, default_fv("icons", 0));
+        let (back, extra) = parse_folders(&format_folders(&s.folders, &[]));
+        assert_eq!(back, s.folders);
+        assert!(extra.is_empty());
+        assert_eq!(stored(&s, DEFAULT_PICTURES).map(|f| f.view.as_str()), Some("icons"));
+        assert_eq!(stored(&s, DEFAULT_GENERAL).map(|f| f.sort), Some((3, true)));
+    }
+
+    #[test]
+    fn the_defaults_survive_the_cap_on_remembered_folders() {
+        let mut s = Session::default();
+        s.remember(DEFAULT_GENERAL, default_fv("tiles", 0));
+        for i in 0..MAX_FOLDERS + 20 {
+            s.remember(&format!("C:\\f{i}"), default_fv("details", 0));
+        }
+        assert_eq!(s.folders.len(), MAX_FOLDERS);
+        assert!(stored(&s, DEFAULT_GENERAL).is_some(), "the oldest entry was the default, and stayed");
+        assert!(stored(&s, "C:\\f0").is_none(), "an old folder went instead");
+    }
+
+    #[test]
+    fn restart_command_brings_back_the_window() {
+        assert_eq!(restart_command(false, &[r"C:\x", "y"]), "--restart", "the main window's tabs are in the session file");
+        assert_eq!(restart_command(true, &[r"C:\", r"C:\a b", "ftp://bob:pw@h/", ""]), r#"--new-window "C:\\" "C:\a b""#, "no password, a root's quote kept");
+        let v: Vec<u16> = format!("x {}\0", restart_command(true, &[r"C:\", r"D:\a b\"])).encode_utf16().collect();
+        let mut n = 0;
+        let argv = unsafe { windows::Win32::UI::Shell::CommandLineToArgvW(windows::core::PCWSTR(v.as_ptr()), &mut n) };
+        let got: Vec<String> = (1..n as usize).map(|i| unsafe { (*argv.add(i)).to_string().unwrap() }).collect();
+        unsafe { windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(argv as _))) };
+        assert_eq!(got, ["--new-window", r"C:\", r"D:\a b\"]);
+        let long = "C:\\".to_string() + &"a".repeat(200);
+        assert!(restart_command(true, &[long.as_str(); 10]).len() < 1024, "Windows' limit");
+    }
+
+    #[test]
+    fn the_restart_registration_reads_back() {
+        use windows::Win32::System::Recovery::GetApplicationRestartSettings;
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let line = restart_command(true, &[r"C:\Windows"]);
+        unsafe { windows::Win32::System::Recovery::RegisterApplicationRestart(&windows::core::HSTRING::from(line.as_str()), RESTART_FLAGS) }.unwrap();
+        let (mut buf, mut len, mut flags) = ([0u16; 1024], 1024u32, 0u32);
+        unsafe { GetApplicationRestartSettings(GetCurrentProcess(), Some(windows::core::PWSTR(buf.as_mut_ptr())), &mut len, Some(&mut flags)) }.unwrap();
+        let _ = unsafe { windows::Win32::System::Recovery::UnregisterApplicationRestart() };
+        assert_eq!(String::from_utf16_lossy(&buf[..len as usize]).trim_end_matches('\0'), line);
+        assert_eq!(flags, 3, "RESTART_NO_CRASH | RESTART_NO_HANG: an update or a patch only");
     }
 
     #[test]
@@ -355,6 +452,7 @@ mod tests {
 
     #[test]
     fn clamping_and_unknown_lines() {
+        assert_eq!(parse(&format!("tab={}\ntab=C:\\b\n", "t".repeat(40_000))).tabs, [r"C:\b"], "no path is that long");
         let s = parse("junk\nfoo=bar\ntab=a\ntab=b\nactive=9\ntree_width=5\npreview_width=99999\n");
         assert_eq!(s.active, 1);
         assert_eq!(s.tree_width, 120);
@@ -462,10 +560,10 @@ mod tests {
         assert_eq!(s.folders.iter().filter(|(k, _)| k.eq_ignore_ascii_case("C:\\a")).count(), 1);
         assert_eq!(s.folders[0].1.view, "details");
         assert!(parse_folders("junk\nicons\tx\t1\t-\t\tC:\\a\n").0.is_empty());
-        let cols = (0..40).map(|i| format!("{i}:99999")).collect::<Vec<_>>().join(",");
+        let cols = (0..1200).map(|i| format!("{i}:99999")).collect::<Vec<_>>().join(",");
         let p = parse_folders(&format!("icons\t0\t0\t-\t{cols}\tC:\\a\n")).0;
-        assert_eq!((p[0].1.cols.len(), p[0].1.cols[0].1), (32, 4000));
-        assert!(parse_folders(&format!("icons\t0\t0\t-\t\tC:\\{}\n", "x".repeat(3000))).0.is_empty());
+        assert_eq!((p[0].1.cols.len(), p[0].1.cols[0].1), (MAX_COLS, 4000));
+        assert!(parse_folders(&format!("icons\t0\t0\t-\t\tC:\\{}\n", "x".repeat(MAX_LINE))).0.is_empty());
         let ftp = [("ftp://u:pw@h/x".to_string(), fv("icons", (0, false), None, &[]))];
         assert!(!format_folders(&ftp, &[]).contains("pw"));
     }
@@ -478,6 +576,11 @@ mod tests {
         let read = || std::fs::read_to_string(&p).map(|t| parse_folders(&t).0).unwrap_or_default();
         assert!(read().is_empty());
         let f = vec![("C:\\a".to_string(), fv("small", (2, true), Some(2), &[(0, 280), (2, 90)]))];
+        std::fs::write(&p, format_folders(&f, &[])).unwrap();
+        assert_eq!(read(), f);
+        // More than 32 columns (More... checks any number) survive a restart, up to every column a folder has.
+        let many: Vec<(u32, i32)> = (0..1000).map(|i| (i, 4000)).collect();
+        let f = vec![(format!("C:\\{}", "p".repeat(2000)), fv("details", (0, false), None, &many))];
         std::fs::write(&p, format_folders(&f, &[])).unwrap();
         assert_eq!(read(), f);
         let _ = std::fs::remove_dir_all(&dir);
