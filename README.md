@@ -722,7 +722,7 @@ live switch and FTP browsing (not copying or uploading from rexplorer's window) 
 test found Folder options off the screen at 225 % and list icons that kept their size after a scale change; the
 fixes are proven by tests, not seen again under the real Windows settings), screen readers (the data is there;
 nobody has listened), MTP phones, OneDrive placeholders and the desktop icons view (`--desktop-icons` shows the
-desktop and follows it; its menu, rename, delete and drops were never run), and five built since 1.0.0: the reopen
+desktop and follows it; its menu, rename, delete and drops were never run), and five more that are only partly proven: the reopen
 after a restart for an update (not run through a real update), Continue in the "You don't currently have
 permission" question and a share's sign-in box, Restore all items on a real Recycle Bin, the sidebar's touch
 panning, and the address bar's and search box's drop-down (it stays light in a dark theme, its rows overlap at

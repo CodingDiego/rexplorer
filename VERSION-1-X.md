@@ -126,9 +126,10 @@ Automation clients read through Windows' bridge. None of it has been tried with 
   of their own while the main window replaces its font (checked by WM_GETFONT).
   *Left 2026-11-13:* the user sets Text size to 150, 200 and 225% and looks for clipped text.
   *Status 2026-12-18:* closed. With `TextScaleFactor` set in the registry, as Windows stores it, the list's rows were
-  28, 42 and 63 pixels at 100, 150 and 225 % on Windows Server 2025 and 2022 (run 50256376305): the heights the smoke
-  checks `look-text-size` and `fit` measure at a forced 225 % before every release. Left in #121: one look with the
-  size applied by Windows on a real PC, and a menu's check mark, which does not grow with the text.
+  28, 42 and 63 pixels at 100, 150 and 225 % on Windows Server 2025 and 2022 (run 50256376305). Before every release,
+  at a forced 225 %, `look-text-size` checks the list's layout (it reports the same 28 and 63 pixels there) and `fit`
+  checks that the dialogs stay inside the work area with OK in reach. Left in #121: one look with the size applied by
+  Windows on a real PC, and a menu's check mark, which does not grow with the text.
 - [x] **[should] An accessibility check in the smoke test.** ([#25](https://github.com/CodingDiego/rexplorer/issues/25)) *Done when:* an automated pass walks the UIA tree and fails on unnamed
   interactive elements.
   *Status 2026-11-10:* `scripts/smoke.ps1` check `accessibility` (`:1172`), with a commented exclusion list. Never

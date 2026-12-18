@@ -37,9 +37,10 @@ upgrade, run the new `rexplorer.exe --install`. `docs/USER-GUIDE.md` walks throu
 - This PC shows each drive's free space with a bar, in Tiles grouped as Devices and drives, Network locations and Folders. Network finds the
   devices Explorer finds.
 - A folder's menu has Open in new tab and Open in new window; a search result or a recent file on Home has Open file
-  location. Files and folders on a drive get Compress to (ZIP, 7z, TAR). The Recycle Bin has Restore all items. The
-  address bar has Copy address and Edit address. Every sidebar row has the shell's own menu. The sidebar shows
-  Gallery when Windows has it.
+  location. Files and folders on a local drive get Windows 11's Compress to (ZIP, 7z, TAR). The Recycle Bin has
+  Restore all items, which also restores the items a filter hides. The address bar has Copy address and Edit
+  address. Sidebar rows have the shell's own menu (Properties, Eject, Map network drive...) when Windows answers for
+  them. The sidebar shows Gallery when Windows has it.
 - The address bar starts a program found in App Paths or on PATH, opens a file or an `http:`, `https:`, `mailto:` or
   `ms-settings:` link typed in it when the text is not a folder, and opens This PC, Downloads and the other known
   places by name.
@@ -49,7 +50,7 @@ upgrade, run the new `rexplorer.exe --install`. `docs/USER-GUIDE.md` walks throu
 - A folder you open that Windows refuses ("Access denied") is asked about again, so Windows shows its own "You don't
   currently have permission" question, or its sign-in box for a share.
 - When the folder a tab shows is deleted, renamed elsewhere or goes with its drive, the tab moves to the nearest
-  folder above it that still exists, and Back returns to it.
+  folder above it that still exists, or to This PC, and Back returns to it.
 - After a restart for an update, Windows starts rexplorer again with its tabs, when Windows is set to restart apps.
 - Folder options has "Open Win+E in a new window" (off by default).
 - After Send to > Compressed (zipped) folder, the new zip is selected and its name is ready to edit.
@@ -61,6 +62,8 @@ upgrade, run the new `rexplorer.exe --install`. `docs/USER-GUIDE.md` walks throu
 - Once rexplorer was the default file manager, a program's "Show in folder" opened the folder with nothing selected,
   and the program hung for over 15 seconds. Now the file is selected and the program goes on at once (in 1.0.0 too).
 - Opening Control Panel ended rexplorer (in 1.0.0 too).
+- A copy that Windows still runs for rexplorer when the last window closes now finishes: the process stays until the
+  copy ends, at most a minute after its last dialog.
 - A drop while the list reloaded, sorted or filtered went into the folder that had that row before, not the one under
   the pointer (in 1.0.0 too).
 - `master-install.ps1` never returned after making rexplorer the default file manager, and `install.ps1` waited the
