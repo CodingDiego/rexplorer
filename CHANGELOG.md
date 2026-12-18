@@ -6,8 +6,13 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 
 ## Unreleased
 
-- Arabic (`language=ar`, or `system` on an Arabic Windows), laid out right to left. No fluent reader has checked
-  it yet; the layout was seen on screenshots from a hosted runner.
+- Arabic (`language=ar`, or `system` on an Arabic Windows), laid out right to left. Its wording was reviewed by a
+  second model (GPT Astra) on 2026-12-18 and corrected; no person who reads Arabic has checked it yet. The layout
+  was seen on screenshots from a hosted runner.
+- In Arabic, a text that starts with a number reads from the right: the status bar shows "6 من العناصر" with the 6
+  at the right, where the sentence starts, not alone at the far left. Latin names such as "Windows (C:)" still read
+  left to right. The status bar joins its parts with the Arabic comma "،", and `--help` keeps each option
+  (`--install`, `--select <path>`) and the `rexplorer [options] [folder...]` line whole.
 - A new install asks whether rexplorer should look for new versions. The box is unchecked; `--check-updates` and
   `--no-check-updates`, or `-CheckUpdates` and `-NoCheckUpdates` in `install.ps1`, answer it ahead of time.
 - Update now: in the installed copy, the update notice can download and install the new version. It asks first, No

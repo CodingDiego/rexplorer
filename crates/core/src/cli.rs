@@ -283,22 +283,26 @@ const NAMES: [(&str, &dyn std::fmt::Display); 10] = [
     ("ini", &"settings.ini"),
 ];
 
-fn usage_with(describe: impl Fn(&'static str) -> String) -> String {
-    let mut s = "rexplorer [options] [folder...]\n".to_string();
+/// In a right-to-left language the command line and each option column sit between left-to-right marks (U+200E),
+/// so a right-to-left paragraph keeps `--install` and `[options]` whole instead of moving their dashes and brackets.
+fn usage_with(rtl: bool, describe: impl Fn(&'static str) -> String) -> String {
+    let ltr = |t: &str| if rtl { format!("\u{200E}{t}\u{200E}") } else { t.to_string() };
+    let mut s = ltr("rexplorer [options] [folder...]") + "\n";
+    // Padded by the option column, so the descriptions line up whatever their length (the marks count as columns).
+    let w = if rtl { 22 } else { 20 };
     for (opt, key) in OPTS {
-        // Padded by the option column, so the descriptions line up whatever their length.
-        s.push_str(&format!("  {opt:<20}{}\n", describe(key)));
+        s.push_str(&format!("  {:<w$}{}\n", ltr(opt), describe(key)));
     }
     s
 }
 
 pub fn usage() -> String {
-    usage_with(|k| trf(k, &NAMES))
+    usage_with(crate::i18n::is_rtl(), |k| trf(k, &NAMES))
 }
 
 #[cfg(test)]
 fn usage_in(t: &crate::i18n::Table) -> String {
-    usage_with(|k| t.fmt(k, &NAMES))
+    usage_with(t.rtl(), |k| t.fmt(k, &NAMES))
 }
 
 /// Hand-off protocol version, the first line of the payload (`v=1`). Bump it when a line changes meaning.
@@ -701,8 +705,11 @@ mod tests {
             assert_ne!(en, sp, "the translated table is used");
             assert_eq!(flags(&en), flags(&sp));
             assert!(flags(&sp).len() >= 15);
-            assert!(sp.starts_with("rexplorer [options] [folder...]
-"));
+            let first = if text == crate::i18n::AR { "\u{200E}rexplorer [options] [folder...]\u{200E}\n" } else { "rexplorer [options] [folder...]\n" };
+            assert!(sp.starts_with(first), "{sp}");
+            if text == crate::i18n::AR {
+                assert!(sp.lines().skip(1).all(|l| l.starts_with("  \u{200E}-")), "every option column is marked left to right: {sp}");
+            }
             for o in ["-t", "-h", "<path>", "<text>", "/select,<path>", r"%LOCALAPPDATA%\Programs", "settings.ini"] {
                 assert!(sp.contains(o), "{o}");
             }
@@ -725,6 +732,7 @@ mod tests {
     fn usage_columns_align_in_every_language() {
         for table in [None, Some(crate::i18n::ES), Some(crate::i18n::AR)].map(crate::i18n::Table::new) {
             for l in usage_in(&table).lines().skip(1) {
+                let l = &l.replacen('\u{200E}', "", 2);
                 assert!(l.starts_with("  -"), "{l}");
                 assert_eq!(l.chars().nth(21), Some(' '), "{l}");
                 assert_ne!(l.chars().nth(22), Some(' '), "{l}");

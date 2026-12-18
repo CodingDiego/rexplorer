@@ -602,7 +602,8 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
             SelectObject(dc, ui_font.into());
             let mut label = b.label.clone();
             let mut tr = RECT { left: x + scale(8, dpi), right: r.right, ..r };
-            DrawTextW(dc, &mut label, &mut tr, crate::rtl::text(flags));
+            let f = crate::rtl::text(dc, &label, flags);
+            DrawTextW(dc, &mut label, &mut tr, f);
             let mut size = windows::Win32::Foundation::SIZE::default();
             let _ = GetTextExtentPoint32W(dc, &b.label, &mut size);
             x = tr.left + size.cx;

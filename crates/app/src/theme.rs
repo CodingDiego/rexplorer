@@ -144,7 +144,8 @@ pub unsafe fn draw_text(dc: HDC, s: &str, r: &mut RECT, flags: DRAW_TEXT_FORMAT)
         return;
     }
     let mut v: Vec<u16> = s.encode_utf16().collect();
-    unsafe { DrawTextW(dc, &mut v, r, crate::rtl::text(flags)) };
+    let f = crate::rtl::text(dc, &v, flags);
+    unsafe { DrawTextW(dc, &mut v, r, f) };
 }
 
 /// Share of pixel (x, y) of a corner square `r` px wide that lies inside the quarter circle of radius `r` centered

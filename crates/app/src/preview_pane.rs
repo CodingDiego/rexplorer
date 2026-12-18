@@ -490,7 +490,8 @@ unsafe fn paint(hwnd: HWND, s: *mut State) {
                 if !text.is_empty() {
                     SetTextColor(mem, COLORREF(color));
                     let mut t: Vec<u16> = text.encode_utf16().collect();
-                    DrawTextW(mem, &mut t, r, crate::rtl::text(fmt));
+                    let f = crate::rtl::text(mem, &t, fmt);
+                    DrawTextW(mem, &mut t, r, f);
                 }
             }
             SelectObject(mem, of);
@@ -548,7 +549,8 @@ unsafe fn paint_details(hwnd: HWND, s: *mut State, hdc: HDC, mem: HDC) {
         let mut r = RECT { left, top: y, right, bottom: y + h };
         SetTextColor(mem, COLORREF(color));
         let mut t: Vec<u16> = text.encode_utf16().collect();
-        DrawTextW(mem, &mut t, &mut r, crate::rtl::text(fmt));
+        let f = crate::rtl::text(mem, &t, fmt);
+        DrawTextW(mem, &mut t, &mut r, f);
     };
     let (h_head, h_row, gap) = (text_scale(hwnd, 24), text_scale(hwnd, 20), scale(hwnd, 8));
     line(y, c.left, c.right, h_head, (*s).text, &d.heading);

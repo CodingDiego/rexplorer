@@ -2467,7 +2467,8 @@ unsafe fn draw_header(app: *mut App, nm: &NMCUSTOMDRAW) -> u32 {
             let room = if filter_glyph.is_some() { 20 * dpi / 96 } else { 0 };
             let mut tr = RECT { left: r.left + p, right: (r.right - p - room).max(r.left + p), ..r };
             let align = if hi.fmt.0 & HDF_RIGHT.0 != 0 { DT_RIGHT } else { Default::default() };
-            DrawTextW(nm.hdc, &mut buf[..len], &mut tr, crate::rtl::text(DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | align));
+            let f = crate::rtl::text(nm.hdc, &buf[..len], DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | align);
+            DrawTextW(nm.hdc, &mut buf[..len], &mut tr, f);
             if hi.fmt.0 & (HDF_SORTUP.0 | HDF_SORTDOWN.0) != 0 {
                 let mut glyph = [if hi.fmt.0 & HDF_SORTUP.0 != 0 { 0xE70E } else { 0xE70D }];
                 let font = theme::icon_font(dpi as u32, 8);
