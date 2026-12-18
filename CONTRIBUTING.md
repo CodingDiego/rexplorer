@@ -93,7 +93,8 @@ Before tagging:
    not name the version of the tag.
 4. Move the Unreleased lines of `CHANGELOG.md` under the new version and date, then add the release notes
    (with their Known gaps) to it.
-5. Bump the version, tag it, and check that the release workflow's zip and `SHA256SUMS.txt` match.
+5. Bump the version, tag it, and check that the release workflow's zips, the bare
+   `rexplorer-<version>-<arch>.exe` files and `SHA256SUMS.txt` match.
 6. Copy `manifests/c/CodingDiego/rexplorer/<old>/` to the new version, put in the new URLs and the zips' SHA-256 from
    `SHA256SUMS.txt`, run `winget validate`, and submit it to microsoft/winget-pkgs. Skip this for a pre-release
    (a version with a `-`, such as 1.0.0-rc.1): the release job never marks it latest, and winget and the update

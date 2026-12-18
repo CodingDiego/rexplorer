@@ -61,9 +61,15 @@ Out of scope:
   the repository; a second job publishes what it built and attests where the files came from
   (`gh attestation verify <zip> --repo CodingDiego/rexplorer`).
 - No telemetry: crash reports stay on your PC (next section).
-- The update check is off by default (Folder options > General). When on, it makes at most one HTTPS GET a day to
-  `api.github.com` for the latest release, follows no redirects, reads at most 1 MiB, downloads nothing and sends
-  nothing beyond the request itself.
+- The update check is off by default (Folder options > General, or the question a new `--install` asks, unchecked).
+  When on, it makes at most one HTTPS GET a day to `api.github.com` for the latest release, follows no redirects,
+  reads at most 1 MiB and sends nothing beyond the request itself. Only a click on its notice in the installed copy
+  ("Update now"), answered Yes in the question it asks (No by default), downloads anything: `SHA256SUMS.txt` (at
+  most 64 KiB) and this build's bare exe (at most 64 MiB) from that release on `github.com`, redirects followed over
+  HTTPS only. The exe runs as `--install --quiet` only if it is listed once in that list with a matching SHA-256 and
+  is an exe for this PC's architecture, from a new folder inside the per-user install folder (not `%TEMP%`, which can
+  be shared). An elevated window offers only the release page. The files are not code-signed, and the app does not check the build provenance attestation: whoever can publish a release in the
+  repository can publish what Update now installs.
 
 ## Known limitations (after the 2026-11-14 review)
 

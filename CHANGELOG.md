@@ -6,6 +6,19 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 
 ## Unreleased
 
+- A new install asks whether rexplorer should look for new versions. The box is unchecked; `--check-updates` and
+  `--no-check-updates`, or `-CheckUpdates` and `-NoCheckUpdates` in `install.ps1`, answer it ahead of time.
+- Update now: in the installed copy, the update notice can download and install the new version. It asks first, No
+  by default. It gets `SHA256SUMS.txt` and the bare `rexplorer-<version>-<arch>.exe` from the GitHub release, checks
+  the SHA-256 and that the exe is for this PC, and runs it as `--install --quiet` from a new folder inside the
+  install folder. Restart rexplorer to use the new version. The files are not code-signed: the checksum catches a
+  damaged download, not a bad release.
+- Releases also publish the bare exe for each architecture, listed in `SHA256SUMS.txt` and attested.
+- If a newer version is already installed, the update notice never installs an older one; a window running as
+  administrator offers only the release page.
+- An update download gives up after 10 minutes and the wait for its installer after 5. An update folder left by a
+  rexplorer that was closed mid-update is deleted at the next start or at uninstall.
+
 ## 1.1.0 - 2026-12-18
 
 Changes since 1.0.0. `docs/EXPLORER-PARITY.md` says which behaviours were proven on the exe and how.

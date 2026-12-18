@@ -99,7 +99,9 @@ jobs:
             Copy-Item "target\$($a.Value)\release\rexplorer.exe", LICENSE, THIRD-PARTY-NOTICES.md, scripts\install.ps1, scripts\master-install.ps1, scripts\restore-explorer.ps1 $d
             $readme.Replace('ARCH', $a.Key) | Set-Content -Encoding utf8 "$d\README.txt"
             Compress-Archive -Path $d -DestinationPath "$d.zip"
-            foreach ($f in "$d.zip", "$d/rexplorer.exe") { "{0}  {1}" -f (Get-FileHash $f -Algorithm SHA256).Hash.ToLower(), $f }
+            # The same exe on its own, for the app's "Update now" (crates/core/src/update.rs), which reads its line here.
+            Copy-Item "target\$($a.Value)\release\rexplorer.exe" "$d.exe"
+            foreach ($f in "$d.zip", "$d/rexplorer.exe", "$d.exe") { "{0}  {1}" -f (Get-FileHash $f -Algorithm SHA256).Hash.ToLower(), $f }
           }
           $sums | Set-Content -Encoding ascii SHA256SUMS.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -108,6 +110,8 @@ jobs:
           path: |
             rexplorer-*-x64.zip
             rexplorer-*-arm64.zip
+            rexplorer-*-x64.exe
+            rexplorer-*-arm64.exe
             SHA256SUMS.txt
           if-no-files-found: error
 
@@ -169,6 +173,8 @@ jobs:
           subject-path: |
             rexplorer-*-x64.zip
             rexplorer-*-arm64.zip
+            rexplorer-*-x64.exe
+            rexplorer-*-arm64.exe
             SHA256SUMS.txt
       - name: Publish
         shell: pwsh
@@ -178,4 +184,4 @@ jobs:
           $v = $env:TAG.TrimStart('v')
           # A pre-release tag (v1.0.0-rc.1) is never "latest": the update notice and the winget manifests follow latest.
           $pre = if ($v.Contains('-')) { '--prerelease', '--latest=false' } else { @() }
-          gh release create $env:TAG "rexplorer-$v-x64.zip" "rexplorer-$v-arm64.zip" SHA256SUMS.txt --title "rexplorer $env:TAG" --notes-file .github/release-notes.md --verify-tag @pre
+          gh release create $env:TAG "rexplorer-$v-x64.zip" "rexplorer-$v-arm64.zip" "rexplorer-$v-x64.exe" "rexplorer-$v-arm64.exe" SHA256SUMS.txt --title "rexplorer $env:TAG" --notes-file .github/release-notes.md --verify-tag @pre

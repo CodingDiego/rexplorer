@@ -325,7 +325,7 @@ pub struct Profile {
     pub search_archives: bool,
     /// Plain words also match file contents where the Windows index does not answer (read from disk: slow).
     pub search_contents: bool,
-    /// Opt-in: once a day, ask GitHub for the latest release (see `update`).
+    /// Opt-in: once a day, ask GitHub for the latest release; its notice can install it (see `update`).
     pub check_updates: bool,
     /// The folder tree opens the way to the current folder. None (the key absent): follow Explorer's own option.
     pub expand_to_folder: Option<bool>,

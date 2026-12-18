@@ -808,9 +808,13 @@ pub(crate) unsafe fn more_menu(app: *mut App) {
     if (*app).undo.can_undo() {
         entries.insert(0, (CMD_UNDO as usize, hinted("menu.more.undo", "Ctrl+Z")));
     }
-    // The keyboard's way to the update notice's page.
+    // The keyboard's way to the update notice: Update now, or the release page.
     if let Some(v) = UPDATE.get() {
-        entries.push((CMD_UPDATE as usize, trf("menu.more.update", &[("version", v)])));
+        match crate::notice() {
+            crate::Notice::Install => entries.push((CMD_UPDATE as usize, trf("menu.more.update_install", &[("version", v)]))),
+            crate::Notice::Page | crate::Notice::Failed(_) => entries.push((CMD_UPDATE as usize, trf("menu.more.update", &[("version", v)]))),
+            crate::Notice::Installing | crate::Notice::Installed => {}
+        }
     }
     // Quick access: profile bookmarks, then cloud-sync roots.
     let quick: Vec<(String, String)> = (*app).profile.bookmarks.iter().chain(CLOUD.get().into_iter().flatten()).cloned().collect();
@@ -901,10 +905,16 @@ pub(crate) enum InstallOutcome {
 /// --install / --uninstall and the More menu: optionally confirm (listing what changes), run, report. A failed
 /// install offers to roll back what it changed. `quiet` (a package manager's `--quiet`): no dialog at all, a failed
 /// install rolls back, the outcome is the only report.
-pub(crate) unsafe fn install_flow(owner: Option<HWND>, uninstall: bool, confirm: bool, quiet: bool) -> InstallOutcome {
+pub(crate) unsafe fn install_flow(owner: Option<HWND>, uninstall: bool, confirm: bool, quiet: bool, check_updates: Option<bool>) -> InstallOutcome {
     use rexplorer_core::install;
+    use rexplorer_core::update::{Setup, setup};
     let dir = install::default_dir();
     let base = install::reg_base();
+    let decided = setup(check_updates, quiet, install::is_installed(&dir));
+    let mut answer = match decided {
+        Setup::Set(on) if !uninstall => Some(on),
+        _ => None,
+    };
     if confirm && !quiet {
         let question = if uninstall {
             let listed = install::recorded(&dir);
@@ -913,9 +923,18 @@ pub(crate) unsafe fn install_flow(owner: Option<HWND>, uninstall: bool, confirm:
         } else {
             trf("dlg.install.confirm", &[("plan", &install::plan(&dir, &base))])
         };
-        let q = HSTRING::from(question);
         // A standalone install changes no association any more: an ordinary question, Yes by default.
-        if MessageBoxW(owner, PCWSTR(q.as_ptr()), w!("rexplorer"), crate::rtl::message_box() | MB_YESNO | MB_ICONQUESTION) != IDYES {
+        let confirmed = if uninstall {
+            let q = HSTRING::from(question);
+            MessageBoxW(owner, PCWSTR(q.as_ptr()), w!("rexplorer"), crate::rtl::message_box() | MB_YESNO | MB_ICONQUESTION) == IDYES
+        } else {
+            let asked = install_question(owner, &question, decided == Setup::Ask);
+            if decided == Setup::Ask {
+                answer = asked;
+            }
+            asked.is_some()
+        };
+        if !confirmed {
             return InstallOutcome::Cancelled;
         }
     }
@@ -931,7 +950,12 @@ pub(crate) unsafe fn install_flow(owner: Option<HWND>, uninstall: bool, confirm:
         install::install(&dir, &base).map_err(|f| (f.error, Some(f.rollback)))
     };
     let (report, outcome) = match r {
-        Ok(s) => (Some((s, MB_ICONINFORMATION)), InstallOutcome::Done),
+        Ok(s) => {
+            if let Some(on) = answer {
+                save_check_updates(on);
+            }
+            (Some((s, MB_ICONINFORMATION)), InstallOutcome::Done)
+        }
         Err((e, Some(rollback))) if !rollback.is_empty() => {
             if quiet {
                 let _ = rollback.run();
@@ -950,13 +974,45 @@ pub(crate) unsafe fn install_flow(owner: Option<HWND>, uninstall: bool, confirm:
     let restart = helper_was_running && !(uninstall && matches!(outcome, InstallOutcome::Done));
     let exe = dir.join("rexplorer.exe");
     if restart && exe.is_file() {
-        let _ = std::process::Command::new(exe).arg("--desktop").spawn();
+        // From the install folder: started in Update now's folder, it would keep that folder from being deleted.
+        let _ = std::process::Command::new(exe).arg("--desktop").current_dir(&dir).spawn();
     }
     if let Some((text, icon)) = report.filter(|_| !quiet) {
         let t = HSTRING::from(text);
         MessageBoxW(owner, PCWSTR(t.as_ptr()), w!("rexplorer"), crate::rtl::message_box() | MB_OK | icon);
     }
     outcome
+}
+
+/// The install question, Yes by default; with `check_box`, also "Look for new versions", unchecked, so Enter never
+/// turns the check on. None when not confirmed, else whether the box was checked.
+unsafe fn install_question(owner: Option<HWND>, text: &str, check_box: bool) -> Option<bool> {
+    let (content, check) = (HSTRING::from(text), HSTRING::from(tr("dlg.install.check_updates")));
+    let config = TASKDIALOGCONFIG {
+        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: owner.unwrap_or_default(),
+        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | crate::rtl::task_dialog(),
+        dwCommonButtons: TDCBF_YES_BUTTON | TDCBF_NO_BUTTON,
+        pszWindowTitle: w!("rexplorer"),
+        pszContent: PCWSTR(content.as_ptr()),
+        nDefaultButton: IDYES.0,
+        pszVerificationText: if check_box { PCWSTR(check.as_ptr()) } else { PCWSTR::null() },
+        ..Default::default()
+    };
+    let (mut picked, mut checked) = (0, windows::core::BOOL(0));
+    if TaskDialogIndirect(&config, Some(&mut picked), None, Some(&mut checked)).is_ok() {
+        return (picked == IDYES.0).then_some(checked.as_bool());
+    }
+    // Without the task dialog: the plain question, and the check stays off.
+    (MessageBoxW(owner, PCWSTR(content.as_ptr()), w!("rexplorer"), crate::rtl::message_box() | MB_YESNO | MB_ICONQUESTION) == IDYES).then_some(false)
+}
+
+/// The install question's answer, into the profile rexplorer starts with. A first install writes the default files
+/// first, as the first start would, so that profile is whole.
+unsafe fn save_check_updates(on: bool) {
+    let dir = settings::dir();
+    Settings::ensure_files(&dir);
+    crate::views::save_profile_key(&Settings::load_from(&dir).active_profile().name, "check_updates", &on.to_string());
 }
 
 /// After a failed install: Roll back (the default) or Keep changes, then report the roll back.
@@ -1150,7 +1206,16 @@ pub(crate) unsafe fn update_status(app: *mut App) {
     commands::update(app);
     sync_view_buttons(app);
     let right = match UPDATE.get() {
-        Some(v) => format!("{}  \u{b7}  {}", trf("status.update", &[("version", v)]), (*app).profile.name),
+        Some(v) => {
+            let notice = match crate::notice() {
+                crate::Notice::Install => trf("status.update.install", &[("version", v)]),
+                crate::Notice::Installing => trf("status.update.running", &[("version", v)]),
+                crate::Notice::Installed => trf("status.update.done", &[("version", v)]),
+                crate::Notice::Page => trf("status.update", &[("version", v)]),
+                crate::Notice::Failed(key) => trf("status.update.failed", &[("version", v), ("reason", &tr(key))]),
+            };
+            format!("{notice}  \u{b7}  {}", (*app).profile.name)
+        }
         None => (*app).profile.name.clone(),
     };
     if cur(app).loading.is_some() {
