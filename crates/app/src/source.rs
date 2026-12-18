@@ -358,28 +358,31 @@ pub(crate) unsafe fn row_text(app: *mut App, i: usize, sub: usize) -> String {
         None => return String::new(),
     };
     let text = shell_text(&item, column);
-    if let Some(cell) = same_row(app, i, &folder, &item).and_then(|l| cell_of(l, i, sub)) {
+    if let Some(cell) = same_row(app, i, &folder, &item.pidl).and_then(|l| cell_of(l, i, sub)) {
         let _ = cell.set(text.clone());
     }
     text
 }
 
-/// The active tab's listing, when it is still of `folder` and row `i` still holds `item`.
-unsafe fn same_row<'a>(app: *mut App, i: usize, folder: &Pidl, item: &ShellItem) -> Option<&'a mut Listing> {
+/// The active tab's listing, when it is still of `folder` and row `i` still holds `child`.
+unsafe fn same_row<'a>(app: *mut App, i: usize, folder: &Pidl, child: &Pidl) -> Option<&'a mut Listing> {
     let a = &mut *app;
     match a.tabs.get_mut(a.active)?.source.as_mut()? {
-        Source::Shell(l) if same_pidl(&l.folder.pidl, folder) && l.items.get(i).is_some_and(|e| same_pidl(&e.pidl, &item.pidl)) => Some(l),
+        Source::Shell(l) if same_pidl(&l.folder.pidl, folder) && l.items.get(i).is_some_and(|e| same_pidl(&e.pidl, child)) => Some(l),
         _ => None,
     }
 }
 
 /// Whether two PIDLs hold the same bytes (a copy of an item matches it; another item, or the same one renamed, not).
-fn same_pidl(a: &Pidl, b: &Pidl) -> bool {
+pub(crate) fn same_pidl(a: &Pidl, b: &Pidl) -> bool {
+    pidl_bytes(a) == pidl_bytes(b)
+}
+
+/// A PIDL's bytes: equal for a copy of an item, different for another item or the same one changed on disk.
+pub(crate) fn pidl_bytes(p: &Pidl) -> &[u8] {
     use windows::Win32::UI::Shell::ILGetSize;
-    unsafe {
-        let (n, m) = (ILGetSize(Some(a.as_ptr())) as usize, ILGetSize(Some(b.as_ptr())) as usize);
-        n == m && (n == 0 || std::slice::from_raw_parts(a.as_ptr() as *const u8, n) == std::slice::from_raw_parts(b.as_ptr() as *const u8, m))
-    }
+    let n = unsafe { ILGetSize(Some(p.as_ptr())) } as usize;
+    if n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(p.as_ptr() as *const u8, n) } }
 }
 
 // ---- archives ------------------------------------------------------------------------------------
@@ -411,13 +414,19 @@ pub(crate) fn load_archive(archive: &Path, dir: &str) -> Result<Loaded> {
 }
 
 /// System image list and small icon index for a name, by extension only (no disk access).
-pub(crate) fn sys_icon(name: &str, dir: bool) -> (usize, i32) {
+pub(crate) fn type_icon(name: &str, dir: bool) -> (usize, i32) {
     let mut fi = SHFILEINFOW::default();
     let attr = if dir { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL };
     let h = HSTRING::from(name);
     let flags = SHGFI_USEFILEATTRIBUTES | SHGFI_SYSICONINDEX | SHGFI_SMALLICON;
     let himl = unsafe { SHGetFileInfoW(PCWSTR(h.as_ptr()), attr, Some(&mut fi), size_of::<SHFILEINFOW>() as u32, flags) };
-    (himl, rexplorer_core::icons::app_fallback(fi.iIcon, || name.to_string()))
+    (himl, fi.iIcon)
+}
+
+/// `type_icon`, with the opening app's icon in place of the shell's blank page (that app's exe is read from disk).
+pub(crate) fn sys_icon(name: &str, dir: bool) -> (usize, i32) {
+    let (himl, index) = type_icon(name, dir);
+    (himl, rexplorer_core::icons::app_fallback(index, || name.to_string()))
 }
 
 /// Icon-theme icon, else the system icon for the name (the system list goes into the ListView on first use).
@@ -432,6 +441,18 @@ unsafe fn name_icon(app: *mut App, name: &str, dir: bool) -> i32 {
     index
 }
 
+/// `item`'s system icon with its overlays, packed (`ShellItem::icon_index`). `REXPLORER_SLOW_ICON_MS` makes the
+/// lookup of a file whose name holds `slow-icon` take that long first: the smoke checks' stand-in for a cold file.
+pub(crate) fn shell_icon(item: &ShellItem, folder: &Pidl) -> i32 {
+    static SLOW: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    if let Some(ms) = *SLOW.get_or_init(|| std::env::var("REXPLORER_SLOW_ICON_MS").ok().and_then(|v| v.parse().ok()))
+        && item.in_folder_name().to_lowercase().contains("slow-icon")
+    {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+    item.icon_index(folder).1
+}
+
 /// Details-view small icon of row `i` of the active tab, cached per row.
 pub(crate) unsafe fn small_icon(app: *mut App, i: usize) -> i32 {
     // A shell row's icon comes from shell calls that may pump messages: worked out from copies as in `row_text`.
@@ -440,10 +461,14 @@ pub(crate) unsafe fn small_icon(app: *mut App, i: usize) -> i32 {
         if known != ICON_UNKNOWN {
             return known;
         }
-        let (item, folder) = (item.clone(), l.folder.pidl.clone());
-        // shortcut: icon lookup runs on the UI thread, move it to a worker when a slow folder visibly stutters
-        let icon = views::theme_icon(app, &item).unwrap_or_else(|| item.icon_index(&folder).1);
-        if let Some(slot) = same_row(app, i, &folder, &item).and_then(|l| l.icons.get_mut(i)) {
+        let (id, item, folder) = (item.pidl.as_ptr() as usize, item.clone(), l.folder.pidl.clone());
+        // A theme's icon goes by name; the shell's own is looked up on the worker: a slow file holds only the worker.
+        let icon = match (views::theme_icon(app, &item), &mut (*app).views.row_icons) {
+            (Some(icon), _) => icon,
+            (None, Some(worker)) => return worker.ask(i, id, &item, &folder),
+            (None, None) => shell_icon(&item, &folder),
+        };
+        if let Some(slot) = same_row(app, i, &folder, &item.pidl).and_then(|l| l.icons.get_mut(i)) {
             *slot = icon;
         }
         return icon;
@@ -473,6 +498,17 @@ pub(crate) unsafe fn small_icon(app: *mut App, i: usize) -> i32 {
         };
     }
     *slot
+}
+
+/// WM_ROW_ICON: a row's icon from the worker, into its row when that still holds the item it was asked for.
+pub(crate) unsafe fn on_row_icon(app: *mut App) {
+    let Some(f) = crate::row_icons::FOUND.take((*app).hwnd) else { return };
+    let Some(slot) = same_row(app, f.row, &f.folder, &f.child).and_then(|l| l.icons.get_mut(f.row)) else { return };
+    *slot = f.icon;
+    // Most types look as their placeholder did: only a row whose icon changes is drawn again.
+    if (*app).views.row_icons.as_mut().and_then(|r| r.answered(f.row)) != Some(f.icon) {
+        SendMessageW((*app).list, LVM_REDRAWITEMS, Some(WPARAM(f.row)), Some(LPARAM(f.row as isize)));
+    }
 }
 
 /// The archive popup: extract everything into a picked folder, or next to the archive.

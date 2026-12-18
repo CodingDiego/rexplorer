@@ -230,17 +230,29 @@ pub fn set_theme(hwnd: HWND, t: &Theme) {
     }
 }
 
-pub fn set_crumbs(hwnd: HWND, crumbs: &[String]) {
+/// Returns whether the crumbs changed with the keyboard on them (Enter on a crumb went there): the focus is then on the
+/// last crumb, the place shown, for `read_focus` once that place has loaded.
+pub fn set_crumbs(hwnd: HWND, crumbs: &[String]) -> bool {
     unsafe {
-        if let Some(s) = state(hwnd) {
-            s.crumbs = crumbs.to_vec();
-            // The tools hold the old names; the next paint adds them again (same index and rect would be kept).
-            sync_tips(hwnd, s, Vec::new());
-            s.focus = s.focus.min(s.crumbs.len().saturating_sub(1));
-            s.hover = Hit::Empty;
-            let _ = InvalidateRect(Some(hwnd), None, false);
-            access::event(EVENT_OBJECT_REORDER, hwnd, None);
-        }
+        let Some(s) = state(hwnd) else { return false };
+        let moved = s.focused && !crumbs.is_empty() && s.crumbs != crumbs;
+        s.crumbs = crumbs.to_vec();
+        // The tools hold the old names; the next paint adds them again (same index and rect would be kept).
+        sync_tips(hwnd, s, Vec::new());
+        let last = s.crumbs.len().saturating_sub(1);
+        s.focus = if moved { last } else { s.focus.min(last) };
+        s.hover = Hit::Empty;
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        access::event(EVENT_OBJECT_REORDER, hwnd, None);
+        moved
+    }
+}
+
+/// Has a screen reader read the focused crumb again.
+pub fn read_focus(hwnd: HWND) {
+    let focus = unsafe { state(hwnd) }.filter(|s| s.focused && !s.crumbs.is_empty()).map(|s| s.focus);
+    if focus.is_some() {
+        access::event(EVENT_OBJECT_FOCUS, hwnd, focus);
     }
 }
 
@@ -854,8 +866,13 @@ mod tests {
             SendMessageW(bc, WM_CONTEXTMENU, Some(WPARAM(bc.0 as usize)), Some(LPARAM(-1)));
             SendMessageW(bc, WM_CONTEXTMENU, Some(WPARAM(bc.0 as usize)), Some(LPARAM(0xFFFF_FFFF)));
             assert_eq!(NOTES.with(|n| n.borrow().clone()), [(CN_CONTEXT, 1), (CN_CONTEXT_KEY, 1), (CN_CONTEXT_KEY, 1)]);
-            set_crumbs(bc, &["a".to_string()]);
+            assert!(set_crumbs(bc, &["a".to_string()]));
             assert_eq!(at(), 0, "clamped when the crumbs shrink");
+            // #116: Enter on a crumb went there with the keyboard on the crumbs: the focus is on the place reached.
+            state(bc).unwrap().focus = 0;
+            assert!(set_crumbs(bc, &["a".to_string(), "b".to_string()]));
+            assert_eq!(at(), 1);
+            assert!(!set_crumbs(bc, &["a".to_string(), "b".to_string()]), "the same crumbs again are no move");
             NOTES.with(|n| n.borrow_mut().clear());
             // Crumbs hidden behind the "...": Left from the first shown crumb opens the overflow dropdown (index 0, as a click does).
             set_crumbs(bc, &["a".to_string(), "b".to_string(), "c".to_string()]);

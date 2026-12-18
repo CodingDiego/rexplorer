@@ -224,6 +224,8 @@ pub(crate) struct Views {
     /// Bytes of archive members this listing's thumbnails have asked to extract (archive_view::VIEW_MAX).
     member_bytes: u64,
     thumbs: Option<thumbs::Thumbs>,
+    /// Details' row icons (`source::small_icon`).
+    pub(crate) row_icons: Option<crate::row_icons::RowIcons>,
     cache: ImageCache,
     icon_theme: Option<ThemeIcons>,
     /// The list small-icon indices refer to: the system image list, or the icon theme's.
@@ -246,6 +248,7 @@ impl Views {
             token: 0,
             member_bytes: 0,
             thumbs: None,
+            row_icons: None,
             cache: ImageCache::new(512),
             icon_theme: None,
             small: HIMAGELIST::default(),
@@ -322,7 +325,7 @@ pub(crate) unsafe fn tall_icon(app: *mut App, index: i32) -> i32 {
     let dc = CreateCompatibleDC(None);
     let old = SelectObject(dc, bmp.into());
     let (base, overlay) = rexplorer_core::item::split_icon(index);
-    draw_small(dc, v.small, base, overlay, w, (h - w) / 2);
+    draw_small(dc, bits, v.small, base, overlay, w, (h - w) / 2);
     let _ = GdiFlush();
     SelectObject(dc, old);
     let _ = DeleteDC(dc);
@@ -337,9 +340,10 @@ pub(crate) unsafe fn tall_icon(app: *mut App, index: i32) -> i32 {
     t
 }
 
-/// Draws image `base` of `small` with shell overlay `overlay` as a `px`-pixel square at (0, `y`): as it is when the
-/// list's images are that size, scaled otherwise (the window's display scale changed since the list was made).
-unsafe fn draw_small(dc: HDC, small: HIMAGELIST, base: i32, overlay: u32, px: i32, y: i32) {
+/// Draws image `base` of `small` with shell overlay `overlay` as a `px`-pixel square at (0, `y`) of the DIB selected
+/// in `dc`, whose pixels are `dst` (`px` wide): as it is when the list's images are that size, scaled otherwise (the
+/// window's display scale changed since the list was made).
+unsafe fn draw_small(dc: HDC, dst: *mut u8, small: HIMAGELIST, base: i32, overlay: u32, px: i32, y: i32) {
     // INDEXTOOVERLAYMASK: the overlay image's 1-based index goes in bits 8-11 of the draw style.
     let style = ILD_TRANSPARENT | ILD_PRESERVEALPHA | IMAGE_LIST_DRAW_STYLE(overlay << 8);
     let (mut sw, mut sh) = (0, 0);
@@ -348,37 +352,45 @@ unsafe fn draw_small(dc: HDC, small: HIMAGELIST, base: i32, overlay: u32, px: i3
         let _ = ImageList_Draw(small, base, dc, 0, y, style);
         return;
     }
+    // ILD_SCALE takes the nearest pixel, which drops an icon's thin lines (a pale page, #33): the icon and its overlay
+    // are drawn at their list's size and averaged down.
     let (from, _keep) = scale_source(small, px);
-    let image = |i: i32| {
-        let p = IMAGELISTDRAWPARAMS {
-            cbSize: size_of::<IMAGELISTDRAWPARAMS>() as u32,
-            himl: from,
-            i,
-            hdcDst: dc,
-            x: 0,
-            y,
-            cx: px,
-            cy: px,
-            fStyle: (ILD_TRANSPARENT | ILD_PRESERVEALPHA | ILD_SCALE).0,
-            ..Default::default()
-        };
-        let _ = ImageList_DrawIndirect(&p);
-    };
-    image(base);
-    // ILD_SCALE scales the icon but draws its overlay at the list's own size (a shortcut arrow too big, outside
-    // the icon), so the overlay is drawn as the image it is.
-    let raw = from.0 as *mut std::ffi::c_void;
-    if overlay != 0
-        && let Some(list) = <IImageList as windows::core::Interface>::from_raw_borrowed(&raw)
-        && let Ok(i) = list.GetOverlayImage(overlay as i32)
-    {
-        image(i);
+    let (mut fs, mut fh) = (0, 0);
+    let _ = ImageList_GetIconSize(from, Some(&mut fs), Some(&mut fh));
+    let Some((bmp, bits)) = dib(fs, fs) else { return };
+    let mdc = CreateCompatibleDC(None);
+    let old = SelectObject(mdc, bmp.into());
+    let _ = ImageList_Draw(from, base, mdc, 0, 0, style);
+    let _ = GdiFlush();
+    let src = std::slice::from_raw_parts(bits, (fs * fs * 4) as usize);
+    resample(src, fs, std::slice::from_raw_parts_mut(dst.add((y * px * 4) as usize), (px * px * 4) as usize), px);
+    SelectObject(mdc, old);
+    let _ = DeleteDC(mdc);
+    let _ = DeleteObject(bmp.into());
+}
+
+/// Square BGRA image `src` (`s` px) into `dst` (`d` px), each pixel the average of the source pixels it covers.
+fn resample(src: &[u8], s: i32, dst: &mut [u8], d: i32) {
+    let span = |i: i32| (i * s / d, ((i + 1) * s / d).max(i * s / d + 1));
+    for y in 0..d {
+        let (y0, y1) = span(y);
+        for x in 0..d {
+            let (x0, x1) = span(x);
+            let mut sum = [0u32; 4];
+            for (sy, sx) in (y0..y1).flat_map(|sy| (x0..x1).map(move |sx| (sy, sx))) {
+                let i = ((sy * s + sx) * 4) as usize;
+                sum.iter_mut().zip(&src[i..i + 4]).for_each(|(a, &b)| *a += b as u32);
+            }
+            let n = ((y1 - y0) * (x1 - x0)) as u32;
+            let o = ((y * d + x) * 4) as usize;
+            dst[o..o + 4].iter_mut().zip(sum).for_each(|(p, a)| *p = ((a + n / 2) / n) as u8);
+        }
     }
 }
 
 /// The list to scale a `px`-pixel small icon from, and what keeps it alive: for the system's small list, the
-/// smallest of the system's larger lists (same image indices) that is at least that big, so the icon is scaled down
-/// from more detail; any other list (an icon theme's) itself.
+/// smallest of the system's lists (same image indices, the small one too) that is at least that big, so the icon is
+/// scaled down from the nearest detail; any other list (an icon theme's) itself.
 /// shortcut: an icon theme's list is scaled, not loaded again at the new size; reload it if themes look soft.
 unsafe fn scale_source(small: HIMAGELIST, px: i32) -> (HIMAGELIST, Option<IImageList>) {
     use windows::Win32::UI::Shell::{SHGetImageList, SHIL_EXTRALARGE, SHIL_JUMBO, SHIL_LARGE, SHIL_SMALL};
@@ -388,16 +400,13 @@ unsafe fn scale_source(small: HIMAGELIST, px: i32) -> (HIMAGELIST, Option<IImage
     if system(SHIL_SMALL).as_ref().map(handle) != Some(small) {
         return (small, None);
     }
-    for shil in [SHIL_LARGE, SHIL_EXTRALARGE, SHIL_JUMBO] {
-        if let Some(l) = system(shil) {
-            let (mut w, mut h) = (0, 0);
-            let _ = ImageList_GetIconSize(handle(&l), Some(&mut w), Some(&mut h));
-            if w >= px {
-                return (handle(&l), Some(l));
-            }
-        }
-    }
-    (small, None)
+    let size = |l: &IImageList| {
+        let (mut w, mut h) = (0, 0);
+        let _ = unsafe { ImageList_GetIconSize(handle(l), Some(&mut w), Some(&mut h)) };
+        w
+    };
+    let lists = [SHIL_SMALL, SHIL_LARGE, SHIL_EXTRALARGE, SHIL_JUMBO].into_iter().filter_map(system);
+    lists.filter(|l| size(l) >= px).min_by_key(size).map_or((small, None), |l| (handle(&l), Some(l)))
 }
 
 /// The colors and glyphs of the cloud marks: a blue cloud (online-only) or a green filled check (always kept).
@@ -446,6 +455,7 @@ unsafe fn cloud_mark(px: &mut [u8], w: i32, h: i32, y: i32, m: i32, state: u32) 
 pub(crate) unsafe fn init(app: *mut App) {
     let a = &mut *app;
     a.views.thumbs = Some(thumbs::start(a.hwnd, WM_THUMB_DONE));
+    a.views.row_icons = Some(crate::row_icons::RowIcons::start(a.hwnd));
     if let Some(name) = a.theme.icon_theme.clone() {
         let dpi = GetDpiForWindow(a.hwnd) as i32;
         a.views.icon_theme = load_icon_theme(&settings::dir().join("icons").join(name), 16 * dpi / 96);
@@ -503,10 +513,6 @@ unsafe fn load_icon_theme(dir: &std::path::Path, size: i32) -> Option<ThemeIcons
     }
     let list = ImageList_Create(size, size, ILC_COLOR32, 16, 16);
     (!list.is_invalid()).then(|| ThemeIcons { theme, list, index: HashMap::new() })
-}
-
-pub(crate) unsafe fn icon_theme_active(app: *mut App) -> bool {
-    (*app).views.icon_theme.is_some()
 }
 
 /// Small-icon index from the icon theme, or None when no theme is active.
@@ -614,6 +620,9 @@ pub(crate) unsafe fn reset(app: *mut App, count: usize) {
     v.member_bytes = 0;
     if let Some(t) = &v.thumbs {
         t.invalidate();
+    }
+    if let Some(r) = &mut v.row_icons {
+        r.reset();
     }
     v.slots = vec![UNKNOWN; count];
     if !v.normal.is_invalid() {
@@ -836,6 +845,8 @@ pub(crate) unsafe fn destroy(app: *mut App) {
     let a = &mut *app;
     a.views.thumbs = None;
     thumbs::forget(a.hwnd);
+    a.views.row_icons = None;
+    crate::row_icons::FOUND.forget(a.hwnd);
     if !a.views.normal.is_invalid() {
         let _ = ImageList_Destroy(Some(a.views.normal));
         a.views.normal = HIMAGELIST::default();
@@ -1074,6 +1085,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resample_keeps_thin_lines() {
+        // A 40 px icon with a one-pixel dark line on every fourth row, down to 32 px: every line is still there.
+        let mut src = [255u8; 40 * 40 * 4];
+        for y in (2..40).step_by(4) {
+            src[y * 160..(y + 1) * 160].iter_mut().for_each(|p| *p = 0);
+        }
+        let mut dst = [0u8; 32 * 32 * 4];
+        resample(&src, 40, &mut dst, 32);
+        let dark = (0..32).filter(|y| dst[y * 128] < 200).count();
+        assert_eq!(dark, 10, "ten lines, none dropped");
+        let mut one = [0u8; 4];
+        resample(&[0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12], 2, &mut one, 1);
+        assert_eq!(one, [6, 6, 6, 6], "the average of what it covers");
+    }
+
+    #[test]
     fn rows_are_22_px_compact_and_28_px_otherwise() {
         assert_eq!((row_height(false), row_height(true)), (28, 22));
         assert!(row_height(true) > SMALL, "the icon still fits its row");
@@ -1126,7 +1153,7 @@ mod tests {
                 let dc = CreateCompatibleDC(None);
                 let old = SelectObject(dc, out.into());
                 let top = (row - size) / 2;
-                draw_small(dc, src, 0, overlay, size, top);
+                draw_small(dc, obits, src, 0, overlay, size, top);
                 let _ = GdiFlush();
                 SelectObject(dc, old);
                 let _ = DeleteDC(dc);

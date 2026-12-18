@@ -297,6 +297,10 @@ pub fn set_active(hwnd: HWND, index: usize) {
     });
     if done {
         access::event(EVENT_OBJECT_SELECTION, hwnd, Some(index));
+        // Ctrl+Tab and the like switch with the keyboard elsewhere: the tab is named where the focus lands.
+        if unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() } != hwnd {
+            access::say(hwnd, Some(index));
+        }
     }
 }
 

@@ -133,7 +133,12 @@ thread_local! {
     static ACTIVE: RefCell<Option<ContextMenu>> = const { RefCell::new(None) };
     /// A menu is being built or shown.
     static BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// When Send to > Compressed folder ran from our menu, and on which list: polled until its zip shows up.
+    static ZIP: std::cell::Cell<Option<(std::time::SystemTime, HWND)>> = const { std::cell::Cell::new(None) };
 }
+
+/// The timer that looks for Send to's zip on the desktop.
+const TIMER_ZIP: usize = 1;
 
 // Own entry ids (`ui::build_menu` offsets them past the shell's).
 const REFRESH: usize = 1;
@@ -404,6 +409,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             show(hwnd, HWND(wparam.0 as *mut _), At::Keyboard);
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_ZIP => {
+            select_sent_zip(hwnd);
+            LRESULT(0)
+        }
         WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR => ACTIVE
             .with(|a| a.borrow().as_ref().and_then(|m| m.handle_message(msg, wparam, lparam)))
             .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam)),
@@ -519,7 +528,7 @@ unsafe fn menu_for(hwnd: HWND, list: HWND, at: At) {
     // the clipboard or creates a file in place (Copy, Cut, Create shortcut: Ctrl+V and the arrows must work next). Not
     // after Paste or any other shell verb, which may open a window of their own. Only while the helper still has the
     // foreground: after Alt+Tab or a click on another window the user chose where to be.
-    let to_desktop = matches!(picked, None | Some(Err(_)) | Some(Ok(Picked::Cancelled | Picked::Rename)))
+    let to_desktop = matches!(picked, None | Some(Err(_)) | Some(Ok(Picked::Cancelled | Picked::Rename | Picked::SentToZip)))
         || matches!(picked, Some(Ok(Picked::Own(id))) if id != PASTE)
         || matches!(&picked, Some(Ok(Picked::Invoked(v))) if keeps_desktop_keyboard(v));
     if to_desktop && GetForegroundWindow() == hwnd {
@@ -532,6 +541,12 @@ unsafe fn menu_for(hwnd: HWND, list: HWND, at: At) {
     let _ = match picked {
         Some(Ok(Picked::Rename)) => index.map_or(Ok(()), |i| view.rename(i)),
         Some(Ok(Picked::Own(REFRESH))) => view.refresh(),
+        // Explorer's own menu selects the zip and edits its name; the shell does not when the menu is ours.
+        Some(Ok(Picked::SentToZip)) => {
+            ZIP.set(Some((std::time::SystemTime::now(), list)));
+            SetTimer(Some(hwnd), TIMER_ZIP, 300, None);
+            Ok(())
+        }
         Some(Ok(Picked::Own(PASTE))) => menu.map_or(Ok(()), |m| m.invoke_verb(hwnd, "paste", false)),
         // In Explorer, so its Ctrl+Z on the desktop brings the icons back; here only when it cannot.
         Some(Ok(Picked::Delete)) => {
@@ -543,6 +558,28 @@ unsafe fn menu_for(hwnd: HWND, list: HWND, at: At) {
         Some(Ok(Picked::Own(id))) if id >= ICON => ICON_SIZES.get(id - ICON).map_or(Ok(()), |(_, s)| view.set_icon_size(*s)),
         _ => Ok(()),
     };
+}
+
+/// Polled after Send to > Compressed folder: once Explorer lists the zip, its in-place rename starts on it, alone
+/// selected (as `Picked::Rename` does). Gives up after the folder window's wait.
+unsafe fn select_sent_zip(hwnd: HWND) {
+    let stop = || {
+        ZIP.set(None);
+        let _ = KillTimer(Some(hwnd), TIMER_ZIP);
+    };
+    let Some((armed, list)) = ZIP.get() else { return stop() };
+    if commands::zip_overdue(armed) || !desktop::is_desktop_list(list) {
+        return stop();
+    }
+    // The timed read first, as in `menu_for`: a hung list fails at once, before `find`'s untimed COM calls.
+    let Some(n) = DesktopView::count(list) else { return };
+    let (Ok(view), Ok(root)) = (DesktopView::find(), ShellFolder::desktop()) else { return };
+    let name = |i| view.item(i).map(|pidl| ShellItem { parent: root.folder.clone(), pidl }.parsing_name()).unwrap_or_default();
+    let names: Vec<String> = (0..n).map(name).collect();
+    if let Some(i) = commands::sent_zip(&names, armed) {
+        stop();
+        let _ = view.rename(i);
+    }
 }
 
 /// The shell verbs after which the desktop gets the keyboard back: they only touch the clipboard or create a file in

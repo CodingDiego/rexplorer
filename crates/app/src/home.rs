@@ -736,6 +736,11 @@ pub fn set_selection(hwnd: HWND, indices: &[usize], focus: Option<usize>) {
         }
         s.focus = focus.and_then(|i| s.by_index(i));
         let _ = InvalidateRect(Some(hwnd), None, false);
+        // A reload under the keyboard (a tab's catch-up) keeps the focus WM_SETFOCUS gave entry 0, already read out.
+        if s.focus.is_none() && s.pill.is_none() && s.count() > 0 && GetFocus() == hwnd {
+            s.focus = Some(0);
+            return;
+        }
         announce(hwnd, s);
     }
 }
@@ -1193,9 +1198,9 @@ unsafe fn acc_tree(hwnd: HWND, s: &State, t: &mut access::Tree) {
     t.focus = s.pill.map(|p| nt + p).or(s.focus.map(|e| acc_index(nt, e)));
     let item = |e: usize| {
         let x = s.entry(e)?;
-        let description = if e < nt { x.subtitle.clone() } else { std::iter::once(&x.subtitle).chain(&x.cells).filter(|c| !c.is_empty()).cloned().collect::<Vec<_>>().join(", ") };
+        let description = if e < nt { String::new() } else { std::iter::once(&x.subtitle).chain(&x.cells).filter(|c| !c.is_empty()).cloned().collect::<Vec<_>>().join(", ") };
         Some(access::Item {
-            // A tile's second line in its name too: screen readers read the name, not the description, by default.
+            // A tile's second line in its name only: Narrator reads the name alone, NVDA the description after it too.
             name: if e < nt && !x.subtitle.is_empty() { format!("{}, {}", x.name, x.subtitle) } else { x.name.clone() },
             description,
             role: ROLE_SYSTEM_LISTITEM,
@@ -2203,6 +2208,43 @@ mod tests {
     }
 
     #[test]
+    fn a_reload_under_the_keyboard_keeps_the_focus() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+        let _com = ComInit::sta();
+        let abs = ShellFolder::parse(std::env::temp_dir().to_str().unwrap()).unwrap().pidl;
+        let entry = |index: usize| Entry {
+            index,
+            key: format!("C:/{index}"),
+            name: format!("e{index}"),
+            subtitle: String::new(),
+            cells: Vec::new(),
+            sort_keys: Vec::new(),
+            abs: abs.clone(),
+            pinned: true,
+            recent: false,
+            shared: false,
+        };
+        unsafe {
+            let style = WS_OVERLAPPEDWINDOW;
+            let parent = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), PCWSTR::null(), style, 0, 0, 1000, 700, None, None, None, None);
+            let parent = parent.unwrap();
+            let h = create(parent, 9).unwrap();
+            let _ = MoveWindow(h, 0, 0, 956, 600, false);
+            let tiles = || vec![entry(100), entry(101), entry(102)];
+            let content = || Content { columns: vec!["Name".into()], tiles: tiles(), rows: Vec::new() };
+            set_content(h, content());
+            let _ = SetFocus(Some(h));
+            assert_eq!(GetFocus(), h);
+            // #116: a tab's catch-up reloads Home under the keyboard; the hidden list it mirrors has no focused row.
+            set_content(h, content());
+            set_selection(h, &[], None);
+            SendMessageW(h, WM_KEYDOWN, Some(WPARAM(VK_RIGHT.0 as usize)), None);
+            assert_eq!(selection(h).0, vec![101], "the first Right moves on from the first tile");
+            let _ = DestroyWindow(parent);
+        }
+    }
+
+    #[test]
     fn accessible_tiles_pills_and_rows() {
         use crate::acc_test::*;
         use windows::Win32::UI::Accessibility::IAccessible;
@@ -2252,7 +2294,7 @@ mod tests {
             );
             assert_ne!(k[2].state & STATE_SYSTEM_SELECTED, 0);
             assert_eq!(k[3].state & STATE_SYSTEM_SELECTED, 0);
-            assert_eq!(k[1].description, "Docs");
+            assert_eq!(k[1].description, "", "not again as the description: NVDA would read the second line twice");
             assert_eq!(k[5].description, "x");
             let want = screen(h, entry_rect(&current_layout(h, state(h).unwrap()), 2, 0));
             assert_eq!((k[0].rect.left, k[0].rect.top, k[0].rect.right, k[0].rect.bottom), (want.left, want.top, want.right, want.bottom));

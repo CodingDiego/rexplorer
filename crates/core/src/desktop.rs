@@ -13,7 +13,7 @@ use windows::Win32::UI::Shell::{
     SVSI_DESELECTOTHERS, SVSI_FOCUSED, SVSI_SELECT, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows,
 };
 use windows::Win32::Foundation::{LPARAM, WPARAM};
-use windows::Win32::UI::Controls::{LVM_GETNEXTITEM, LVNI_FOCUSED, LVNI_SELECTED};
+use windows::Win32::UI::Controls::{LVM_GETITEMCOUNT, LVM_GETNEXTITEM, LVNI_FOCUSED, LVNI_SELECTED};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetParent, GetShellWindow, GetWindowThreadProcessId, OBJID_CLIENT, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
 };
@@ -100,6 +100,13 @@ impl DesktopView {
             }
             out.push(i as usize);
         }
+    }
+
+    /// How many items desktop list `list` holds, None when it does not answer within a second.
+    pub fn count(list: HWND) -> Option<usize> {
+        let mut out = 0usize;
+        let sent = unsafe { SendMessageTimeoutW(list, LVM_GETITEMCOUNT, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 1000, Some(&mut out)) };
+        (sent.0 != 0).then_some(out)
     }
 
     /// Index of the focused item of desktop list `list`, if any (None also when the list does not answer).

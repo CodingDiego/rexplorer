@@ -428,6 +428,25 @@ unsafe fn set_group_band(list: HWND) -> bool {
     !band.is_invalid()
 }
 
+/// After a Windows text size change: the shown groups' header band at the new size, without taking the groups off.
+pub(crate) unsafe fn refresh_group_band(app: *mut App) {
+    let list = (*app).list;
+    // Off (list mode, or mid-reload): `set_groups` sizes the band when they come back.
+    if SendMessageW(list, LVM_ISGROUPVIEWENABLED, None, None).0 == 0 {
+        return;
+    }
+    let tall = set_group_band(list);
+    for id in 0..listing(app).map_or(0, |l| l.groups.len()) {
+        let g = LVGROUP {
+            cbSize: size_of::<LVGROUP>() as u32,
+            mask: LVGF_TITLEIMAGE,
+            iTitleImage: if tall { 0 } else { -1 },
+            ..Default::default()
+        };
+        SendMessageW(list, LVM_SETGROUPINFO, Some(WPARAM(id)), Some(LPARAM(&g as *const _ as isize)));
+    }
+}
+
 /// Sets (or clears) the virtual list's IOwnerDataCallback. Since Vista a virtual list ignores LVITEM.iGroupId and
 /// asks that callback which rows each group holds; it goes in through the list's IListView (both undocumented).
 unsafe fn set_callback(app: *mut App, on: bool) -> bool {
