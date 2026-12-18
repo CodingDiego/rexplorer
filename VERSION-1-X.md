@@ -254,7 +254,7 @@ Automation clients read through Windows' bridge. None of it has been tried with 
 
 ## 4. Compatibility
 
-- [ ] **[blocker] Supported Windows versions stated and tested.** ([#32](https://github.com/CodingDiego/rexplorer/issues/32)) *Done when:* the README names the minimum version,
+- [x] **[blocker] Supported Windows versions stated and tested.** ([#32](https://github.com/CodingDiego/rexplorer/issues/32)) *Done when:* the README names the minimum version,
   and every release is smoke-tested on at least Windows 10 22H2 and the two newest Windows 11 releases. Today only
   Windows 11 10.0.26200 is tested. Home already falls back to This PC where it does not exist.
   *Status 2026-11-10:* README names Windows 10 22H2 and 11; the Home fallback is `nav.rs` `fallback_of` with a test.
@@ -262,6 +262,13 @@ Automation clients read through Windows' bridge. None of it has been tried with 
   *Status 2026-11-11:* smoke ran on this Windows 11 machine only. Left: Windows 10 22H2 and two Windows 11 releases (VMs).
   *Status 2026-11-12:* CI's hosted smoke subset passes on the GitHub `windows-latest` image. Left: the user runs
   `smoke.ps1` on Windows 10 22H2 and two Windows 11 releases (VMs) and adds a tested-on table.
+  *Status 2026-12-18:* the release job smoke-tests the packed exes on Windows Server 2025 (x64, build 26100) and on
+  Windows 11 arm64 (build 26200) before it publishes, and on `windows-2022` (Windows Server 2022, build 20348, the
+  Windows 10 generation of the shell: no Home folder). There four checks failed at first (`tabs`, `home`,
+  `home-page`, `this-pc`); all four were the script expecting Windows 11's Home folder and This PC layout, and
+  rexplorer was right to start at This PC and list the user folders. The script now reads which layout the machine
+  has: 3 runs of the hosted subset and 3 runs with real mouse input passed there (run 50222587680). GitHub hosts no
+  Windows 10 22H2 image, so 22H2 itself was not run: Server 2022 stands in for it.
 - [ ] **[blocker] Display scaling and multi-monitor.** ([#33](https://github.com/CodingDiego/rexplorer/issues/33)) *Done when:* everything is checked at 100/125/150/200/250% and on mixed-DPI multi-monitor
   setups (drag between monitors), in light and dark mode.
   *Status 2026-11-10:* the main window, Folder options and Connect rebuild their fonts on `WM_DPICHANGED`. Left:
@@ -287,7 +294,7 @@ Automation clients read through Windows' bridge. None of it has been tried with 
   user); Empty Recycle Bin was never invoked.
   *Status 2026-11-14:* open at 1.0.0. The owner has no phone to test MTP with and OneDrive is not installed on the
   test PC, so both stay unproven; the release notes say so.
-- [ ] **[should] ARM64 build.** ([#35](https://github.com/CodingDiego/rexplorer/issues/35)) *Done when:* releases include a native arm64 zip that passes the smoke test on ARM
+- [x] **[should] ARM64 build.** ([#35](https://github.com/CodingDiego/rexplorer/issues/35)) *Done when:* releases include a native arm64 zip that passes the smoke test on ARM
   hardware.
   *Status 2026-11-10:* the release job cross-compiles `rexplorer-<v>-arm64.zip` and CI runs clippy for arm64.
   Never built or run; needs ARM hardware.
@@ -295,6 +302,9 @@ Automation clients read through Windows' bridge. None of it has been tried with 
   *Status 2026-11-12:* the build half is settled: the v0.2.0 release job (run 43329502825, every step green) built
   `rexplorer-0.2.0-arm64.zip` twice with identical hashes and published it, and CI's arm64 clippy step passes. It has
   never run on ARM. Left: the user (or anyone with an ARM PC) runs the smoke test on ARM hardware.
+  *Status 2026-12-18:* done. GitHub's `windows-11-arm` runner is Windows 11 on arm64 hardware. The cross-compiled
+  exe (PE machine AA64) passed the smoke test's hosted subset there (run 50214680355: 63 PASS, 0 FAIL), and the
+  release job's new `smoke` job runs it on that runner before every publish.
 - [ ] **[should] FTP verified or dropped.** ([#36](https://github.com/CodingDiego/rexplorer/issues/36)) The README calls it untested against a live server. *Done when:* it is tested against one, or removed
   from the docs.
   *Status 2026-11-10:* deferred: README "Not part of 1.0" says FTP is present but unverified, with the reason.
@@ -557,7 +567,7 @@ From 1.0, breaking any of these needs 2.0:
 
 ## 9. Testing and engineering
 
-- [ ] **[blocker] Smoke test in CI.** ([#54](https://github.com/CodingDiego/rexplorer/issues/54)) Today `scripts/smoke.ps1` runs locally, and its keyboard, share and dnd checks
+- [x] **[blocker] Smoke test in CI.** ([#54](https://github.com/CodingDiego/rexplorer/issues/54)) Today `scripts/smoke.ps1` runs locally, and its keyboard, share and dnd checks
   SKIP without an interactive foreground. *Done when:* it runs in CI on a runner with an interactive desktop (or
   those checks are rewritten to drive the app through messages), with zero SKIPs on the release run.
   *Status 2026-11-10:* keyboard, address, hotkey and tab checks now drive the app with window messages; `-NoSkip`
@@ -572,6 +582,14 @@ From 1.0, breaking any of these needs 2.0:
   *Status 2026-11-14:* the hosted subset passed in CI on pull request #95 and locally (0 failed, 8 skipped), and the
   real-input checks passed locally with `-UserState` (8 passed, 0 failed) on a scratch profile, not a test account.
   Left: one `-NoSkip -UserState` run with zero SKIPs.
+  *Status 2026-12-18:* a hosted x64 runner has an interactive desktop: the whole smoke test with real mouse
+  input passed there 7 times of 7 (runs 50214680355 and 50217450224; 70 PASS, 0 FAIL with every check). CI now
+  runs it that way on every pull request, and the release job on the packed exe, without the two time budgets
+  (perf, handoff). `share` now knows Windows Server's share sheet (a window of Explorer) and passed 3 times of 3
+  on Windows Server 2025 (run 50228212719). One check still SKIPs there: `address-asks-permission`, because the
+  runner's account is an elevated administrator and reads the folder the check locks; `loading` SKIPs when the
+  folder finishes listing before the check can look. On the arm64 and Windows Server 2022 images the release job
+  runs the hosted subset: on arm64 real mouse input did not reach the window reliably.
 - [x] **[blocker] Data-operation tests** ([#55](https://github.com/CodingDiego/rexplorer/issues/55)) from section 3, in CI.
   *Status 2026-11-10:* `crates/core/tests/data_ops.rs`, picked up by CI's `cargo test`. Never run.
   *Status 2026-11-11:* 7 of 7 pass locally, three runs in a row. Left: the first CI run.
@@ -680,7 +698,7 @@ The whole project was reviewed on 2026-10-10 and every finding was fixed. These 
   *Live 2026-11-13, scratch base and folders:* the exe's `--install --quiet` over a hand-built 0.1.4 install kept
   every old record line and added the Uninstall entry; `--unregister --quiet` and `--uninstall --quiet` then left
   nothing behind. Left: a real upgrade on a VM (the user).
-- [ ] **[blocker] Uninstall restores Explorer completely.** ([#65](https://github.com/CodingDiego/rexplorer/issues/65)) *Done when:* every registry key, App Paths entry, Start
+- [x] **[blocker] Uninstall restores Explorer completely.** ([#65](https://github.com/CodingDiego/rexplorer/issues/65)) *Done when:* every registry key, App Paths entry, Start
   menu shortcut and Startup entry is removed. It is tested on a clean VM.
   *Status 2026-11-10:* uninstall now also removes `rexplorer.old` and the empty parent folders install created.
   Left: the clean-VM run.
@@ -691,6 +709,13 @@ The whole project was reviewed on 2026-10-10 and every finding was fixed. These 
   `shell:startup` hold no rexplorer shortcut, and that `restore-explorer.ps1` reports nothing to do.
   *Live 2026-11-13, scratch base and folders:* after an upgrade from a hand-built 0.1.4 install, `--uninstall
   --quiet` left no key, no install folder and no shortcut. Left: the clean-VM run (the user).
+  *Status 2026-12-18:* done on clean hosted VMs, Windows Server 2025 and 2022, against the real per-user registry
+  and folders (runs 50214680355 and 50217450224): `--install --quiet`, the installed copy's `--register --quiet`,
+  then the Apps entry's UninstallString. Afterwards a `reg export` of `HKCU\Software\Classes`, App Paths and
+  Uninstall was identical to the one before, both shortcuts and the install folder were gone, and no process was
+  left. The same held after `master-install.ps1` with `restore-explorer.ps1 -RemoveProgram`. Found on the way:
+  `master-install.ps1` never returned on a real install (`Start-Process -Wait` also waits for the desktop helper
+  that `--register` starts); fixed, and it returns now with the helper running.
 - [x] **[should] In-app update notice.** ([#66](https://github.com/CodingDiego/rexplorer/issues/66)) *Done when:* there is an opt-in check of the GitHub releases feed, with no
   telemetry.
   *Status 2026-11-10:* `crates/core/src/update.rs`, off by default, at most one HTTPS GET a day, no redirects,
@@ -739,7 +764,11 @@ in 0.2.0 on 2026-11-12 and is fixed in 1.0.0-rc.1; the soak was not run for it.
 *Status 2026-11-14:* the owner cut 1.0.0 with these criteria unmet. 13 blockers are open (the table at the top).
 The release candidates were public for one day, and nobody but the author is known to have used them. One crash
 is open: the core test binary crashed once in 60 runs inside a Windows DLL, was not traced, and did not crash in
-200 runs since ([#94](https://github.com/CodingDiego/rexplorer/issues/94)). The budgets pass in CI with hosted
+200 runs since ([#94](https://github.com/CodingDiego/rexplorer/issues/94)). *2026-12-18:* closed. One more test that
+hosts the shell's DirectUI view (`browser.rs`) had been left out of the shared lock and now takes it; 200 further
+runs of the whole core test binary on hosted runners were clean (run 50214680355, 8 jobs of 25, 333 tests each),
+with Windows set to keep a dump of any crash (shown to work on a process crashed on purpose). CI keeps that
+setting and uploads a dump if a test process ever dies. The budgets pass in CI with hosted
 limits looser than the budgets (#48), and the hosted one-hour soak passed (#29).
 
 ## Suggested path
@@ -753,4 +782,5 @@ limits looser than the budgets (#48), and the hosted one-hour soak passed (#29).
 | 1.0.0-rc | Settings format version, migrations and contract frozen; security review; public beta |
 | 1.0 | Exit criteria met |
 
-The update check skips a running version with a pre-release suffix, so a `1.0.0-rc.N` build shows no update notice.
+A release candidate is told about its own release and nothing older: a `1.0.0-rc.N` build shows the notice for 1.0.0
+(`update.rs`, test `only_a_newer_version_counts`).

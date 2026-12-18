@@ -55,7 +55,9 @@ try {
   if (-not $PSCmdlet.ShouldProcess("$dir (registry base HKCU\$(if ($RegBase) { $RegBase } else { 'Software' }))", "rexplorer $($exeArgs -join ' ')")) { exit 0 }
   # The exe asks first (install only, unless --quiet), shows its own result box (unless --quiet) and exits 0, 2 when
   # cancelled, or 1 on failure.
-  $p = Start-Process -FilePath $Exe -ArgumentList $exeArgs -Wait -PassThru
+  # WaitForExit, not -Wait: -Wait also waits for the desktop helper the exe starts again after an update. Reading
+  # .Handle first keeps ExitCode readable after the exit.
+  $p = Start-Process -FilePath $Exe -ArgumentList $exeArgs -PassThru; $null = $p.Handle; $p.WaitForExit()
   if ($p.ExitCode -eq 2) {
     Write-Host 'Install cancelled; nothing was changed.' -ForegroundColor Yellow
     exit 2
@@ -73,7 +75,7 @@ try {
       $import = $answer -notmatch '^\s*n'
     }
     if ($import -and $PSCmdlet.ShouldProcess($app, 'rexplorer --import-explorer')) {
-      $q = Start-Process -FilePath $app -ArgumentList '--import-explorer' -Wait -PassThru
+      $q = Start-Process -FilePath $app -ArgumentList '--import-explorer' -PassThru; $null = $q.Handle; $q.WaitForExit()
       if ($q.ExitCode) { Write-Host "The import failed (exit code $($q.ExitCode)); nothing was changed. Retry: & `"$app`" --import-explorer" -ForegroundColor Yellow }
     }
     $master = Join-Path $PSScriptRoot 'master-install.ps1'

@@ -79,7 +79,8 @@ try {
     if ($ProgramsDir) { $env:REXPLORER_PROGRAMS_DIR = $ProgramsDir }
     if ($StartupDir) { $env:REXPLORER_STARTUP_DIR = $StartupDir }
     $regArgs = @('--register') + @(if ($Quiet) { '--quiet' })
-    $p = Start-Process -FilePath $app -ArgumentList $regArgs -Wait -PassThru
+    # WaitForExit, not -Wait: -Wait also waits for the desktop helper --register starts, which never exits.
+    $p = Start-Process -FilePath $app -ArgumentList $regArgs -PassThru; $null = $p.Handle; $p.WaitForExit()
     if ($p.ExitCode -eq 2) { Write-Host 'Cancelled: rexplorer is installed, but Windows Explorer still opens folders.' -ForegroundColor Yellow; exit 2 }
     if ($p.ExitCode) { throw "rexplorer --register failed (exit code $($p.ExitCode)); what it had changed was rolled back. rexplorer stays installed; Windows Explorer still opens folders." }
   }

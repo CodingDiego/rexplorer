@@ -7,8 +7,11 @@ Explorer (embedded in the window) for folders it cannot list.
 rexplorer is not affiliated with or endorsed by Microsoft. Windows and File Explorer are trademarks of Microsoft
 Corporation; they are named here only to say what rexplorer replaces.
 
-Supported Windows: Windows 10 22H2 and Windows 11. Older versions are not supported. Each release is meant to be
-smoke-tested on both (see CONTRIBUTING.md); the numbers below come from Windows 11 only.
+Supported Windows: Windows 10 22H2 and Windows 11. Older versions are not supported. The release job smoke-tests
+every release on GitHub's hosted images before it publishes: Windows Server 2025 (x64, build 26100), Windows Server
+2022 (x64, build 20348, which has the Windows 10 generation of the shell) and Windows 11 on arm64 (build 26200).
+Windows 10 22H2 itself is not among the hosted images and has not been run. The numbers below come from Windows 11
+only.
 
 Every release is listed in [CHANGELOG.md](CHANGELOG.md). The newest is 1.0.0 (2026-11-14), the first
 stable release of the 1.x line. If you still use 0.2.0, update: it can rename the wrong file (fixed since
@@ -378,8 +381,8 @@ means. `icons\<name>\` has no version: its PNG file layout is the format.
 
 ### Install
 
-Releases ship two zips, `rexplorer-<version>-x64.zip` and `rexplorer-<version>-arm64.zip` (arm64 is cross-compiled
-and not yet tested on ARM hardware). `SHA256SUMS.txt` lists both zips and both exes, the exes with their folder
+Releases ship two zips, `rexplorer-<version>-x64.zip` and `rexplorer-<version>-arm64.zip` (arm64 is cross-compiled;
+the release job smoke-tests it on a Windows 11 arm64 runner before publishing). `SHA256SUMS.txt` lists both zips and both exes, the exes with their folder
 (`rexplorer-<version>-x64/rexplorer.exe`); check a download with `Get-FileHash <file>` against it. A winget package
 (`CodingDiego.rexplorer`) is drafted under `manifests\` but not published yet.
 
@@ -662,9 +665,10 @@ appear, then nothing of them is left) and explorer-args (`/select,<file>` select
 scratch places for the whole run. The checks drive the app with `WM_COMMAND` posted to its own window instead of
 keystrokes; the dnd drag is the only real input, sent only after 5 s without keyboard or mouse input, and it is let
 go over rexplorer if the foreground leaves it. The clipboard is saved and restored around the command bar check.
-`-Hosted` (the CI job) SKIPs the checks that need a desktop someone could be using: perf and handoff (timings for a
+`-Hosted` (implied on the hidden desktop of `scripts\headless.ps1`, and used for the arm64 exe in the release job)
+SKIPs the checks that need a desktop someone could be using: perf and handoff (timings for a
 known machine), explorer-hotkey (a window in the user's Explorer shell), share (the foreground)
-and dnd (real input). `pin` and `home-open` change this user's Quick Access, Recent
+and dnd (real input). CI runs everything but perf and handoff on its hosted x64 runner, real input included. `pin` and `home-open` change this user's Quick Access, Recent
 list and file classes, so they SKIP unless `-UserState` is given. The `accessibility` check walks the MSAA tree of
 every visible child window on Home and in a folder with the preview pane on, and fails on any unnamed focusable or
 interactive object (scroll bars and the embedded Explorer view are excluded, each with its reason; a build with one
@@ -728,9 +732,10 @@ Open in 1.0.0:
   the budgets, the FTP check and the full test suite three times; the fuzz targets and the one-hour soak ran on
   GitHub's runner and passed.
 - Only a person can check: MTP devices and OneDrive, Windows settings such as Text size, contrast themes and display
-  scale (including how the address bar trims long names), Narrator or NVDA, ARM hardware,
-  Windows 10, an install on a clean machine, and Libraries in an icon view before their
-  thumbnails are cached.
+  scale (including how the address bar trims long names), Narrator or NVDA,
+  Windows 10, and Libraries in an icon view before their
+  thumbnails are cached. Since 1.0.0, hosted runners have covered two of the list: the arm64 exe passes the smoke
+  test on Windows 11 ARM hardware, and install, register and uninstall on a clean machine leave the registry as it was.
 
 The list below holds the gaps of rexplorer's own features.
 

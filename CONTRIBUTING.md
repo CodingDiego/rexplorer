@@ -16,8 +16,8 @@ The core crate's tests run against the real shell. Tests that touch the registry
 
 `scripts\smoke.ps1` drives the real `target\release\rexplorer.exe` (about a minute, three the first time while it
 makes its 100,000-file folder; `-Only <regex>` for a subset). It runs every instance on a scratch `%APPDATA%` and
-`%LOCALAPPDATA%`, so it does not touch your settings. CI runs it with `-Hosted` (see the README), then
-`scripts\budgets.ps1` with hosted values.
+`%LOCALAPPDATA%`, so it does not touch your settings. CI runs all of it but the two time budgets, real mouse input included
+(see the README), then `scripts\budgets.ps1` with hosted values.
 
 To keep using the PC meanwhile, run either through `scripts\headless.ps1`, for example
 `scripts\headless.ps1 scripts\smoke.ps1`: it uses a hidden desktop, so no window appears or takes the focus.
@@ -67,6 +67,8 @@ English and Spanish are built in. Text lives in `crates/core/src/lang/<code>.ini
 - `cargo audit` runs weekly in CI and on every pull request. Triage a failure within 7 days: update, or record
   in the issue why it does not apply.
 - Dependabot opens pull requests weekly for Cargo and GitHub Actions. Review each within 7 days.
+- `dtolnay/rust-toolchain` is ignored by Dependabot: the commit it is pinned to chooses the Rust version (1.99.1 for
+  releases, nightly for fuzzing), so its pins are bumped by hand, together.
 - The `windows` family (`windows`, `windows-core`, `windows-collections`) is pinned and ignored by Dependabot.
   Review a new minor every quarter, and at once on a security advisory. Upgrade in its own pull request.
 - `unrar-ng` (it bundles libunrar; `crates/core/Cargo.toml`) is checked against RARLAB's releases every month. Bump
@@ -80,12 +82,14 @@ English and Spanish are built in. Text lives in `crates/core/src/lang/<code>.ini
 Before tagging:
 
 1. Run `scripts\smoke.ps1 -NoSkip -UserState` on Windows 10 22H2 and on Windows 11, on a desktop nobody is using
-   (a test account for `-UserState`). CI runs only `-Hosted`, which skips the checks that need such a desktop.
+   (a test account for `-UserState`). CI runs it on a hosted Windows Server 2025 image and the release job on
+   Windows Server 2025, Windows Server 2022 and Windows 11 arm64 images only, without the two time budgets, and the permission check SKIPs there (a runner's account is an elevated administrator).
 2. Run `scripts\soak.ps1 -Minutes 60` on the release build on an idle machine (or the "Fuzz and soak" workflow by
    hand); it must PASS every resource and reach its stated 300 rounds.
 3. Review the Known gaps in the README against `docs/EXPLORER-PARITY.md` and copy the current list into
-   `.github/release-notes.md` under the "Known gaps" heading. Remove the word "Draft" from its first line: the
-   release job refuses to publish while it is there.
+   `.github/release-notes.md` under the "Known gaps" heading. Remove the word "Draft" from its first line and
+   name the new version in that line: the release job refuses to publish a draft, or notes whose first line does
+   not name the version of the tag.
 4. Move the Unreleased lines of `CHANGELOG.md` under the new version and date, then add the release notes
    (with their Known gaps) to it.
 5. Bump the version, tag it, and check that the release workflow's zip and `SHA256SUMS.txt` match.

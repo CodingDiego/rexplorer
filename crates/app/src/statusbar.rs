@@ -285,7 +285,7 @@ unsafe fn acc_tree(hwnd: HWND, st: &State, t: &mut access::Tree) {
                 role: ROLE_SYSTEM_PUSHBUTTON,
                 state: STATE_SYSTEM_FOCUSABLE.0 | if st.active == Some(i) { STATE_SYSTEM_PRESSED.0 } else { 0 },
                 rect,
-                action: "Press",
+                action: tr("tb.action_press"),
                 shortcut: chord.to_string(),
                 ..Default::default()
             });

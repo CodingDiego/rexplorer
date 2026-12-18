@@ -30,15 +30,21 @@ jobs:
           $crate = ($id -split '[#@]')[-1]
           $tag = $env:TAG -replace '^v', ''
           if ($crate -ne $tag) { throw "tag $env:TAG does not match the rexplorer crate version $crate ($id)" }
-      # .github/release-notes.md starts with "Draft ..." until the notes are final; a draft is never published.
+      # .github/release-notes.md starts with "Draft ..." until the notes are final; a draft is never published, and
+      # neither are the notes of another version.
       # Checked here, before the builds, so a draft tag fails in seconds.
       - name: Release notes are final
         shell: pwsh
         run: |
           $first = Get-Content .github/release-notes.md -TotalCount 1
           if ($first -match '\bDraft\b') { throw "the first line of .github/release-notes.md still says Draft: $first" }
+          # Notes left from the last release would be published as this one's: the first line names the version, or
+          # for a candidate its base version. "1.0.0-rc.2" and "1.0.0.1" do not name 1.0.0.
+          $tag = $env:TAG -replace '^v', ''
+          $named = @($tag, ($tag -replace '-.*$', '')) | Where-Object { $first -match "(?<![\w.-])v?$([regex]::Escape($_))(?![\w-]|\.\d)" }
+          if (-not $named) { throw "the first line of .github/release-notes.md does not name ${tag}: $first" }
       - run: cargo test --release --locked
-      # x64 natively, arm64 cross-compiled (no arm64 runner, so arm64 is built but not tested here).
+      # x64 natively, arm64 cross-compiled; the smoke job below runs both packed exes, arm64 on ARM hardware.
       # Built twice from clean: the two builds must match byte for byte. A rebuild on a later runner image can still
       # differ, because the MSVC linker and the C++ compiler for libunrar come from the image, not from the toolchain.
       - name: Build twice and compare
@@ -105,8 +111,44 @@ jobs:
             SHA256SUMS.txt
           if-no-files-found: error
 
-  publish:
+  # The packed exes before anything is published, on every hosted Windows image (#32). x64 on Windows Server 2025:
+  # the smoke test as ci.yml runs it. x64 on Windows Server 2022, which has the Windows 10 generation of the shell (no
+  # Home folder), and arm64 on Windows 11 on ARM hardware (#35): its hosted subset; real mouse input does not reach
+  # the window reliably on the arm64 image.
+  smoke:
     needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2025, arch: x64, args: "-UserState -Only '^(?!(perf|handoff)$)'" }
+          - { os: windows-2022, arch: x64, args: "-Hosted" }
+          - { os: windows-11-arm, arch: arm64, args: "-Hosted" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      # For scripts\smoke.ps1; the exe comes from the build job's zip.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+      - name: Smoke test the packed exe
+        shell: pwsh
+        run: |
+          Expand-Archive (Get-Item "rexplorer-*-${{ matrix.arch }}.zip") -DestinationPath packed
+          $exe = (Get-Item packed\*\rexplorer.exe).FullName
+          # The exe is native to this image: PE machine 0x8664 (x64) or 0xAA64 (arm64), matching the runner.
+          $b = [IO.File]::ReadAllBytes($exe); $pe = [BitConverter]::ToInt32($b, 0x3c)
+          $machine = '{0:X4}' -f [BitConverter]::ToUInt16($b, $pe + 4)
+          $want = @{ X64 = '8664'; Arm64 = 'AA64' }["$([Runtime.InteropServices.RuntimeInformation]::OSArchitecture)"]
+          if ($machine -ne $want) { throw "$exe is machine $machine, this runner wants $want" }
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\smoke.ps1 ${{ matrix.args }} -Exe $exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+  publish:
+    needs: [build, smoke]
     runs-on: windows-latest
     permissions:
       contents: write
