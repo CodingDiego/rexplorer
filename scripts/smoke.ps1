@@ -28,6 +28,7 @@ public static class W {
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr p, IntPtr a, string cls, string title);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);
   [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr result);
   [DllImport("user32.dll", CharSet=CharSet.Unicode, EntryPoint="SendMessageW")] public static extern IntPtr SendText(IntPtr h, uint m, IntPtr w, string l);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
@@ -2099,6 +2100,53 @@ Run-Check 'network' {
   } finally { Remove-Fresh }
 }
 
+# A share whose host does not exist keeps the window answering (a WM_NULL every 100 ms, each answered within 300 ms)
+# until Windows gives up, then says it cannot open it; a reachable share and a drive letter mapped to it list their
+# items. Only on a CI runner, and not even listed elsewhere: an unknown host name is broadcast on the local network,
+# where a poisoner could answer and get an NTLM login, and mapping a drive changes the machine.
+if ($env:GITHUB_ACTIONS -eq 'true') { Run-Check 'network-places' {
+  $letter = $null
+  try {
+    if (-not (Launch-Fresh $env:TEMP)) { return @('FAIL', 'no main window within 5 s') }
+    $box = { [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32770') }
+    Go-Address '\\rexplorer-smoke-no-such-host\share'
+    $worst = 0; $n = 0; $text = ''; $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt 30000) {
+      # With a time limit (SMTO_ABORTIFHUNG): a window that stopped answering fails the check at once, before any
+      # other send could hang on it.
+      $one = [Diagnostics.Stopwatch]::StartNew(); $r = [IntPtr]::Zero
+      if ([W]::SendMessageTimeout($script:main, 0, [IntPtr]::Zero, [IntPtr]::Zero, 2, 300, [ref]$r) -eq [IntPtr]::Zero) { return @('FAIL', "the window did not answer within 300 ms (ping $($n + 1), $($sw.ElapsedMilliseconds) ms after the address was entered)") }
+      $worst = [Math]::Max($worst, $one.ElapsedMilliseconds); $n++
+      $dlg = & $box
+      if ($dlg -ne [IntPtr]::Zero) { $text = (Box-Text $dlg).Trim(); $null = [W]::PostMessage($dlg, 0x10, [IntPtr]::Zero, [IntPtr]::Zero); break }  # WM_CLOSE: an OK-only box has no IDOK
+      Start-Sleep -Milliseconds 100
+    }
+    $after = $sw.ElapsedMilliseconds
+    $null = Wait-Until { (& $box) -eq [IntPtr]::Zero } 3000
+    $status = Get-Status
+    $d = "unreachable share: $n pings, slowest $worst ms, error after $after ms '$($text -replace '\s+', ' ')', status then '$status'"
+    $ok = $worst -lt 300 -and $text -match 'Cannot open' -and $status -notmatch 'Loading'
+    # Lists the place, or says what the app said instead.
+    $go = { param($path, $leaf)
+      Go-Address $path
+      $null = Wait-Until { (& $box) -ne [IntPtr]::Zero -or ((Get-Count $script:main) -gt 0 -and (Get-Title $script:main) -eq "$leaf - rexplorer") } 15000
+      $b = & $box
+      if ($b -ne [IntPtr]::Zero) { $said = (Box-Text $b).Trim() -replace '\s+', ' '; $null = [W]::PostMessage($b, 0x10, [IntPtr]::Zero, [IntPtr]::Zero); $null = Wait-Until { (& $box) -eq [IntPtr]::Zero } 3000; return "box '$said'" }
+      if ((Get-Count $script:main) -gt 0 -and (Get-Title $script:main) -eq "$leaf - rexplorer") { 'listed' } else { "not listed ($(Get-Count $script:main) items, '$(Get-Title $script:main)', status '$(Get-Status)', window enabled=$([W]::IsWindowEnabled($script:main)))" }
+    }
+    $share = & $go '\\localhost\C$\Windows' 'Windows'
+    $used = @(Get-PSDrive -PSProvider FileSystem | ForEach-Object Name)
+    $free = @([char[]]'ZYXWVUTSRQPONMLKJIHGFED' | ForEach-Object { "$_" } | Where-Object { $used -notcontains $_ })[0]
+    $net = (cmd /c "net use ${free}: \\localhost\C$ /persistent:no 2>&1" | Out-String).Trim() -replace '\s+', ' '
+    # Only a letter this check mapped is unmapped at the end.
+    if ($LASTEXITCODE -eq 0) { $letter = $free }
+    $mapped = if ($letter) { & $go "${letter}:\Windows\System32" 'System32' } else { 'not mapped' }
+    $d += "; \\localhost\C$\Windows: $share; net use ${free}: '$net'; ${free}:\Windows\System32: $mapped"
+    $ok = $ok -and $share -eq 'listed' -and $mapped -eq 'listed'
+    if ($ok) { @('PASS', $d) } else { @('FAIL', $d) }
+  } finally { Remove-Fresh; if ($letter) { $null = cmd /c "net use ${letter}: /delete /y 2>&1" } }
+} }
+
 Run-Check 'accessibility' {
   $dir = Join-Path $env:TEMP "rexplorer-smoke-a11y-$PID"
   New-Item -ItemType Directory -Path (Join-Path $dir 'sub') -Force | Out-Null
@@ -2120,6 +2168,93 @@ Run-Check 'accessibility' {
     if ($bad.Count -eq 0) { @('PASS', 'every on-screen focusable or interactive MSAA object has a name (Home; a folder with the preview pane)') }
     else { @('FAIL', "$($bad.Count) unnamed: $($bad -join '; ')") }
   } finally { Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# What a UI Automation client such as Narrator reads (#21): "2 of 18" (PositionInSet, SizeOfSet) on the sidebar's rows
+# and Home's items, a Home tile's second line in its name, and the command palette's rows as a list whose highlighted
+# row is selected after Down. Native UIA through Windows' MSAA proxy, read in a child powershell: once a process has
+# used the managed System.Windows.Automation client (views-tip does), its native UIA calls see these controls as bare
+# panes too. Prints "type|pos|size|selected|name" per child of window $h.
+$UiaKids = @'
+$ProgressPreference = 'SilentlyContinue'
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+[ComImport, Guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IUia { void A1(); void A2(); void A3(); IUiaEl ElementFromHandle(IntPtr h); void A5(); void A6(); void A7(); void A8(); void A9(); void A10(); void A11(); void A12(); void A13(); IUiaWalk RawViewWalker(); }
+[ComImport, Guid("d22108aa-8ac5-49a5-837b-37bbb3d7591e"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IUiaEl { void B1(); void B2(); void B3(); void B4(); void B5(); void B6(); void B7(); [return: MarshalAs(UnmanagedType.Struct)] object GetCurrentPropertyValue(int id); }
+[ComImport, Guid("4042c624-389c-4afc-a630-9df854a541fc"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IUiaWalk { void C1(); IUiaEl First(IUiaEl e); void C3(); IUiaEl Next(IUiaEl e); }
+public static class UiaKids {
+  static string P(IUiaEl e, int id) { try { object v = e.GetCurrentPropertyValue(id); return v == null ? "" : v.ToString(); } catch { return "?"; } }
+  public static void Read(IntPtr h) {
+    var u = (IUia)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("ff48dba4-60ef-4201-aa87-54103eef594e")));
+    IUiaWalk w = u.RawViewWalker(); IUiaEl k = null;
+    try { k = w.First(u.ElementFromHandle(h)); } catch {}
+    // ControlType 30003, PositionInSet 30152, SizeOfSet 30153, SelectionItem.IsSelected 30079, Name 30005.
+    while (k != null) { Console.WriteLine(P(k, 30003) + "|" + P(k, 30152) + "|" + P(k, 30153) + "|" + P(k, 30079) + "|" + P(k, 30005)); try { k = w.Next(k); } catch { k = null; } }
+  }
+}
+"@
+'@
+function Get-UiaKids($h) {
+  $code = $UiaKids + "`n[UiaKids]::Read([IntPtr]$([long]$h))"
+  # With a time limit: a UI Automation call that hangs fails the check instead of the run.
+  $si = New-Object Diagnostics.ProcessStartInfo 'powershell', ('-NoProfile -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code)))
+  $si.UseShellExecute = $false; $si.RedirectStandardOutput = $true; $si.CreateNoWindow = $true
+  $p = [Diagnostics.Process]::Start($si); $out = $p.StandardOutput.ReadToEndAsync()
+  if (-not $p.WaitForExit(30000)) { try { $p.Kill() } catch {}; throw 'no UI Automation answer within 30 s' }
+  @($out.Result -split "`r?`n" | Where-Object { $_ } | ForEach-Object {
+    $f = $_ -split '\|', 5; [pscustomobject]@{ Type = [int]$f[0]; Pos = [int]$f[1]; Size = [int]$f[2]; Sel = $f[3] -eq 'True'; Name = $f[4] } })
+}
+Run-Check 'accessibility-uia' {
+  try {
+    if (-not (Launch-Fresh $HomeStart)) { return @('FAIL', 'no main window within 5 s') }
+    $null = Wait-Until { $hp = Get-HomePage; $hp -ne [IntPtr]::Zero -and [W]::IsWindowVisible($hp) } 4000
+    $sb = Get-Sidebar
+    $null = Wait-Until { [int][W]::SendMessage($sb, 0x8041, [IntPtr]1, [IntPtr]::Zero) -ge 0 } 5000
+    Start-Sleep -Milliseconds 500
+    $bad = @(); $d = @()
+    # UIA ControlType ids: ListItem 50007, TabItem 50019, List 50008.
+    $rows = @(Get-UiaKids $sb | Where-Object Type -eq 50007)
+    $off = @(for ($i = 0; $i -lt $rows.Count; $i++) { if ($rows[$i].Pos -ne $i + 1 -or $rows[$i].Size -ne $rows.Count) { "$($rows[$i].Pos)/$($rows[$i].Size)" } })
+    if ($rows.Count -lt 2 -or $off) { $bad += "sidebar: $($rows.Count) rows, out of place: $($off -join ' ')" }
+    $d += "sidebar: $($rows.Count) rows read 1..$($rows.Count) of $($rows.Count)"
+    $hp = Get-HomePage
+    $items = @(Get-UiaKids $hp | Where-Object { $_.Type -in 50007, 50019 })
+    $pills = @($items | Where-Object Type -eq 50019)
+    $unset = @($items | Where-Object { $_.Pos -lt 1 -or $_.Pos -gt $_.Size })
+    if ($pills.Count -ne 3 -or ($pills | Where-Object Size -ne 3) -or $unset) { $bad += "Home: $($pills.Count) pills, $($unset.Count) of $($items.Count) items without a place" }
+    # A tile reads "name, second line": its name ends with its description (MSAA "name | description | value").
+    $tiles = @([Msaa]::Rows($hp) | ForEach-Object { $f = $_ -split ' \| '; if ($f[1] -and $f[0].EndsWith(", $($f[1])")) { $f[0] } })
+    if (-not $tiles) { $bad += 'Home: no tile has its second line in its name' }
+    $stock = @($tiles | Where-Object { $_ -like '*, Stored locally' })[0]
+    $d += "Home: $($items.Count) items with a place, pills 1..3 of 3, $($tiles.Count) tiles name their second line$(if ($stock) { " ('$stock')" })"
+    # The palette (CMD_PALETTE 14) on Home's places; Down in its search box (control 1) moves the highlight.
+    $null = Send-Command 14
+    $script:pal = [IntPtr]::Zero
+    $null = Wait-Until { $script:pal = [Fit]::Top([uint32]$script:cur.Id, 'RexPalette'); $script:pal -ne [IntPtr]::Zero } 5000
+    if ($script:pal -eq [IntPtr]::Zero) { $bad += 'the palette did not open' }
+    else {
+      $null = Wait-Until { @([Msaa]::Rows($script:pal)).Count -ge 2 } 3000
+      # A mouse move the pointer did not make, over the last row, as Windows sends one when the palette opens under a
+      # resting pointer (a hosted runner's): it must not move the highlight the arrows start from.
+      $r = New-Object W+RECT; $null = [W]::GetClientRect($script:pal, [ref]$r)
+      $null = [W]::PostMessage($script:pal, 0x200, [IntPtr]::Zero, [IntPtr](($r.B - 20) * 65536 + [int]($r.R / 2)))
+      $null = [W]::PostMessage([W]::GetDlgItem($script:pal, 1), 0x100, [IntPtr]0x28, [IntPtr]::Zero)
+      # Read once the selection has moved to row 2, or at the time limit, whatever it is then.
+      $script:prows = @()
+      $null = Wait-Until { $script:prows = @(Get-UiaKids $script:pal | Where-Object Type -eq 50007); $script:prows.Count -ge 2 -and $script:prows[1].Sel } 8000
+      $n = @([Msaa]::Rows($script:pal)).Count
+      $prows = $script:prows
+      $sel = @(for ($i = 0; $i -lt $prows.Count; $i++) { if ($prows[$i].Sel) { $i } })
+      $two = if ($prows.Count -ge 2) { "$($prows[1].Pos)/$($prows[1].Size)" } else { '-' }
+      if ($n -lt 2 -or $prows.Count -ne $n -or "$sel" -ne '1' -or $two -ne "2/$n") { $bad += "palette: $n MSAA rows, $($prows.Count) UIA list items, selected index $sel, row 2 at $two" }
+      $d += "palette: $($prows.Count) rows as list items, after Down row 2 of $n is the one selected"
+      $null = Send-Command 14
+    }
+    if ($bad) { @('FAIL', ($bad -join '; ')) } else { @('PASS', ($d -join '; ')) }
+  } finally { Remove-Fresh }
 }
 
 # Window screenshots for the README: dark on C:\Windows (details, a row selected), light on the wallpapers with
@@ -2555,6 +2690,50 @@ Run-Check 'folder-menu-tabs' {
     $tab = Wait-Until { (Get-Title $script:main) -eq 'subfolder - rexplorer' } 3000
     $d = "$($seen -join '; '); Open in new tab: stayed on '$orig'=$stayed, Ctrl+Tab -> '$(Get-Title $script:main)'=$tab"
     if ($stayed -and $tab) { @('PASS', $d) } else { @('FAIL', $d) }
+  } finally { Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Run-Check 'send-to-zip' {
+  # A file's menu, Send to > Compressed (zipped) folder, as a user picks it with the keys: the new zip comes up alone
+  # selected with its name being edited, as in Explorer. Both entries are the shell's, in Windows' language: Send to is
+  # the submenu that lists the zip target of the SendTo folder, by that target's own name.
+  $dir = Join-Path $env:TEMP "rexplorer-smoke-zip-$PID"
+  New-Item -ItemType Directory -Path $dir -Force | Out-Null
+  Set-Content -Path (Join-Path $dir 'zipme.txt') -Value 'x'
+  try {
+    $sendTo = (New-Object -ComObject Shell.Application).NameSpace([Environment]::GetFolderPath('SendTo'))
+    $zipName = @($sendTo.Items() | Where-Object { $_.Path -like '*.ZFSendToTarget' } | ForEach-Object Name)[0]
+    if (-not $zipName) { return @('SKIP', 'no Compressed (zipped) folder in the SendTo folder') }
+    if (-not (Launch-Fresh $dir)) { return @('FAIL', 'no main window within 5 s') }
+    $list = Get-List $script:main
+    if (-not (Wait-Until { (Get-Count $script:main) -eq 1 } 4000)) { return @('FAIL', "count=$(Get-Count $script:main)") }
+    [W]::SetItemState($list, -1, 0, 3); [W]::SetItemState($list, 0, 3, 3)
+    $null = [W]::PostMessage($list, 0x7B, [IntPtr]0, [IntPtr](-1))
+    if (($root = Wait-Menu 8000) -eq [IntPtr]::Zero) { return @('FAIL', 'no context menu on zipme.txt') }
+    $e = @([W]::MenuEntries($root) | ForEach-Object { $_ -replace '^\*', '' })
+    # Each entry in turn, Right to open its submenu (Send to first where Windows speaks English), until one lists the zip.
+    $order = @(@($e | Where-Object { $_ -eq 'Send to' }) + @($e | Where-Object { $_ -ne 'Send to' -and $_ -ne '-' }))
+    $picked = $false
+    foreach ($name in $order) {
+      $script:menu = $root
+      $k = [Array]::IndexOf($e, $name)
+      for ($n = 0; $n -le 2 * $e.Count -and @([W]::MenuEntries($root))[$k] -notlike '[*]*'; $n++) { $null = [W]::PostMessage($root, 0x100, [IntPtr]0x28, [IntPtr]::Zero); Start-Sleep -Milliseconds 30 }
+      $null = [W]::PostMessage($root, 0x100, [IntPtr]0x27, [IntPtr]::Zero)
+      if (-not (Wait-Until { $script:menu = [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32768'); $script:menu -ne $root } 1500)) { continue }
+      if (@([W]::MenuEntries($script:menu) | ForEach-Object { $_ -replace '^\*', '' }) -contains $zipName) { $picked = Menu-Pick $zipName; break }
+      $null = [W]::PostMessage($script:menu, 0x100, [IntPtr]0x25, [IntPtr]::Zero)
+      $null = Wait-Until { [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32768') -eq $root } 1500
+    }
+    if (-not $picked) { $script:menu = $root; Close-Menu; return @('FAIL', "no submenu of [$($e -join ' | ')] lists '$zipName'") }
+    $made = Wait-Until { @(Get-ChildItem -LiteralPath $dir -Filter *.zip).Count -eq 1 } 10000
+    $script:edit = [IntPtr]::Zero
+    $editing = Wait-Until { $script:edit = [W]::SendMessage($list, 0x1018, [IntPtr]::Zero, [IntPtr]::Zero); $script:edit -ne [IntPtr]::Zero } 8000
+    $rows = Get-RowNames $list
+    $sel = @(Get-SelectedRows $list | ForEach-Object { $rows[$_] })
+    $editText = if ($editing) { Get-Title $script:edit } else { '' }
+    if ($editing) { $null = [W]::PostMessage($script:edit, 0x100, [IntPtr]0x1B, [IntPtr]::Zero) }
+    $d = "'$zipName' picked; zip on disk=$made ($(@(Get-ChildItem -LiteralPath $dir | ForEach-Object Name) -join ', ')); selected [$($sel -join ', ')]; label edit open=$editing reading '$editText'"
+    if ($made -and $editing -and $sel.Count -eq 1 -and $sel[0] -like '*.zip') { @('PASS', $d) } else { @('FAIL', $d) }
   } finally { Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 

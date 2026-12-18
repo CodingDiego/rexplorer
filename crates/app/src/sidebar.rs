@@ -913,6 +913,7 @@ mod tests {
             assert_eq!((k[1].rect.left, k[1].rect.top, k[1].rect.right, k[1].rect.bottom), (want.left, want.top, want.right, want.bottom));
             let r0 = root(&acc);
             assert_eq!((r0.name.as_str(), r0.role), ("Navigation pane", ROLE_SYSTEM_LIST));
+            assert_eq!(uia_kids(sb).iter().map(|k| (k.0.as_str(), k.1, k.2)).collect::<Vec<_>>(), [("C:\\Users", 1, 2), ("C:\\", 2, 2)]);
             ACC_NOTES.with(|n| n.borrow_mut().clear());
             invoke(&acc, 2).unwrap();
             assert_eq!(ACC_NOTES.with(|n| n.borrow().clone()), [(SN_PICK, 1)]);

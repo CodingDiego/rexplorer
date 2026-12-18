@@ -316,7 +316,7 @@ rexplorer [options] [folder...]
   --unregister        give folders back to Windows Explorer (undo --register)
   --install           copy rexplorer to %LOCALAPPDATA%\Programs as a normal program (Start menu, Settings > Apps); Explorer still opens folders
   --uninstall         give folders back to Explorer, then undo --install
-  --quiet             with --install, --uninstall, --register or --unregister: no dialogs, a failure rolls back; the exit code is the result (0 done, 1 failed)
+  --quiet             with --install, --uninstall, --register, --unregister or --import-explorer: no dialogs, a failure rolls back; the exit code is the result (0 done, 1 failed)
   --import-explorer   copy Windows Explorer's settings into the active profile (backs up settings.ini)
   --overwrite         with --import-explorer: also replace values you changed in rexplorer
   --recover           restore the previous session after a crash
@@ -409,7 +409,8 @@ take `-Quiet` (no question at all, no dialog from the exe; no import unless `-Im
 would run, changes nothing), and the test overrides `-InstallDir`, `-RegBase`, `-ProgramsDir` and `-StartupDir`.
 Exit codes: 0 done, 1 failed, 2 cancelled.
 
-The import is `rexplorer.exe --import-explorer [--overwrite]`, which you can run any time. It only reads Explorer's
+The import is `rexplorer.exe --import-explorer [--overwrite]`, which you can run any time (`--quiet` leaves out its
+report, and the exit code says whether it worked). It only reads Explorer's
 values and sets these keys of the active profile in `settings.ini` (comments, line endings and spacing kept; a key
 already there changes in place, a new one goes to the top of the profile's section):
 
@@ -672,7 +673,9 @@ and dnd (real input). CI runs everything but perf and handoff on its hosted x64 
 list and file classes, so they SKIP unless `-UserState` is given. The `accessibility` check walks the MSAA tree of
 every visible child window on Home and in a folder with the preview pane on, and fails on any unnamed focusable or
 interactive object (scroll bars and the embedded Explorer view are excluded, each with its reason; a build with one
-name blanked on purpose fails it with 12 objects listed). The script exits 1
+name blanked on purpose fails it with 12 objects listed). `accessibility-uia` reads positions ("3 of 12"), the
+command palette's rows and a Home tile's second line through UI Automation. `network-places` runs on CI only (it
+looks up a host that does not exist and maps a drive letter). The script exits 1
 on any FAIL, and with `-NoSkip` also on any SKIP (the release run: `-NoSkip -UserState` on an interactive desktop).
 
 `scripts\soak.ps1 [-Minutes 60]` drives one rexplorer for that long (default 10, a harness check) through
@@ -741,7 +744,7 @@ The list below holds the gaps of rexplorer's own features.
 
 Language: rexplorer's own text is English or Spanish, following Windows; `language=es` (or `en`, `system`) under
 `[general]` in `settings.ini` chooses, and a `lang\<code>.ini` file of `key=text` lines in the settings folder
-overrides or adds a language. A restart applies it. `--help`, argument errors and the install, uninstall and
+overrides or adds a language (a region is written `pt-BR` or `pt_BR`, in any case). A restart applies it. `--help`, argument errors and the install, uninstall and
 register messages follow it too (the `cli.*`, `inst.*` and `reg.*` keys). A language file with a `[meta]`
 section holding `direction=rtl` lays the window out right to left (mirrored panes, tabs and breadcrumb, right-to-left
 reading order, Left and Right swapped in the strips, menus opening leftwards). No right-to-left translation ships

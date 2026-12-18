@@ -301,6 +301,8 @@ pub(crate) struct App {
     home: HWND,
     /// After New > ...: start renaming the item that appears in this folder (parsing name, names before).
     new_item: Option<(String, std::collections::HashSet<String>)>,
+    /// When Send to > Compressed folder armed `new_item`: only a zip made since then counts, and only for a few seconds.
+    new_zip: Option<std::time::SystemTime>,
     /// The item the list's label edit was opened on; its commit renames that item (and `others`, when several were selected).
     renaming: Option<list::Renaming>,
     /// Set by `list::begin_rename` around its LVM_EDITLABELW: only that edit may rename every selected item (Tab, Shift+Tab
@@ -403,7 +405,7 @@ fn main() -> Result<()> {
         std::process::exit(code(unsafe { ui::install_flow(None, args.uninstall, true, args.quiet) }));
     }
     if args.import_explorer {
-        std::process::exit(if unsafe { ui::import_explorer_flow(args.profile.as_deref(), args.overwrite) } { 0 } else { 1 });
+        std::process::exit(if unsafe { ui::import_explorer_flow(args.profile.as_deref(), args.overwrite, args.quiet) } { 0 } else { 1 });
     }
     // A folder window never runs elevated unless asked (see core::elevation); the registry flows above are HKCU-only.
     // The desktop icons view never stays elevated: its icons are files any program can replace.
@@ -543,6 +545,7 @@ fn main() -> Result<()> {
             cmdbar: HWND::default(),
             home: HWND::default(),
             new_item: None,
+            new_zip: None,
             renaming: None,
             edit_many: false,
             fullscreen: None,

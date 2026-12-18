@@ -1089,6 +1089,8 @@ mod tests {
             assert_eq!(acc.get_accKeyboardShortcut(&v(2)).unwrap_err().code(), DISP_E_MEMBERNOTFOUND);
             assert_eq!(k.iter().map(|k| k.role).collect::<Vec<_>>(), [ROLE_SYSTEM_PUSHBUTTON, ROLE_SYSTEM_PUSHBUTTON, ROLE_SYSTEM_BUTTONMENU]);
             assert_ne!(k[2].state & STATE_SYSTEM_HASPOPUP, 0);
+            // A menu button counts among the buttons: "3 of 3".
+            assert_eq!(uia_kids(tb).iter().map(|k| (k.0.as_str(), k.1, k.2)).collect::<Vec<_>>(), [("Back", 1, 3), ("Forward", 2, 3), ("Preview", 3, 3)]);
             let r = button_rect(tb, 13).unwrap();
             assert_eq!((k[2].rect.left, k[2].rect.top, k[2].rect.right, k[2].rect.bottom), (r.left, r.top, r.right, r.bottom));
             set_checked(tb, 11, true);

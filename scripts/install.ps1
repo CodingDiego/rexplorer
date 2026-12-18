@@ -75,7 +75,7 @@ try {
       $import = $answer -notmatch '^\s*n'
     }
     if ($import -and $PSCmdlet.ShouldProcess($app, 'rexplorer --import-explorer')) {
-      $q = Start-Process -FilePath $app -ArgumentList '--import-explorer' -PassThru; $null = $q.Handle; $q.WaitForExit()
+      $q = Start-Process -FilePath $app -ArgumentList (@('--import-explorer') + @(if ($Quiet) { '--quiet' })) -PassThru; $null = $q.Handle; $q.WaitForExit()
       if ($q.ExitCode) { Write-Host "The import failed (exit code $($q.ExitCode)); nothing was changed. Retry: & `"$app`" --import-explorer" -ForegroundColor Yellow }
     }
     $master = Join-Path $PSScriptRoot 'master-install.ps1'

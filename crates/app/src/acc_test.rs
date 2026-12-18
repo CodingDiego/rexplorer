@@ -84,6 +84,42 @@ pub fn invoke(acc: &IAccessible, n: i32) -> Result<()> {
     r
 }
 
+/// What a native UI Automation client (Narrator's kind, through Windows' MSAA proxy) reads for each child of `hwnd`:
+/// (name, PositionInSet, SizeOfSet, selected), 0 where a position is not given. The client runs on another thread,
+/// as in another process, while this one pumps.
+pub fn uia_kids(hwnd: HWND) -> Vec<(String, i32, i32, bool)> {
+    use rexplorer_core::com::ComInit;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, UIA_PositionInSetPropertyId, UIA_SelectionItemIsSelectedPropertyId, UIA_SizeOfSetPropertyId,
+    };
+    // One client at a time: two starting together in one process get E_FAIL from UIA.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let target = hwnd.0 as isize;
+    let client = std::thread::spawn(move || {
+        let _com = ComInit::mta();
+        unsafe {
+            let u: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
+            let walk = u.RawViewWalker().unwrap();
+            let mut out = Vec::new();
+            let mut k = walk.GetFirstChildElement(&u.ElementFromHandle(HWND(target as *mut _)).unwrap()).ok();
+            while let Some(e) = k {
+                let get = |id| e.GetCurrentPropertyValue(id).unwrap();
+                let selected = bool::try_from(&get(UIA_SelectionItemIsSelectedPropertyId)).unwrap_or(false);
+                out.push((e.CurrentName().unwrap().to_string(), i4(&get(UIA_PositionInSetPropertyId)), i4(&get(UIA_SizeOfSetPropertyId)), selected));
+                k = walk.GetNextSiblingElement(&e).ok();
+            }
+            out
+        }
+    });
+    while !client.is_finished() {
+        pump();
+        std::thread::yield_now();
+    }
+    client.join().unwrap()
+}
+
 thread_local! {
     static EVENTS: RefCell<Vec<(u32, isize, i32)>> = const { RefCell::new(Vec::new()) };
 }

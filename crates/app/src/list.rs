@@ -1081,6 +1081,7 @@ pub(crate) unsafe fn show_menu(app: *mut App, on_item: bool, at: Option<POINT>) 
                 commands::new_item_made(app, before);
             }
         }
+        Ok(Picked::SentToZip) => commands::zip_expected(app),
         Ok(Picked::Invoked(verb)) if verb.eq_ignore_ascii_case("paste") => {
             (*app).undo.record(Op::Transfer(paste_pairs));
             if home {

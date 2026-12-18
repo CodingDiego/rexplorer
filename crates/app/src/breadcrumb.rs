@@ -897,6 +897,9 @@ mod tests {
             assert_eq!((k[1].rect.left, k[1].rect.top, k[1].rect.right, k[1].rect.bottom), (r.left, r.top, r.right, r.bottom));
             let r0 = root(&acc);
             assert_eq!((r0.name.as_str(), r0.role), ("Address", ROLE_SYSTEM_TOOLBAR));
+            // A screen reader's "1 of 2": the crumb folded out of sight is not counted.
+            let u = uia_kids(bc);
+            assert_eq!(u.iter().filter(|k| k.0 != "This PC").map(|k| (k.0.as_str(), k.1, k.2)).collect::<Vec<_>>(), [("C:", 1, 2), ("Users", 2, 2)]);
             NOTES.with(|n| n.borrow_mut().clear());
             invoke(&acc, 3).unwrap();
             assert_eq!(NOTES.with(|n| n.borrow().clone()), [(CN_CRUMB, 2)]);

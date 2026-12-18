@@ -212,27 +212,68 @@ fn names_before(listed: impl Iterator<Item = String>, on_disk: impl Iterator<Ite
 /// toolbar's New does, at the next load.
 pub(crate) unsafe fn new_item_made(app: *mut App, before: (String, HashSet<String>)) {
     (*app).new_item = Some(before);
+    (*app).new_zip = None;
     SetTimer(Some((*app).hwnd), TIMER_REFRESH, 300, None);
+}
+
+/// Send to > Compressed folder has run on the selection: the shell writes the zip on its own thread, so the next
+/// loads for a few seconds select and rename the first zip made from now on in the folder shown, as Explorer does.
+/// No list of the folder is taken: that would slow every item menu in a big folder.
+pub(crate) unsafe fn zip_expected(app: *mut App) {
+    let Some(l) = listing(app) else { return };
+    new_item_made(app, (l.folder.parsing_name.clone(), HashSet::new()));
+    (*app).new_zip = Some(std::time::SystemTime::now());
+}
+
+const ZIP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How much older than the arming the zip may be: the shell may create it before the menu call returns, and file
+/// times are coarse.
+const ZIP_SLACK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The positions of `names` (a load's parsing names) not in `before`; for Send to's zip armed at `zip`, that of the
+/// newest `.zip` file `created` (a file's creation time) dates from then on: a download that landed a moment before
+/// is older. A zip with no creation time is never taken.
+fn added_items(names: &[String], before: &HashSet<String>, zip: Option<std::time::SystemTime>, created: impl Fn(&str) -> Option<std::time::SystemTime>) -> Vec<usize> {
+    let Some(armed) = zip else { return names.iter().enumerate().filter(|(_, n)| !before.contains(&n.to_lowercase())).map(|(i, _)| i).collect() };
+    let zips = names.iter().enumerate().filter(|(_, n)| n.to_lowercase().ends_with(".zip"));
+    let newest = zips.filter_map(|(i, n)| created(n).filter(|c| *c + ZIP_SLACK >= armed).map(|c| (c, i))).max_by_key(|(c, _)| *c);
+    newest.map(|(_, i)| i).into_iter().collect()
 }
 
 /// After a load: the item New made has appeared, so select it and edit its name. New > Shortcut's stub is only
 /// selected: its wizard, open now, names it.
-pub(crate) unsafe fn rename_new_item(app: *mut App) {
+/// `editing`: the user had a rename open when the load came (its new rows end that edit).
+pub(crate) unsafe fn rename_new_item(app: *mut App, editing: bool) {
     let Some((folder, before)) = &(*app).new_item else { return };
     let Some(l) = listing(app) else { return };
     if !l.folder.parsing_name.eq_ignore_ascii_case(folder) {
         return;
     }
-    let mut added = l.items.iter().enumerate().filter(|(_, it)| !before.contains(&it.parsing_name().to_lowercase()));
-    // A New that made nothing must not stay armed: a later download would be renamed and claimed for undo.
-    let Some((i, _)) = added.next() else {
+    // The user's own rename is theirs: what New or Send to made does not take the keyboard from it.
+    if editing {
         (*app).new_item = None;
+        return;
+    }
+    let zip = (*app).new_zip;
+    // A zip that has not come by its time is no longer Send to's: a later one is somebody else's.
+    if zip.is_some_and(|armed| armed.elapsed().map_or(true, |d| d > ZIP_WAIT)) {
+        (*app).new_item = None;
+        return;
+    }
+    let names: Vec<String> = l.items.iter().map(|it| it.parsing_name()).collect();
+    let added = added_items(&names, before, zip, |p| std::fs::metadata(p).and_then(|m| m.created()).ok());
+    // A New that made nothing must not stay armed: a later download would be renamed and claimed for undo. The zip
+    // may not be written yet.
+    let Some(&i) = added.first() else {
+        if zip.is_none() {
+            (*app).new_item = None;
+        }
         return;
     };
     let path = l.items[i].parsing_name();
     let shortcut = path.to_lowercase().ends_with(".lnk");
     // Two new items: one is somebody else's (a download landing now), so undo must not claim either.
-    if added.next().is_none() && !shortcut {
+    if added.len() == 1 && !shortcut && zip.is_none() {
         (*app).undo.record(Op::created(vec![path]));
     }
     (*app).new_item = None;
@@ -721,6 +762,35 @@ mod tests {
         assert_eq!(layout_after(&base, &[1, 7, 5]), [(0, 300), (1, 80), (7, 0), (5, 0)]);
         assert_eq!(layout_after(&base, &[0, 3, 1]), base, "no change");
         assert_eq!(layout_after(&[], &[0, 2]), [(0, 0), (2, 0)]);
+    }
+
+    #[test]
+    fn send_to_waits_for_a_new_zip_only() {
+        let s = |v: &[&str]| v.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let before: HashSet<String> = ["c:\\t\\a.txt", "c:\\t\\old.zip"].iter().map(|n| n.to_string()).collect();
+        let armed = std::time::SystemTime::now();
+        let secs = std::time::Duration::from_secs;
+        // Creation times: the old zip from an hour ago, the temporary file and A.zip from after the arming, Just.zip
+        // from a second before it (the shell made it before the menu call returned), Moved.zip with none.
+        let created = |p: &str| match p {
+            "C:\\t\\Old.zip" => Some(armed - secs(3600)),
+            "C:\\t\\Just.zip" => Some(armed - secs(1)),
+            "C:\\t\\Moved.zip" => None,
+            _ => Some(armed + secs(1)),
+        };
+        // The shell's temporary file shows first: not a zip, so nothing yet, and the old zip never counts.
+        assert!(added_items(&s(&["C:\\t\\a.txt", "C:\\t\\Old.zip", "C:\\t\\~tmp1A.tmp", "C:\\t\\Moved.zip"]), &before, Some(armed), created).is_empty());
+        // Then the new zip next to the old one, in either order with the temporary file.
+        assert_eq!(added_items(&s(&["C:\\t\\a.txt", "C:\\t\\A.zip", "C:\\t\\~tmp1A.tmp", "C:\\t\\Old.zip"]), &before, Some(armed), created), [1]);
+        assert_eq!(added_items(&s(&["C:\\t\\~tmp1A.tmp", "C:\\t\\Old.zip", "C:\\t\\A.zip"]), &before, Some(armed), created), [2]);
+        assert_eq!(added_items(&s(&["C:\\t\\Old.zip", "C:\\t\\Just.zip"]), &before, Some(armed), created), [1]);
+        // Two since the arming: the newer one is Send to's, wherever the list sorts it.
+        assert_eq!(added_items(&s(&["C:\\t\\A.zip", "C:\\t\\Just.zip"]), &before, Some(armed), created), [0]);
+        assert_eq!(added_items(&s(&["C:\\t\\Just.zip", "C:\\t\\A.zip"]), &before, Some(armed), created), [1]);
+        // A zip made well before the arming is somebody else's.
+        assert!(added_items(&s(&["C:\\t\\Just.zip"]), &before, Some(armed + secs(3)), created).is_empty());
+        // New takes whatever appeared.
+        assert_eq!(added_items(&s(&["C:\\t\\a.txt", "C:\\t\\New.txt"]), &before, None, created), [1]);
     }
 
     #[test]
