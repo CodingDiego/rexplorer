@@ -116,6 +116,12 @@ pub fn event(event: u32, hwnd: HWND, item: Option<usize>) {
     unsafe { NotifyWinEvent(event, hwnd, OBJID_CLIENT.0, child_id(item)) };
 }
 
+/// Has a screen reader read `item`'s name without moving its focus there: NVDA speaks the name of an MSAA object on
+/// a live region change, from any window of the foreground program. Call as `event`.
+pub fn say(hwnd: HWND, item: Option<usize>) {
+    event(windows::Win32::UI::WindowsAndMessaging::EVENT_OBJECT_LIVEREGIONCHANGED, hwnd, item);
+}
+
 /// Names a standard control that has no label (an Edit) for screen readers: an oleacc annotation that lives as
 /// long as the window. COM must be up on the calling thread.
 pub fn set_name(hwnd: HWND, name: &str) -> Result<()> {

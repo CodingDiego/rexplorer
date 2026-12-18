@@ -31,6 +31,7 @@ mod palette;
 mod panes;
 mod places;
 mod preview_pane;
+mod row_icons;
 mod rtl;
 mod session;
 mod shellwin;
@@ -134,6 +135,8 @@ const TIMER_CHANGE: usize = 11;
 const TIMER_COLUMNS: usize = 12;
 /// Once, after the first paint (`ui::attach_drop_downs`).
 const TIMER_DROP_DOWNS: usize = 14;
+/// After a text size change: the layout once more (see WM_SETTINGCHANGE).
+const TIMER_RELAYOUT: usize = 15;
 const ICON_UNKNOWN: i32 = i32::MIN;
 
 const ID_ADDR: usize = 100;
@@ -944,6 +947,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // Text size has no setting name of its own here: re-read it on every broadcast (one registry read).
             if msg == WM_SETTINGCHANGE && theme::refresh_text_scale() {
                 ui::rescale(app);
+                // Windows then moves the bars once more with the frame change it queued for them before, at their old
+                // sizes (async SWP_FRAMECHANGED, #24): lay them out again after that.
+                SetTimer(Some(hwnd), TIMER_RELAYOUT, 250, None);
             }
             if msg == WM_SYSCOLORCHANGE {
                 // Common controls cache system colors; they only refresh on this message.
@@ -1051,6 +1057,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
         }
         views::WM_THUMB_DONE => views::on_thumb_done(app),
+        row_icons::WM_ROW_ICON => source::on_row_icon(app),
         views::WM_ICONS_EXPORTED => views::on_icons_exported(app),
         watchdog::WM_HEARTBEAT => watchdog::beat(),
         WM_SETCURSOR => {
@@ -1116,6 +1123,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 TIMER_SKELETON => nav::on_skeleton_timer(app),
                 TIMER_PULSE => nav::on_pulse_timer(app),
                 TIMER_SEARCH => source::on_search_timer(app),
+                TIMER_RELAYOUT => ui::layout(app),
                 TIMER_DROP_DOWNS => {
                     let _ = KillTimer(Some(hwnd), TIMER_DROP_DOWNS);
                     ui::attach_drop_downs(app);

@@ -603,9 +603,10 @@ From 1.0, breaking any of these needs 2.0:
   input passed there 7 times of 7 (runs 50214680355 and 50217450224; 70 PASS, 0 FAIL with every check). CI now
   runs it that way on every pull request, and the release job on the packed exe, without the two time budgets
   (perf, handoff). `share` now knows Windows Server's share sheet (a window of Explorer) and passed 3 times of 3
-  on Windows Server 2025 (run 50228212719). One check still SKIPs there: `address-asks-permission`, because the
-  runner's account is an elevated administrator and reads the folder the check locks; `loading` SKIPs when the
-  folder finishes listing before the check can look. On the arm64 and Windows Server 2022 images the release job
+  on Windows Server 2025 (run 50228212719). `address-asks-permission` runs there since 2026-12-18 (#115): the
+  check starts rexplorer with a standard user's token and takes the runner user's own entry off the scratch
+  folder's ACL. `loading` SKIPs when the folder finishes listing before the check can look. On the arm64 and
+  Windows Server 2022 images the release job
   runs the hosted subset: on arm64 real mouse input did not reach the window reliably.
 - [x] **[blocker] Data-operation tests** ([#55](https://github.com/CodingDiego/rexplorer/issues/55)) from section 3, in CI.
   *Status 2026-11-10:* `crates/core/tests/data_ops.rs`, picked up by CI's `cargo test`. Never run.

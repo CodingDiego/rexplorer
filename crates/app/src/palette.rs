@@ -143,6 +143,10 @@ struct State {
     pointer: POINT,
     closing: bool,
     acc: Option<access::Server>,
+    /// The arrows put the reader's focus on a row; typing hands it back to the search box.
+    on_row: bool,
+    /// The candidate of the row last read out.
+    heard: Option<usize>,
 }
 
 static REGISTER: Once = Once::new();
@@ -194,6 +198,8 @@ pub fn open(parent: HWND, id: usize, candidates: Vec<Candidate>, t: &Theme, font
             pointer,
             closing: false,
             acc: None,
+            on_row: false,
+            heard: None,
         }));
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | crate::rtl::layout(),
@@ -327,6 +333,15 @@ unsafe fn on_change(hwnd: HWND, st: *mut State) {
     refresh(hwnd, st);
     access::event(EVENT_OBJECT_REORDER, hwnd, None);
     selection_changed(hwnd, st);
+    // NVDA reads typed letters only in an edit box, so its focus goes back there before the new top result is read.
+    if std::mem::take(&mut (*st).on_row) {
+        access::event(EVENT_OBJECT_FOCUS, (*st).edit, None);
+    }
+    let top = (*st).model.results().get((*st).model.selected()).copied();
+    if top.is_some() && top != (*st).heard {
+        access::say(hwnd, Some((*st).model.selected()));
+    }
+    (*st).heard = top;
 }
 
 /// Tells screen readers which result row is current. Call after the model changed, with no borrow alive.
@@ -430,6 +445,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     // The row the arrows reached takes the focus a screen reader follows; typing stays in the search box.
                     if (*st).model.selected() != was {
                         access::event(EVENT_OBJECT_FOCUS, hwnd, Some((*st).model.selected()));
+                        (*st).on_row = true;
+                        (*st).heard = (*st).model.results().get((*st).model.selected()).copied();
                     }
                     selection_changed(hwnd, st);
                 }

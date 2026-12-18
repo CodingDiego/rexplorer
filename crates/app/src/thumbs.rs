@@ -74,6 +74,9 @@ pub fn start(hwnd: HWND, msg: u32) -> Thumbs {
         // The queue exists before the id is published, so the first wake-up post cannot fail.
         let mut m = MSG::default();
         let _ = unsafe { PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE) };
+        // The pump test sends to a window of this thread's own: COM gives an apartment one only once it marshals.
+        #[cfg(test)]
+        let _own = tests::message_window();
         tid.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
         // An STA must pump between requests: COM calls into it and broadcasts sent to it wait on its messages. The
         // sender posts a wake-up after each request and at shutdown; the requests themselves stay in the channel.
@@ -229,10 +232,17 @@ mod tests {
         DONE.take(m.hwnd).expect("a payload per message")
     }
 
+    /// A message-only window of the calling thread, titled with its id: every worker of a test build has one.
+    pub(super) fn message_window() -> HWND {
+        let title = HSTRING::from(format!("rexplorer-thumbs-pump-{}", unsafe { GetCurrentThreadId() }));
+        unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), &title, WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None) }.unwrap()
+    }
+
     #[test]
     fn the_worker_pumps_while_it_waits() {
-        // A message sent to the worker's apartment window is answered while no request is queued: blocked in a
-        // plain channel read, the send would time out.
+        // A message sent to a window of the worker's thread is answered while no request is queued: blocked in a
+        // plain channel read, the send would time out. The window is `message_window`, not COM's apartment window:
+        // COM makes that one only when the apartment marshals, which depends on what else the process has done.
         let _com = ComInit::sta();
         let hwnd = unsafe {
             CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), PCWSTR::null(), WS_OVERLAPPEDWINDOW, 0, 0, 80, 60, None, None, None, None)
@@ -244,23 +254,16 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         let tid = t.thread.load(Ordering::SeqCst);
-        // COM makes the apartment's window on its first cross-apartment work: a thumbnail does that.
+        // After a first thumbnail: the worker has served a request and waits again.
         t.request(1, temp_pidl(), 32, false);
         let m = wait_msg(5000).expect("a first thumbnail");
         let _ = unsafe { DeleteObject(HGDIOBJ(taken(&m).bitmap.0)) };
-        let mut ole = None;
-        let mut after = None;
-        while let Ok(h) = unsafe { FindWindowExW(Some(HWND_MESSAGE), after, w!("OleMainThreadWndClass"), PCWSTR::null()) } {
-            if unsafe { GetWindowThreadProcessId(h, None) } == tid {
-                ole = Some(h);
-                break;
-            }
-            after = Some(h);
-        }
-        let ole = ole.expect("the worker's apartment window");
+        // Found by its title in one call: a walk over the windows of other tests' workers ends early when one goes.
+        let title = HSTRING::from(format!("rexplorer-thumbs-pump-{tid}"));
+        let own = unsafe { FindWindowExW(Some(HWND_MESSAGE), None, w!("STATIC"), &title) }.expect("the worker's own window");
         std::thread::sleep(Duration::from_millis(200));
         let mut out = 0usize;
-        let answered = unsafe { SendMessageTimeoutW(ole, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 2000, Some(&mut out)) };
+        let answered = unsafe { SendMessageTimeoutW(own, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 2000, Some(&mut out)) };
         assert_ne!(answered.0, 0, "the idle worker answers a sent message");
         // It still serves requests afterwards, and stops when dropped.
         t.request(1, temp_pidl(), 32, true);

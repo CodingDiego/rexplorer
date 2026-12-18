@@ -226,6 +226,21 @@ pub(crate) unsafe fn zip_expected(app: *mut App) {
 }
 
 const ZIP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Send to's zip armed at `armed` has not come by its time: a zip after that is somebody else's.
+pub(crate) fn zip_overdue(armed: std::time::SystemTime) -> bool {
+    armed.elapsed().map_or(true, |d| d > ZIP_WAIT)
+}
+
+/// The position of Send to's zip armed at `armed` among `names` (a load's parsing names), once it has come. The
+/// folder window and both desktop views pick it with this.
+pub(crate) fn sent_zip(names: &[String], armed: std::time::SystemTime) -> Option<usize> {
+    added_items(names, &HashSet::new(), Some(armed), created_on_disk).first().copied()
+}
+
+fn created_on_disk(path: &str) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.created()).ok()
+}
 /// How much older than the arming the zip may be: the shell may create it before the menu call returns, and file
 /// times are coarse.
 const ZIP_SLACK: std::time::Duration = std::time::Duration::from_secs(2);
@@ -255,13 +270,15 @@ pub(crate) unsafe fn rename_new_item(app: *mut App, editing: bool) {
         return;
     }
     let zip = (*app).new_zip;
-    // A zip that has not come by its time is no longer Send to's: a later one is somebody else's.
-    if zip.is_some_and(|armed| armed.elapsed().map_or(true, |d| d > ZIP_WAIT)) {
+    if zip.is_some_and(zip_overdue) {
         (*app).new_item = None;
         return;
     }
     let names: Vec<String> = l.items.iter().map(|it| it.parsing_name()).collect();
-    let added = added_items(&names, before, zip, |p| std::fs::metadata(p).and_then(|m| m.created()).ok());
+    let added = match zip {
+        Some(armed) => sent_zip(&names, armed).into_iter().collect(),
+        None => added_items(&names, before, None, created_on_disk),
+    };
     // A New that made nothing must not stay armed: a later download would be renamed and claimed for undo. The zip
     // may not be written yet.
     let Some(&i) = added.first() else {
@@ -791,6 +808,21 @@ mod tests {
         assert!(added_items(&s(&["C:\\t\\Just.zip"]), &before, Some(armed + secs(3)), created).is_empty());
         // New takes whatever appeared.
         assert_eq!(added_items(&s(&["C:\\t\\a.txt", "C:\\t\\New.txt"]), &before, None, created), [1]);
+    }
+
+    #[test]
+    fn sent_zip_reads_the_disk_and_expires() {
+        let dir = std::env::temp_dir().join(format!("rexplorer-sent-zip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let armed = std::time::SystemTime::now();
+        let zip = dir.join("a.zip");
+        std::fs::write(&zip, b"PK").unwrap();
+        let names = vec![dir.join("a.txt").display().to_string(), zip.display().to_string()];
+        let found = sent_zip(&names, armed);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found, Some(1));
+        assert!(!zip_overdue(armed));
+        assert!(zip_overdue(armed - std::time::Duration::from_secs(6)));
     }
 
     #[test]

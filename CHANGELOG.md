@@ -18,6 +18,23 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
   administrator offers only the release page.
 - An update download gives up after 10 minutes and the wait for its installer after 5. An update folder left by a
   rexplorer that was closed mid-update is deleted at the next start or at uninstall.
+- A folder appears without waiting for its icons. Rows show their type's icon first and each file's own icon
+  arrives when it is found, away from the window's thread: a file whose icon is slow to read (a large `.exe`, a
+  slow drive) no longer holds the folder back or freezes scrolling (1.1.0 read the first screen of icons before
+  showing anything).
+- Windows' Text size, changed while rexplorer is open: group headers, the tab strip, the address bar and the
+  status bar take the new size at once (1.1.0 kept the old height until a restart or a resize). The sidebar grows
+  with the text, so its names are no longer cut at 225 %, and a menu's check mark grows too.
+- After a display scale change, or a move to a monitor with another scale, the list's icons and the sidebar's
+  icons are drawn for the new scale (1.1.0 showed a pale page for some file types and kept the sidebar's old
+  artwork).
+- The desktop views (`--desktop`, `--desktop-icons`): after Send to > Compressed (zipped) folder the new zip is
+  selected and its name opens for editing, as in a folder window.
+- Screen readers, heard with NVDA: a Home tile's second line is read once, not twice; Enter on a breadcrumb or
+  on a sidebar row says where you are; switching tabs names the tab; the command palette speaks the top result
+  as you type and keeps echoing typed letters after an arrow key; after switching to Home the first arrow key
+  moves. NVDA still does not say "3 of 12" on these controls.
+- The command palette names Quick access on Windows Server 2022 (it showed a raw shell path).
 
 ## 1.1.0 - 2026-12-18
 

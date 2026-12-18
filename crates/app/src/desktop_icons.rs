@@ -218,6 +218,8 @@ thread_local! {
     static FONT: Cell<isize> = const { Cell::new(0) };
     /// Ctrl+Z / Ctrl+Y here: this process has no file list, so it keeps its own log.
     static UNDO: RefCell<undo::Log> = RefCell::new(undo::Log::default());
+    /// When Send to > Compressed folder ran here: the next reloads select and rename its zip (not recorded for undo).
+    static ZIP: Cell<Option<std::time::SystemTime>> = const { Cell::new(None) };
 }
 
 /// Runs `f` on the state; None while it is borrowed or not set up yet. Never hold it across a call that can pump
@@ -494,6 +496,26 @@ unsafe fn reload(hwnd: HWND) {
         d.cells = cells;
     });
     save();
+    select_sent_zip(list);
+}
+
+/// Send to's zip, once listed, comes up alone selected with its name being edited, as in a folder window.
+unsafe fn select_sent_zip(list: HWND) {
+    let Some(armed) = ZIP.get() else { return };
+    if crate::commands::zip_overdue(armed) {
+        ZIP.set(None);
+        return;
+    }
+    let names: Vec<String> = desk(|d| d.items.iter().map(ShellItem::parsing_name).collect()).unwrap_or_default();
+    let Some(i) = crate::commands::sent_zip(&names, armed) else { return };
+    ZIP.set(None);
+    let both = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0);
+    crate::list::set_item_state(list, usize::MAX, LIST_VIEW_ITEM_STATE_FLAGS(0), both);
+    crate::list::set_item_state(list, i, both, both);
+    SendMessageW(list, LVM_ENSUREVISIBLE, Some(WPARAM(i)), Some(LPARAM(0)));
+    // The edit box needs the keyboard.
+    let _ = SetFocus(Some(list));
+    begin_rename(list);
 }
 
 /// The selected items, cloned so no state borrow is held while the shell works on them.
@@ -838,6 +860,10 @@ unsafe fn menu_for(hwnd: HWND, list: HWND, lparam: LPARAM) {
             }
         }
         Some(Ok(Picked::Invoked(verb))) if verb.eq_ignore_ascii_case("paste") => UNDO.with(|u| u.borrow_mut().record(undo::Op::Transfer(plan))),
+        Some(Ok(Picked::SentToZip)) => {
+            ZIP.set(Some(std::time::SystemTime::now()));
+            SetTimer(Some(hwnd), TIMER_RELOAD, 300, None);
+        }
         Some(Ok(Picked::Own(ARRANGE_NAME))) => arrange_by_name(list),
         Some(Ok(Picked::Own(CLOSE))) => {
             let _ = DestroyWindow(hwnd);
@@ -936,6 +962,39 @@ pub(crate) fn stop() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "opens a window: run through scripts\\headless.ps1"]
+    fn send_to_zip_is_selected_and_renamed() {
+        let dir = std::env::temp_dir().join(format!("rexplorer-desk-zip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "x").unwrap();
+        let armed = std::time::SystemTime::now();
+        std::fs::write(dir.join("a.zip"), b"PK").unwrap();
+        let (sel, edit, zip) = unsafe {
+            let _com = ComInit::ole();
+            let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES });
+            let style = WS_POPUP | WS_VISIBLE | WINDOW_STYLE(LVS_ICON | LVS_EDITLABELS);
+            let list = CreateWindowExW(WINDOW_EX_STYLE(0), WC_LISTVIEWW, PCWSTR::null(), style, 0, 0, 400, 300, None, None, None, None).unwrap();
+            let items = ShellFolder::parse(&dir.display().to_string()).unwrap().enumerate().unwrap();
+            for (i, it) in items.iter().enumerate() {
+                let mut text: Vec<u16> = it.parsing_name().encode_utf16().chain(std::iter::once(0)).collect();
+                let lv = LVITEMW { mask: LVIF_TEXT, iItem: i as i32, pszText: windows::core::PWSTR(text.as_mut_ptr()), ..Default::default() };
+                SendMessageW(list, LVM_INSERTITEMW, None, Some(LPARAM(&lv as *const _ as isize)));
+            }
+            // The user's selection before the menu: the text file.
+            let zip = items.iter().position(|it| it.parsing_name().ends_with("a.zip"));
+            crate::list::set_item_state(list, 1 - zip.unwrap(), LVIS_SELECTED, LVIS_SELECTED);
+            STATE.with(|s| *s.borrow_mut() = Some(Desk { list, items, keys: Vec::new(), cells: Vec::new(), _watches: Vec::new(), last_saved: String::new() }));
+            ZIP.set(Some(armed));
+            select_sent_zip(list);
+            let out = (selected(list), editing(list), zip);
+            let _ = DestroyWindow(list);
+            out
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((sel, edit), (vec![zip.unwrap()], true), "the zip alone selected, its name being edited");
+    }
 
     fn rect(l: i32, t: i32, r: i32, b: i32) -> RECT {
         RECT { left: l, top: t, right: r, bottom: b }

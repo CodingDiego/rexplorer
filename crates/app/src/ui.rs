@@ -329,6 +329,9 @@ pub(crate) unsafe fn rescale(app: *mut App) {
         nav::apply_layout(app);
     }
     views::apply(app);
+    list::refresh_group_band(app);
+    // Sidebar icons are made for one display scale.
+    panes::refresh_sidebar(app);
     layout(app);
     let _ = RedrawWindow(Some((*app).hwnd), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
@@ -563,7 +566,8 @@ const QUICK: usize = 0x1000;
 /// and returns the picked id, 0 when dismissed.
 pub(crate) unsafe fn popup(app: *mut App, entries: &[(usize, String)], checked: &[usize], x: i32, y: i32) -> usize {
     let Ok(menu) = CreatePopupMenu() else { return 0 };
-    for (id, text) in entries {
+    let check = if checked.is_empty() { None } else { check_bitmap((*app).hwnd) };
+    for (pos, (id, text)) in entries.iter().enumerate() {
         if *id == 0 {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         } else if *id == HEADING {
@@ -571,12 +575,18 @@ pub(crate) unsafe fn popup(app: *mut App, entries: &[(usize, String)], checked: 
             let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(h.as_ptr()));
         } else {
             let h = HSTRING::from(text.as_str());
-            let check = if checked.contains(id) { MF_CHECKED } else { MF_UNCHECKED };
-            let _ = AppendMenuW(menu, MF_STRING | check, *id, PCWSTR(h.as_ptr()));
+            let mark = if checked.contains(id) { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(menu, MF_STRING | mark, *id, PCWSTR(h.as_ptr()));
+            if let (true, Some(b)) = (mark == MF_CHECKED, check) {
+                set_check(menu, pos, b);
+            }
         }
     }
     let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | crate::rtl::menu(), x, y, None, (*app).hwnd, None).0 as usize;
     let _ = DestroyMenu(menu);
+    if let Some(b) = check {
+        let _ = DeleteObject(b.into());
+    }
     picked
 }
 
@@ -637,6 +647,12 @@ pub(crate) unsafe fn build_menu(owner: HWND, entries: &[Entry], bitmaps: &mut Ve
             build_menu(owner, &e.sub, bitmaps).0 as usize
         };
         let _ = AppendMenuW(menu, flags, id, PCWSTR(text.as_ptr()));
+        if e.checked
+            && let Some(b) = check_bitmap(owner)
+        {
+            bitmaps.push(b);
+            set_check(menu, pos, b);
+        }
         if e.glyph != 0
             && let Some(b) = glyph_bitmap(owner, e.glyph) {
                 bitmaps.push(b);
@@ -660,10 +676,25 @@ pub(crate) unsafe fn pick_entries(app: *mut App, entries: &[Entry], x: i32, y: i
     picked.checked_sub(rexplorer_core::menu::OWN_FIRST as usize)
 }
 
+/// The check mark at Windows' text size, for menus: Windows draws its own at the system size whatever the text
+/// size. None at 100 %, where the system's mark is kept.
+unsafe fn check_bitmap(owner: HWND) -> Option<HBITMAP> {
+    (theme::text_scale() > 100).then(|| glyph_at(0xE73E, theme::text_dpi(GetDpiForWindow(owner)))).flatten()
+}
+
+/// Item `pos` of `menu` shows `bitmap` (a premultiplied DIB, so its alpha holds) for its check mark.
+unsafe fn set_check(menu: HMENU, pos: usize, bitmap: HBITMAP) {
+    let mii = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_CHECKMARKS, hbmpChecked: bitmap, ..Default::default() };
+    let _ = SetMenuItemInfoW(menu, pos as u32, true, &mii);
+}
+
+unsafe fn glyph_bitmap(owner: HWND, glyph: u16) -> Option<HBITMAP> {
+    glyph_at(glyph, GetDpiForWindow(owner))
+}
+
 /// A 16 px (at 96 DPI) premultiplied ARGB bitmap of `glyph` in the menu text color, for a menu item. The glyph
 /// is drawn white on black and that gray becomes the alpha, since GDI text leaves a DIB's alpha untouched.
-unsafe fn glyph_bitmap(owner: HWND, glyph: u16) -> Option<HBITMAP> {
-    let dpi = GetDpiForWindow(owner);
+unsafe fn glyph_at(glyph: u16, dpi: u32) -> Option<HBITMAP> {
     let size = (16 * dpi / 96) as i32;
     let (bmp, bits) = views::dib(size, size)?;
     let dc = CreateCompatibleDC(None);

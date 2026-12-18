@@ -319,12 +319,6 @@ pub(crate) unsafe fn navigate(app: *mut App, t: usize, target: Target, history: 
     let latest = tab.latest.clone();
     let hwnd = (*app).hwnd.0 as isize;
     let show = ((*app).profile.show_hidden, (*app).profile.show_protected);
-    // Details' first screen from the top; a refresh keeps its scroll position, so it (and theme icons) load as painted.
-    let prefill = if history == History::Refresh || views::icon_theme_active(app) || (*app).views.view.px() > 0 {
-        0
-    } else {
-        SendMessageW((*app).list, LVM_GETCOUNTPERPAGE, None, None).0.max(0) as usize + 1
-    };
     // The shell's FTP folder lists nothing from the multi-threaded apartment (EnumObjects fails with E_UNEXPECTED;
     // seen 2026-11-13), and the embedded Explorer view shows a web page for it that never reaches the server: an
     // `ftp://` load gets a single-threaded apartment of its own.
@@ -338,11 +332,11 @@ pub(crate) unsafe fn navigate(app: *mut App, t: usize, target: Target, history: 
     std::thread::spawn(move || {
         let _com = if sta { ComInit::sta() } else { ComInit::mta() };
         let superseded = || latest.load(Ordering::Relaxed) != generation;
-        let mut result = load(target, show, sort, &saved, prefill, &superseded);
+        let mut result = load(target, show, sort, &saved, &superseded);
         if let Some(target) = again.filter(|_| may_ask(&result) && !superseded())
             && ask_again(target.clone(), hwnd)
         {
-            result = load(target, show, sort, &saved, prefill, &superseded);
+            result = load(target, show, sort, &saved, &superseded);
         }
         // The folder shown came back empty or not at all: it may be gone. Asked here, never on the window's thread.
         let empty = match &result {
@@ -483,9 +477,9 @@ fn fallback_of(name: &str) -> Option<&'static str> {
 }
 
 /// Worker side: the listing sorted by `sort` (shell column, descending, grouped by date; else `saved` for the
-/// folder, else `default_sort`), the first `prefill` icons looked up.
+/// folder, else `default_sort`). No icon is looked up here: one slow file would hold the whole folder (#129).
 /// Once `superseded` says a newer load of the tab started, gives up after enumerating (an error nobody reads).
-fn load(target: Target, (show_hidden, show_protected): (bool, bool), sort: Option<(u32, bool, Option<u32>)>, saved: &[(String, session::FolderView)], prefill: usize, superseded: &dyn Fn() -> bool) -> std::result::Result<Loaded, LoadError> {
+fn load(target: Target, (show_hidden, show_protected): (bool, bool), sort: Option<(u32, bool, Option<u32>)>, saved: &[(String, session::FolderView)], superseded: &dyn Fn() -> bool) -> std::result::Result<Loaded, LoadError> {
     if let Target::Name(n) = &target
         && let Some((archive, dir)) = archive_view::split_archive_path(n).filter(|(a, _)| a.is_file()) {
             return source::load_archive(&archive, &dir).map_err(|err| LoadError { name: n.clone(), err });
@@ -579,12 +573,6 @@ fn load(target: Target, (show_hidden, show_protected): (bool, bool), sort: Optio
     }
     // After the Home build: its tiles keep the enumeration order.
     unsafe { sort_listing(&mut l) };
-    // Home's list is hidden, nothing asks it for icons.
-    if l.home.is_none() {
-        for (icon, item) in l.icons.iter_mut().zip(&l.items).take(prefill) {
-            *icon = item.icon_index(&l.folder.pidl).1;
-        }
-    }
     Ok(Loaded { source: Source::Shell(l), crumbs, icon, unsorted, parked: false })
 }
 
@@ -790,6 +778,7 @@ pub(crate) unsafe fn on_enum_done(app: *mut App, done: Box<EnumDone>) {
     };
     let mut sort = None;
     let mut carry = None;
+    let mut icons = std::collections::HashMap::new();
     let mut keep: Vec<String> = Vec::new();
     let mut top = 0;
     if let Some(old) = old {
@@ -810,6 +799,9 @@ pub(crate) unsafe fn on_enum_done(app: *mut App, done: Box<EnumDone>) {
             }
             History::Refresh => {
                 if let Source::Shell(old) = &old {
+                    // What an item the reload finds unchanged (same PIDL bytes) shows until its icon is looked up again.
+                    let known = old.items.iter().zip(&old.icons).filter(|p| *p.1 != ICON_UNKNOWN);
+                    icons = known.map(|(it, &i)| (source::pidl_bytes(&it.pidl).to_vec(), i)).collect();
                     sort = Some((old.sort_col, old.sort_desc, old.group));
                     carry = Some((old.columns.clone(), old.layout.clone(), old.view, old.filters.clone(), old.folded.clone()));
                     if active {
@@ -856,6 +848,11 @@ pub(crate) unsafe fn on_enum_done(app: *mut App, done: Box<EnumDone>) {
         if filtered {
             apply_filters(l);
         }
+        // What each row showed before a reload, for the worker's placeholders: every icon is looked up again, so
+        // an overlay or a renamed file's icon follows, and a row whose icon is unchanged is not drawn twice.
+        if active && let Some(r) = &mut (*app).views.row_icons {
+            r.seen = icons;
+        }
     }
     let shell = matches!(src, Source::Shell(_));
     tab.name = src.parsing_name();
@@ -884,6 +881,10 @@ pub(crate) unsafe fn on_enum_done(app: *mut App, done: Box<EnumDone>) {
     }
     if active {
         show(app, if refresh { Show::Restore { top, selected: keep, columns: false } } else { Show::Fresh(keep) });
+        // The place reached is read once it has loaded: while loading, the crumbs were a stand-in.
+        if was_loading {
+            crate::breadcrumb::read_focus((*app).crumbs);
+        }
         // The deleted rows are gone for good only when none of them is selected again.
         if let Some(next) = after_delete.filter(|_| list::selected_indices(list).is_empty())
             && let Some(l) = listing(app)
@@ -955,9 +956,9 @@ unsafe fn show_source(app: *mut App, mode: Show) {
         if !is_home(l) {
             views::show_view(app, l.view.unwrap_or_else(|| views::View::parse(&(*app).session.view)));
         }
-        if !(*app).image_list_set
-            && let Some(first) = l.items.first() {
-                let (himl, _) = first.icon_index(&l.folder.pidl);
+        // By type, nothing read from disk: the first item may be a slow file.
+        if !(*app).image_list_set && !l.items.is_empty() {
+                let (himl, _) = source::sys_icon("x", false);
                 if himl != 0 {
                     views::set_small_source(app, HIMAGELIST(himl as isize));
                 }
@@ -978,6 +979,13 @@ unsafe fn show_source(app: *mut App, mode: Show) {
     }
     ui::set_crumbs(app);
     sidebar::select((*app).sidebar, &tab.name);
+
+    let count = src.len();
+    views::reset(app, count);
+    // The list asks for item text synchronously from here on, so the source must be in place first.
+    SendMessageW(list, LVM_SETITEMCOUNT, Some(WPARAM(count)), Some(LPARAM(LVSICF_NOSCROLL as isize)));
+    list::set_groups(app, true);
+    // After the groups are back: dropping a watch with changes pending answers other programs' sent messages (#128).
     match src {
         // Afresh on every show, the old one dropped first: one kept through steady churn gets 3 s SHCNE_UPDATEDIR batches.
         Source::Shell(l) => {
@@ -989,12 +997,6 @@ unsafe fn show_source(app: *mut App, mode: Show) {
         }
         _ => tab.watch = None,
     }
-
-    let count = src.len();
-    views::reset(app, count);
-    // The list asks for item text synchronously from here on, so the source must be in place first.
-    SendMessageW(list, LVM_SETITEMCOUNT, Some(WPARAM(count)), Some(LPARAM(LVSICF_NOSCROLL as isize)));
-    list::set_groups(app, true);
     list::set_item_state(list, usize::MAX, LIST_VIEW_ITEM_STATE_FLAGS(0), LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0));
     if !matches!(mode, Show::Restore { columns: false, .. }) && (*app).panes.tree.is_some() {
         SetTimer(Some(hwnd), crate::TIMER_TREE_SYNC, 1, None);
@@ -1309,6 +1311,7 @@ fn group_rows<T>(items: &mut Vec<T>, rank: impl Fn(&T) -> usize, desc: bool) -> 
 }
 
 pub(crate) unsafe fn sort_listing(l: &mut Listing) {
+    let known = known_icons(l);
     let folder = &l.folder;
     let col = l.sort_col;
     rexplorer_core::folder::stable_sort_by(&mut l.items, |a, b| folder.compare(col, a, b));
@@ -1326,8 +1329,20 @@ pub(crate) unsafe fn sort_listing(l: &mut Listing) {
         }
         None => Vec::new(),
     };
-    l.icons.fill(ICON_UNKNOWN);
+    l.icons = icons_of(&l.items, &known);
     l.cells.fill(Default::default());
+}
+
+/// The icons the listing's items have, by PIDL address: rows move, their PIDLs do not, so each keeps its icon (no
+/// placeholder shown again while the worker looks it up once more).
+fn known_icons(l: &Listing) -> std::collections::HashMap<usize, i32> {
+    let known = l.items.iter().zip(&l.icons).filter(|p| *p.1 != ICON_UNKNOWN);
+    known.map(|(it, &i)| (it.pidl.as_ptr() as usize, i)).collect()
+}
+
+/// The icons of `items` as `known_icons` kept them, ICON_UNKNOWN for the rest.
+fn icons_of(items: &[ShellItem], known: &std::collections::HashMap<usize, i32>) -> Vec<i32> {
+    items.iter().map(|it| known.get(&(it.pidl.as_ptr() as usize)).copied().unwrap_or(ICON_UNKNOWN)).collect()
 }
 
 /// What a group's header says: its label and how many rows it holds (`first` is its first row, `next` the first row
@@ -1387,6 +1402,7 @@ fn present_labels(ranks: &[usize], table: &[String]) -> Vec<String> {
 /// What the filters (`l.filters`) hold back: puts `held` back, splits the items by the filters, sorts and groups the
 /// rest. A filter of a column the folder no longer has is dropped. The caller keeps the list in step (`list::refilter`).
 pub(crate) unsafe fn apply_filters(l: &mut Listing) {
+    let known = known_icons(l);
     l.items.append(&mut l.held);
     let mut asked = Vec::new();
     let mut ranked = Vec::new();
@@ -1400,7 +1416,7 @@ pub(crate) unsafe fn apply_filters(l: &mut Listing) {
     l.filters = asked;
     let (shown, held) = std::mem::take(&mut l.items).into_iter().partition(|_| keep.next().unwrap_or(true));
     (l.items, l.held) = (shown, held);
-    l.icons = vec![ICON_UNKNOWN; l.items.len()];
+    l.icons = icons_of(&l.items, &known);
     l.cells = vec![std::cell::OnceCell::new(); l.items.len()];
     sort_listing(l);
 }
@@ -1837,9 +1853,17 @@ fn destination(target: &Target) -> (String, String) {
         Target::Name(n) => {
             let lower = n.to_ascii_lowercase();
             if lower.starts_with("shell:") || lower.starts_with("::") {
-                let wide = HSTRING::from(n.as_str());
-                let mut abs = std::ptr::null_mut();
-                if unsafe { SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut abs, 0, None) }.is_ok() && !abs.is_null() {
+                let parse = |s: &str| {
+                    let (wide, mut abs) = (HSTRING::from(s), std::ptr::null_mut());
+                    let ok = unsafe { SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut abs, 0, None) }.is_ok();
+                    if ok { abs } else { std::ptr::null_mut() }
+                };
+                let mut abs = parse(n);
+                // Windows 10's shell parses some `::{CLSID}` places (Quick access) only as `shell:::{CLSID}`.
+                if abs.is_null() && lower.starts_with("::") {
+                    abs = parse(&format!("shell:{n}"));
+                }
+                if !abs.is_null() {
                     let p = unsafe { Pidl::from_raw(abs) };
                     let (name, parsing) = names(p.as_ptr());
                     if !name.is_empty() {
@@ -1932,6 +1956,14 @@ unsafe fn show_tab(app: *mut App, t: usize, refresh_after: bool) {
     // those catch up on every show.
     let catch_up = matches!(&tab.source, Some(Source::Shell(l)) if tab.dirty || !tab.watch.as_ref().is_some_and(|w| w.is_on(&l.folder.pidl)) || !ui::is_fs_path(&l.folder.parsing_name) || ui::is_remote(&l.folder.parsing_name));
     show(app, Show::Restore { top, selected, columns: true });
+    // A folder tab left with nothing selected comes back with a focused row, as a fresh listing does: a screen reader
+    // reads that row, and with none only the list's name.
+    let list = (*app).list;
+    let count = SendMessageW(list, LVM_GETITEMCOUNT, None, None).0;
+    let focused = SendMessageW(list, LVM_GETNEXTITEM, Some(WPARAM(usize::MAX)), Some(LPARAM(LVNI_FOCUSED as isize))).0;
+    if IsWindowVisible(list).as_bool() && count > 0 && focused < 0 {
+        list::set_item_state(list, top.clamp(0, count as i32 - 1) as usize, LVIS_FOCUSED, LVIS_FOCUSED);
+    }
     if catch_up && refresh_after {
         refresh(app);
     }
@@ -2429,8 +2461,8 @@ mod tests {
         assert!(!opens_tab(true, true, true));
     }
 
-    fn shell_listing(dir: &std::path::Path, sort: (u32, bool), prefill: usize) -> Listing {
-        match load(Target::Name(dir.display().to_string()), (true, true), Some((sort.0, sort.1, None)), &[], prefill, &|| false) {
+    fn shell_listing(dir: &std::path::Path, sort: (u32, bool)) -> Listing {
+        match load(Target::Name(dir.display().to_string()), (true, true), Some((sort.0, sort.1, None)), &[], &|| false) {
             Ok(Loaded { source: Source::Shell(l), .. }) => l,
             _ => panic!("a shell listing"),
         }
@@ -2439,7 +2471,7 @@ mod tests {
     #[test]
     fn this_pc_with_no_memory_opens_in_tiles_grouped_with_counts() {
         let _com = ComInit::mta();
-        let loaded = load(Target::Name("shell:MyComputerFolder".into()), (false, false), None, &[], 0, &|| false);
+        let loaded = load(Target::Name("shell:MyComputerFolder".into()), (false, false), None, &[], &|| false);
         let Ok(Loaded { source: Source::Shell(l), .. }) = loaded else { panic!("This PC lists") };
         assert!(matches!(l.view, Some(views::View::Tiles)));
         assert!(l.group.is_some(), "grouped by item type");
@@ -2449,13 +2481,13 @@ mod tests {
         assert!(l.groups.first().is_some_and(|g| g.0 == tr("group.pc.devices") && g.1 == 0), "{:?}", l.groups);
         // What the user chose for the folder wins.
         let kept = [(l.folder.parsing_name.clone(), session::FolderView { view: "details".into(), sort: (0, false), group: None, cols: Vec::new() })];
-        let loaded = load(Target::Name("shell:MyComputerFolder".into()), (false, false), None, &kept, 0, &|| false);
+        let loaded = load(Target::Name("shell:MyComputerFolder".into()), (false, false), None, &kept, &|| false);
         let Ok(Loaded { source: Source::Shell(l), .. }) = loaded else { panic!("This PC lists") };
         assert!(matches!(l.view, Some(views::View::Details)) && l.group.is_none() && l.groups.is_empty());
     }
 
     #[test]
-    fn load_sorts_on_the_worker_and_prefills_icons_and_caches_cells() {
+    fn load_sorts_on_the_worker_and_caches_cells_and_sorting_keeps_each_items_icon() {
         let _com = ComInit::mta();
         let dir = std::env::temp_dir().join(format!("rexplorer-nav-load-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
@@ -2463,12 +2495,10 @@ mod tests {
             std::fs::write(dir.join(n), b"x").unwrap();
         }
         let names = |l: &Listing| l.items.iter().map(|i| i.display_name().trim_end_matches(".txt").to_string()).collect::<Vec<_>>();
-        let l = shell_listing(&dir, (0, false), 3);
+        let l = shell_listing(&dir, (0, false));
         assert_eq!(names(&l), ["sub", "a", "b", "c"], "folders first, then by name");
-        assert!(l.icons[..3].iter().all(|&i| i != ICON_UNKNOWN), "the first icons are looked up on the worker");
-        assert_eq!(l.icons[3], ICON_UNKNOWN, "only as many as asked for");
-        assert_eq!(shell_listing(&dir, (0, true), 0).icons, vec![ICON_UNKNOWN; 4], "no prefill for a refresh or an icon theme");
-        assert_eq!(names(&shell_listing(&dir, (0, true), 0)), ["c", "b", "a", "sub"]);
+        assert_eq!(l.icons, vec![ICON_UNKNOWN; 4], "no icon is looked up before the folder shows");
+        assert_eq!(names(&shell_listing(&dir, (0, true))), ["c", "b", "a", "sub"]);
 
         let src = Source::Shell(l);
         let Source::Shell(l) = &src else { unreachable!() };
@@ -2481,9 +2511,13 @@ mod tests {
         assert_eq!(src.text(9, 0), "");
         let mut src = src;
         let Source::Shell(l) = &mut src else { unreachable!() };
+        l.icons[1] = 42;
+        l.sort_desc = true;
         unsafe { sort_listing(l) };
         assert!(l.cells[1].get().is_none(), "sorting moves the rows");
-        assert!(load(Target::Name(dir.display().to_string()), (true, true), Some((0, false, None)), &[], 0, &|| true).is_err(), "superseded");
+        let unknown = l.icons.iter().filter(|&&i| i == ICON_UNKNOWN).count();
+        assert_eq!((names(l)[2].as_str(), l.icons[2], unknown), ("a", 42, 3), "a keeps its icon");
+        assert!(load(Target::Name(dir.display().to_string()), (true, true), Some((0, false, None)), &[], &|| true).is_err(), "superseded");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2515,12 +2549,12 @@ mod tests {
     #[test]
     fn default_sort_is_name_except_downloads_newest_first() {
         let _com = ComInit::mta();
-        let l = shell_listing(&std::env::temp_dir(), (0, false), 0);
+        let l = shell_listing(&std::env::temp_dir(), (0, false));
         let date = l.columns.iter().find(|c| c.kind == SHCOLSTATE_TYPE_DATE).expect("a date column").index;
         assert_eq!(default_sort(&std::env::temp_dir().display().to_string(), &l.columns), (0, false, None));
         let dl = panes::known_folder(&FOLDERID_Downloads).unwrap();
         let everywhere = [(session::DEFAULT_GENERAL.to_string(), session::FolderView { view: "tiles".into(), sort: (0, false), group: None, cols: Vec::new() })];
-        let view = |p: &str| match load(Target::Name(p.into()), (false, false), None, &everywhere, 0, &|| false) {
+        let view = |p: &str| match load(Target::Name(p.into()), (false, false), None, &everywhere, &|| false) {
             Ok(Loaded { source: Source::Shell(l), .. }) => (l.view, l.sort_desc),
             _ => panic!("{p} lists"),
         };
@@ -2674,7 +2708,7 @@ mod tests {
         for n in ["a.txt", "b.txt", "c.md"] {
             std::fs::write(dir.join(n), b"x").unwrap();
         }
-        let mut l = shell_listing(&dir, (0, false), 0);
+        let mut l = shell_listing(&dir, (0, false));
         let type_col = panes::size_and_type_columns(&l.folder.folder).1.expect("a type column");
         let txt = l.items.iter().find(|i| i.file_name() == "a.txt").map(|i| i.detail(type_col)).unwrap();
         let offered = unsafe { filter_values(&l, type_col) };
@@ -2773,10 +2807,10 @@ mod tests {
         }
         let old = std::time::SystemTime::now() - Duration::from_secs(800 * 86_400);
         std::fs::File::options().write(true).open(dir.join("old.txt")).unwrap().set_modified(old).unwrap();
-        let probe = shell_listing(&dir, (0, false), 0);
+        let probe = shell_listing(&dir, (0, false));
         let date = probe.columns.iter().find(|c| c.kind == SHCOLSTATE_TYPE_DATE).expect("a date column").index;
         let size = panes::size_and_type_columns(&probe.folder.folder).0.unwrap();
-        let get = |sort| match load(Target::Name(dir.display().to_string()), (true, true), Some(sort), &[], 0, &|| false) {
+        let get = |sort| match load(Target::Name(dir.display().to_string()), (true, true), Some(sort), &[], &|| false) {
             Ok(Loaded { source: Source::Shell(l), .. }) => (
                 l.items.iter().map(|i| i.display_name().trim_end_matches(".txt").to_string()).collect::<Vec<_>>(),
                 l.groups.into_iter().collect::<Vec<_>>(),

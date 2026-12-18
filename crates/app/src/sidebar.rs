@@ -269,11 +269,14 @@ pub fn set_theme(hwnd: HWND, t: &Theme) {
 
 /// Replaces the rows and takes ownership of their icons. Rows equal to the current ones (same sections, labels,
 /// targets and pins) change nothing: their new icons are destroyed and the sidebar does not repaint.
-pub fn set_rows(hwnd: HWND, rows: Vec<Row>) {
+pub fn set_rows(hwnd: HWND, mut rows: Vec<Row>) {
     unsafe {
         let Some(s) = state(hwnd) else { return destroy_icons(&rows) };
         let key = |r: &Row| (r.section, r.label.clone(), r.target.clone(), r.pinned, r.plain);
         if s.rows.len() == rows.len() && s.rows.iter().zip(&rows).all(|(a, b)| key(a) == key(b)) {
+            // The same rows: only the icons are new (made for another display scale, or changed).
+            s.rows.iter_mut().zip(&mut rows).for_each(|(a, b)| std::mem::swap(&mut a.icon, &mut b.icon));
+            let _ = InvalidateRect(Some(hwnd), None, false);
             return destroy_icons(&rows);
         }
         destroy_icons(&s.rows);
@@ -298,6 +301,10 @@ pub fn select(hwnd: HWND, current: &str) {
             if s.selected != before {
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 if let Some(i) = s.selected {
+                    // Enter on the row went there and the keyboard stayed: read the row, not only "selected".
+                    if s.focus == Some(i) && GetFocus() == hwnd {
+                        access::event(EVENT_OBJECT_FOCUS, hwnd, Some(i));
+                    }
                     access::event(EVENT_OBJECT_SELECTION, hwnd, Some(i));
                 }
             }

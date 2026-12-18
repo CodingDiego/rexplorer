@@ -444,6 +444,7 @@ $DesktopOnly = @{
   'share'           = 'takes the foreground and needs the shell''s share sheet'
   'dnd'             = 'real mouse input over the foreground window'
   'views-tip'       = 'moves the real pointer over the foreground window'
+  'desktop-send-to-zip' = "needs the session's Explorer desktop"
 }
 if ($env:REXPLORER_HEADLESS) {
   $Hosted = $true
@@ -1541,8 +1542,9 @@ Run-Check 'handoff' {
 }
 
 # Native UIA through Windows' MSAA proxy, read in a child powershell with a time limit: once a process has used the
-# managed System.Windows.Automation client (views-tip does), its native UIA calls see rexplorer's custom controls as
-# bare panes too. One object per child of window $h: Type (ControlType), Pos, Size, Sel, Toggle (ToggleState), Name.
+# managed System.Windows.Automation client (views-tip does), that client's proxies replace Windows' own there, so its
+# native UIA calls lose the "3 of 12" annotation, or, after a first call from script, every item (#118).
+# One object per child of window $h: Type (ControlType), Pos, Size, Sel, Toggle (ToggleState), Name.
 $UiaKids = @'
 $ProgressPreference = 'SilentlyContinue'
 Add-Type @"
@@ -1565,14 +1567,41 @@ public static class UiaKids {
 }
 "@
 '@
-function Get-UiaKids($h) {
-  $code = $UiaKids + "`n[UiaKids]::Read([IntPtr]$([long]$h))"
-  # With a time limit: a UI Automation call that hangs fails the check instead of the run.
+# The names of window $h's children read by the managed client, scroll bars left out. Compiled code makes the child's
+# first UIA call: from script, .NET Framework's UIAutomationClient fails to load its proxies (#118, ProxyManager
+# LoadDefaultProxies throws on PowerShell's dynamic call site) and reads every control as a bare pane.
+$ManagedKids = @'
+$ProgressPreference = 'SilentlyContinue'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+Add-Type -ReferencedAssemblies UIAutomationClient, UIAutomationTypes, WindowsBase @"
+using System; using System.Windows.Automation;
+public static class ManagedKids {
+  public static void Read(IntPtr h) {
+    // UTF-8 whatever the console's code page: a name in another script must compare equal to MSAA's.
+    var o = new System.IO.StreamWriter(Console.OpenStandardOutput(), new System.Text.UTF8Encoding(false));
+    var w = TreeWalker.RawViewWalker;
+    for (var k = w.GetFirstChild(AutomationElement.FromHandle(h)); k != null; k = w.GetNextSibling(k))
+      if (k.Current.ControlType != ControlType.ScrollBar) o.WriteLine("|" + k.Current.Name.Replace("\n", " "));
+    o.Flush();
+  }
+}
+"@
+'@
+function Get-ManagedKids($h) {
+  @(Read-Child ($ManagedKids + "`n[ManagedKids]::Read([IntPtr]$([long]$h))") -Utf8 | Where-Object { $_ -like '|*' } | ForEach-Object { $_.Substring(1) })
+}
+# The lines child powershell `code` prints. With a time limit: a UI Automation call that hangs fails the check, not
+# the run.
+function Read-Child($code, [switch]$Utf8) {
   $si = New-Object Diagnostics.ProcessStartInfo 'powershell', ('-NoProfile -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code)))
   $si.UseShellExecute = $false; $si.RedirectStandardOutput = $true; $si.CreateNoWindow = $true
+  if ($Utf8) { $si.StandardOutputEncoding = [Text.Encoding]::UTF8 }
   $p = [Diagnostics.Process]::Start($si); $out = $p.StandardOutput.ReadToEndAsync()
   if (-not $p.WaitForExit(30000)) { try { $p.Kill() } catch {}; throw 'no UI Automation answer within 30 s' }
-  @($out.Result -split "`r?`n" | Where-Object { $_ -match '^\d+\|' } | ForEach-Object {
+  $out.Result -split "`r?`n"
+}
+function Get-UiaKids($h) {
+  @(Read-Child ($UiaKids + "`n[UiaKids]::Read([IntPtr]$([long]$h))") | Where-Object { $_ -match '^\d+\|' } | ForEach-Object {
     $f = $_ -split '\|', 6; [pscustomobject]@{ Type = [int]$f[0]; Pos = [int]$f[1]; Size = [int]$f[2]; Sel = $f[3] -eq 'True'; Toggle = $f[4]; Name = $f[5] } })
 }
 # WM_GETTEXT (ANSI: [W]::SendMessage binds SendMessageA), since GetWindowText reads nothing from another
@@ -1683,18 +1712,94 @@ Run-Check 'cli-link-beside' {
   } finally { Remove-Fresh }
 }
 
+# Like Launch-Fresh, for an elevated script (a hosted runner's account): the app gets this account's token as a
+# standard user's (Administrators deny-only, privileges removed, medium integrity), so an ACL for administrators
+# applies to it. $script:token says what the token holds.
+function Launch-FreshRestricted($arg) {
+  if (-not ('RexSmoke.Restricted' -as [type])) {
+    Add-Type @'
+using System; using System.ComponentModel; using System.Runtime.InteropServices; using System.Text;
+namespace RexSmoke { public static class Restricted {
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] struct STARTUPINFO {
+    public int cb; public string reserved, desktop, title; public int x, y, w, h, cx, cy, fill, flags; public short show, cb2; public IntPtr p2, stdin, stdout, stderr; }
+  [StructLayout(LayoutKind.Sequential)] struct PROCESS_INFORMATION { public IntPtr process, thread; public int pid, tid; }
+  [StructLayout(LayoutKind.Sequential)] struct LABEL { public IntPtr sid; public uint attr; }
+  [DllImport("advapi32.dll", SetLastError=true)] static extern bool SaferCreateLevel(uint scope, uint level, uint flags, out IntPtr h, IntPtr reserved);
+  [DllImport("advapi32.dll", SetLastError=true)] static extern bool SaferComputeTokenFromLevel(IntPtr level, IntPtr inToken, out IntPtr outToken, uint flags, IntPtr reserved);
+  [DllImport("advapi32.dll")] static extern bool SaferCloseLevel(IntPtr h);
+  [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool ConvertStringSidToSidW(string s, out IntPtr sid);
+  [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool ConvertSidToStringSidW(IntPtr sid, out IntPtr s);
+  [DllImport("advapi32.dll")] static extern int GetLengthSid(IntPtr sid);
+  [DllImport("advapi32.dll", SetLastError=true)] static extern bool SetTokenInformation(IntPtr t, int cls, ref LABEL info, int size);
+  [DllImport("advapi32.dll", SetLastError=true)] static extern bool GetTokenInformation(IntPtr t, int cls, IntPtr info, int size, out int ret);
+  [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool CreateProcessAsUserW(IntPtr t, string app, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env, string dir, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr h);
+  static IntPtr Query(IntPtr t, int cls) {
+    int n; GetTokenInformation(t, cls, IntPtr.Zero, 0, out n);
+    IntPtr b = Marshal.AllocHGlobal(n); if (!GetTokenInformation(t, cls, b, n, out n)) throw new Win32Exception(); return b;
+  }
+  static string Sid(IntPtr p) { IntPtr s; ConvertSidToStringSidW(p, out s); string r = Marshal.PtrToStringUni(s); LocalFree(s); return r; }
+  public static string Info;
+  // Starts `cmd` with the current token at the Safer "normal user" level, at medium integrity; answers the pid.
+  public static int Start(string exe, string cmd) {
+    IntPtr level, token;
+    if (!SaferCreateLevel(2 /* USER */, 0x20000 /* NORMALUSER */, 1 /* OPEN */, out level, IntPtr.Zero)) throw new Win32Exception();
+    try { if (!SaferComputeTokenFromLevel(level, IntPtr.Zero, out token, 0, IntPtr.Zero)) throw new Win32Exception(); } finally { SaferCloseLevel(level); }
+    try {
+      // The Safer token keeps the elevated integrity level; medium is a standard user's.
+      IntPtr medium; if (!ConvertStringSidToSidW("S-1-16-8192", out medium)) throw new Win32Exception();
+      LABEL l = new LABEL { sid = medium, attr = 0x20 /* SE_GROUP_INTEGRITY */ };
+      bool set = SetTokenInformation(token, 25 /* TokenIntegrityLevel */, ref l, Marshal.SizeOf(typeof(LABEL)) + GetLengthSid(medium));
+      int err = Marshal.GetLastWin32Error(); LocalFree(medium); if (!set) throw new Win32Exception(err);
+      IntPtr p = Query(token, 3 /* TokenPrivileges */); int privileges = Marshal.ReadInt32(p); Marshal.FreeHGlobal(p);
+      IntPtr g = Query(token, 2 /* TokenGroups */); string admins = "absent";
+      for (int i = 0, n = Marshal.ReadInt32(g); i < n; i++) {
+        IntPtr e = g + IntPtr.Size + i * 2 * IntPtr.Size;
+        if (Sid(Marshal.ReadIntPtr(e)) == "S-1-5-32-544") admins = "0x" + Marshal.ReadInt32(e + IntPtr.Size).ToString("x");
+      }
+      Marshal.FreeHGlobal(g);
+      IntPtr il = Query(token, 25); string integrity = Sid(Marshal.ReadIntPtr(il)); Marshal.FreeHGlobal(il);
+      Info = "privileges=" + privileges + " Administrators attributes=" + admins + " (0x10 deny-only) integrity " + integrity;
+      STARTUPINFO si = new STARTUPINFO(); si.cb = Marshal.SizeOf(typeof(STARTUPINFO)); PROCESS_INFORMATION pi;
+      if (!CreateProcessAsUserW(token, exe, new StringBuilder(cmd), IntPtr.Zero, IntPtr.Zero, false, 0, IntPtr.Zero, null, ref si, out pi)) throw new Win32Exception();
+      CloseHandle(pi.thread); CloseHandle(pi.process); return pi.pid;
+    } finally { CloseHandle(token); }
+  }
+} }
+'@
+  }
+  $script:fake = Join-Path $env:TEMP "rexplorer-smoke-appdata-$PID"
+  New-Profile $script:fake
+  $appdata = $env:APPDATA
+  try { $env:APPDATA = $script:fake; $id = [RexSmoke.Restricted]::Start($Exe, ('"{0}" "{1}"' -f $Exe, $arg)) } finally { $env:APPDATA = $appdata }
+  $script:token = [RexSmoke.Restricted]::Info
+  # An app that exited already is a FAIL (no main window), not a SKIP.
+  $script:cur = Get-Process -Id $id -ErrorAction SilentlyContinue; if (-not $script:cur) { return $false }
+  $null = $script:cur.Handle
+  $script:main = Get-Main $script:cur
+  $script:main -ne [IntPtr]::Zero
+}
+
 Run-Check 'address-asks-permission' {
   # A folder only administrators may read (a scratch one, its ACL put back at the end). Opened at start, as a restored
   # tab would be, nothing asks; typed in the address bar, Windows' own question comes up over the window, which waits
   # disabled. It is cancelled (never Continue, which would change the folder's permissions), the window comes back with
-  # today's "Access denied", and F5 asks nothing.
+  # today's "Access denied", and F5 asks nothing. An account that reads the folder anyway (elevated, as on a hosted
+  # runner) starts the app with its token as a standard user's.
   $dir = Join-Path $env:TEMP "rexplorer-smoke-ask-$PID"
   New-Item -ItemType Directory -Path $dir -Force | Out-Null
   Set-Content -Path (Join-Path $dir 'a.txt') -Value 'x'
+  # On a hosted runner the folder also holds an explicit entry for this user, which /grant:r keeps (measured): it goes too.
   $null = icacls $dir /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F'
+  $null = icacls $dir /remove:g "*$([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"
+  $script:token = ''
   try {
-    if (Test-Path -LiteralPath (Join-Path $dir 'a.txt') -ErrorAction SilentlyContinue) { return @('SKIP', 'this account reads the folder anyway (elevated?)') }
-    if (-not (Launch-Fresh $dir)) { return @('FAIL', 'no main window within 5 s') }
+    if (Test-Path -LiteralPath (Join-Path $dir 'a.txt') -ErrorAction SilentlyContinue) {
+      # A FAIL, not a SKIP: CI runs this way, and a route that breaks on a new image must not go back to skipping.
+      try { $started = Launch-FreshRestricted $dir } catch { return @('FAIL', "this account reads the folder anyway and no standard user's token could start the app: $($_.Exception.Message)") }
+    } else { $started = Launch-Fresh $dir }
+    if (-not $started) { return @('FAIL', "no main window within 5 s $script:token") }
     $box = { [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32770') }
     $null = Wait-Until { (Get-Status) -match 'denied' } 5000
     $atStart = Wait-Until { (& $box) -ne [IntPtr]::Zero } 1500
@@ -1715,7 +1820,7 @@ Run-Check 'address-asks-permission' {
     $null = Send-Command 4
     $onRefresh = Wait-Until { (& $box) -ne [IntPtr]::Zero } 2000
     if ($onRefresh) { $null = [W]::PostMessage((& $box), 0x111, [IntPtr]2, [IntPtr]::Zero) }
-    $d = "at start asked=$atStart; typed: asked=$asked owned by the window=$owner window disabled=$disabled title '$title'; Cancel: closed=$closed window enabled=$enabled status '$status'; F5 asked=$onRefresh alive=$(-not $script:cur.HasExited)"
+    $d = "at start asked=$atStart; typed: asked=$asked owned by the window=$owner window disabled=$disabled title '$title'; Cancel: closed=$closed window enabled=$enabled status '$status'; F5 asked=$onRefresh alive=$(-not $script:cur.HasExited)$(if ($script:token) { "; standard user's token: $script:token" })"
     if (-not $atStart -and $asked -and $owner -and $disabled -and $title -eq (Split-Path $dir -Leaf) -and $closed -and $enabled -and $status -match 'denied' -and -not $onRefresh -and -not $script:cur.HasExited) { @('PASS', $d) } else { @('FAIL', $d) }
   } finally { Remove-Fresh; $null = icacls $dir /reset /t /q; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
 }
@@ -1996,8 +2101,8 @@ Run-Check 'show-in-folder' {
 }
 
 # Accessibility walk (#25): every focusable or interactive object must have a name. It reads MSAA (what UIA's MSAA
-# proxy and screen readers get from these controls): the managed System.Windows.Automation client of Windows
-# PowerShell sees none of the custom controls' children, so a walk through it passes on an empty tree.
+# proxy and screen readers get from these controls): the managed System.Windows.Automation client, called from this
+# script, sees no control's children (#118, see $ManagedKids), so a walk through it passes on an empty tree.
 # Excluded, by window class, with the reason:
 $A11yExclude = @{
   'ScrollBar'        = 'native scroll bars: Windows names their parts, not the bar'
@@ -2282,11 +2387,16 @@ Run-Check 'accessibility-uia' {
     $pills = @($items | Where-Object Type -eq 50019)
     $unset = @($items | Where-Object { $_.Pos -lt 1 -or $_.Pos -gt $_.Size })
     if ($pills.Count -ne 3 -or ($pills | Where-Object Size -ne 3) -or $unset) { $bad += "Home: $($pills.Count) pills, $($unset.Count) of $($items.Count) items without a place" }
-    # A tile reads "name, second line": its name ends with its description (MSAA "name | description | value").
-    $tiles = @([Msaa]::Rows($hp) | ForEach-Object { $f = $_ -split ' \| '; if ($f[1] -and $f[0].EndsWith(", $($f[1])")) { $f[0] } })
-    if (-not $tiles) { $bad += 'Home: no tile has its second line in its name' }
+    # A tile reads "name, second line" once: in its name, with no description that NVDA would read after it again
+    # (MSAA "name | description | value"; a recent row's description holds its other columns).
+    $fields = @([Msaa]::Rows($hp) | ForEach-Object { , ($_ -split ' \| ') })
+    $tiles = @($fields | Where-Object { -not $_[1] -and $_[0] -like '*, *' } | ForEach-Object { $_[0] })
+    $twice = @($fields | Where-Object { $_[1] -and $_[0].EndsWith(", $($_[1])") } | ForEach-Object { $_[0] })
+    if (-not $tiles -or $twice) {
+      $bad += "Home: $($tiles.Count) tiles name their second line, $($twice.Count) repeat it as the description"
+    }
     $stock = @($tiles | Where-Object { $_ -like '*, Stored locally' })[0]
-    $d += "Home: $($items.Count) items with a place, pills 1..3 of 3, $($tiles.Count) tiles name their second line$(if ($stock) { " ('$stock')" })"
+    $d += "Home: $($items.Count) items with a place, pills 1..3 of 3, $($tiles.Count) tiles name their second line once$(if ($stock) { " ('$stock')" })"
     # The palette (CMD_PALETTE 14) on Home's places; Down in its search box (control 1) moves the highlight.
     $null = Send-Command 14
     $script:pal = [IntPtr]::Zero
@@ -2311,6 +2421,27 @@ Run-Check 'accessibility-uia' {
       $null = Send-Command 14
     }
     if ($bad) { @('FAIL', ($bad -join '; ')) } else { @('PASS', ($d -join '; ')) }
+  } finally { Remove-Fresh }
+}
+
+# What a managed System.Windows.Automation client reads (#118), through Get-ManagedKids: the items of the tabs, crumbs,
+# command bar, sidebar and Home, by the same names, in the same order, as MSAA's shown items.
+Run-Check 'accessibility-managed' {
+  try {
+    if (-not (Launch-Fresh $HomeStart)) { return @('FAIL', 'no main window within 5 s') }
+    $null = Wait-Until { $hp = Get-HomePage; $hp -ne [IntPtr]::Zero -and [W]::IsWindowVisible($hp) } 4000
+    $sb = Get-Sidebar
+    $null = Wait-Until { [int][W]::SendMessage($sb, 0x8041, [IntPtr]1, [IntPtr]::Zero) -ge 0 } 5000
+    Start-Sleep -Milliseconds 500
+    $bad = @(); $d = @()
+    $find = { param($cls) [W]::FindWindowEx($script:main, [IntPtr]::Zero, $cls, [NullString]::Value) }
+    foreach ($c in @(@('tabs', (& $find 'RexTabs')), @('crumbs', (& $find 'RexCrumbs')), @('command bar', (Get-CmdBar)), @('sidebar', $sb), @('Home', (Get-HomePage)))) {
+      $msaa = @([Msaa]::Rows($c[1]) | ForEach-Object { ($_ -split ' \| ')[0] })
+      $managed = Get-ManagedKids $c[1]
+      if ($managed.Count -eq 0 -or ($managed -join "`n") -ne ($msaa -join "`n")) { $bad += "$($c[0]): $($managed.Count) managed items, $($msaa.Count) MSAA ('$($managed -join "', '")' vs '$($msaa -join "', '")')" }
+      $d += "$($c[0]) $($managed.Count)"
+    }
+    if ($bad) { @('FAIL', ($bad -join '; ')) } else { @('PASS', "the managed client reads each item by its MSAA name: $($d -join ', ')") }
   } finally { Remove-Fresh }
 }
 
@@ -2426,9 +2557,31 @@ function Menu-Pick($pattern) {
 }
 Run-Check 'look-text-size' {
   # At 225 % text size (forced with REXPLORER_TEXT_SCALE): This PC in a 900x620 window opens at the top of its drive
-  # tile, a group header is as tall as its text and its chevron grew with it, and a tile in a narrow window is no
-  # wider than the list. The chevron is measured at 100 % too.
+  # tile, a group header is as tall as its text and its chevron grew with it, a tile in a narrow window is no
+  # wider than the list, and the View menu's check mark grew too. The chevron and the mark are measured at 100 % too.
   if (-not ('RexSmoke.Move' -as [type])) { Add-Type -Namespace RexSmoke -Name Move -MemberDefinition '[DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hh, bool repaint);' }
+  if (-not ('RexSmoke.MenuRect' -as [type])) { Add-Type -Namespace RexSmoke -Name MenuRect -MemberDefinition '[DllImport("user32.dll")] public static extern bool GetMenuItemRect(IntPtr h, IntPtr m, uint i, int[] r);' }
+  # Height of the first checked entry's mark, in pixels: the leftmost run of columns in its row that differ from the
+  # row's own background, as PrintWindow renders the menu.
+  $markHeight = {
+    $hm = [W]::SendMessage($script:menu, 0x1E1, [IntPtr]::Zero, [IntPtr]::Zero)
+    $i = [P]::Checks($script:menu).IndexOf('x')
+    if ($i -lt 0) { return -1 }
+    $a = [int[]]::new(4); $null = [RexSmoke.MenuRect]::GetMenuItemRect([IntPtr]::Zero, $hm, [uint32]$i, $a)
+    $ir = [pscustomobject]@{ L = $a[0]; T = $a[1]; R = $a[2]; B = $a[3] }
+    $wr = New-Object W+RECT; $null = [W]::GetWindowRect($script:menu, [ref]$wr)
+    $bmp = Get-WindowBitmap $script:menu
+    try {
+      $l = $ir.L - $wr.L; $t = $ir.T - $wr.T; $bg = $bmp.GetPixel($ir.R - $wr.L - 3, $t + 2)
+      $off = { param($c) [Math]::Abs($c.R - $bg.R) + [Math]::Abs($c.G - $bg.G) + [Math]::Abs($c.B - $bg.B) -gt 90 }
+      $rows = @{}; $seen = $false
+      for ($x = $l; $x -lt $ir.R - $wr.L; $x++) {
+        $hit = @(for ($y = $t; $y -lt $ir.B - $wr.T; $y++) { if (& $off $bmp.GetPixel($x, $y)) { $y } })
+        if ($hit.Count) { $seen = $true; $hit | ForEach-Object { $rows[$_] = 1 } } elseif ($seen) { break }
+      }
+      if ($rows.Count) { ($rows.Keys | Measure-Object -Maximum).Maximum - ($rows.Keys | Measure-Object -Minimum).Minimum + 1 } else { 0 }
+    } finally { $bmp.Dispose() }
+  }
   $dir = New-GroupDir 'rexplorer-smoke-textsize'
   $out = [ordered]@{}
   try {
@@ -2439,11 +2592,13 @@ Run-Check 'look-text-size' {
         $null = [RexSmoke.Move]::MoveWindow($script:main, 20, 10, 1400, 780, $true)
         $list = Get-List $script:main
         $null = Wait-Until { (Get-Count $script:main) -eq 7 } 5000; Start-Sleep -Milliseconds 500
-        # The hook answers -1 while a reload of the folder is under way (seen once on a hosted runner): asked until it answers.
+        # Asked until it answers: a reload once made it answer -1 (#128); groups-reload checks that it no longer does.
         $null = Wait-Until { $script:chev = [int][W]::SendMessage($list, 0x8062, [IntPtr]0, [IntPtr]::Zero); $script:chev -ge 0 } 3000
         $g = Get-Rect $list 0x1062 0 1; $row = [W]::ItemRect($list, 0)
         $out["chevron$scale"] = ($script:chev -band 0xFFFF) - $g.L
         $out["header$scale"] = $g.B - $g.T; $out["row$scale"] = $row.B - $row.T
+        $null = Send-Command 48
+        if ((Wait-Menu 5000) -ne [IntPtr]::Zero) { Start-Sleep -Milliseconds 400; $out["mark$scale"] = & $markHeight; Close-Menu }
         if ($scale -eq '225') {
           $null = Send-Command 66
           $null = [RexSmoke.Move]::MoveWindow($script:main, 20, 10, 500, 780, $true); Start-Sleep -Milliseconds 800
@@ -2460,9 +2615,123 @@ Run-Check 'look-text-size' {
       } finally { Remove-Item Env:REXPLORER_TEXT_SCALE -ErrorAction SilentlyContinue; Remove-Fresh }
     }
     $d = ($out.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' '
-    $ok = $out.header225 * 2 -ge $out.row225 -and $out.chevron225 * 10 -ge $out.chevron100 * 18 -and $out.tile -le $out.client -and $out.drive -ge 0
+    $ok = $out.header225 * 2 -ge $out.row225 -and $out.chevron225 * 10 -ge $out.chevron100 * 18 -and $out.tile -le $out.client -and $out.drive -ge 0 -and $out.mark100 -gt 0 -and $out.mark225 * 10 -ge $out.mark100 * 18
     if ($ok) { @('PASS', $d) } else { @('FAIL', $d) }
   } finally { Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Run-Check 'text-size-live' {
+  # A Windows text size change with a grouped folder open (REXPLORER_TEXT_SCALE read from a file, then WM_SETTINGCHANGE
+  # as Windows sends it): the group header grows to 225 % and shrinks back, and at 225 % the sidebar is wide enough for
+  # "Downloads" and "Documents" in its font while at 100 % it keeps its width (#24).
+  if (-not ('RexSmoke.TextLive' -as [type])) {
+    Add-Type -Namespace RexSmoke -Name TextLive -MemberDefinition @'
+[DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+[DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hh, bool repaint);
+[DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
+[DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
+[DllImport("gdi32.dll", CharSet=CharSet.Unicode)] static extern IntPtr CreateFontW(int h, int w, int e, int o, int wt, uint i, uint u, uint s, uint cs, uint op, uint cp, uint q, uint pf, string face);
+[DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
+[DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr o);
+[DllImport("gdi32.dll", CharSet=CharSet.Unicode)] static extern bool GetTextExtentPoint32W(IntPtr dc, string s, int n, out long size);
+// Widest of `texts` in the app's default UI font (Segoe UI Variable Text, 10 pt) at `dpi`, in pixels.
+public static int Widest(uint dpi, string[] texts) {
+  IntPtr dc = GetDC(IntPtr.Zero), f = CreateFontW(-(10 * (int)dpi / 72), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI Variable Text");
+  IntPtr old = SelectObject(dc, f); int w = 0;
+  foreach (var t in texts) { long sz; GetTextExtentPoint32W(dc, t, t.Length, out sz); w = Math.Max(w, (int)(sz & 0xFFFFFFFF)); }
+  SelectObject(dc, old); DeleteObject(f); ReleaseDC(IntPtr.Zero, dc); return w;
+}
+'@
+  }
+  $dir = New-GroupDir 'rexplorer-smoke-textlive'
+  $file = Join-Path $env:TEMP "rexplorer-smoke-textscale-$PID.txt"
+  $out = [ordered]@{}
+  try {
+    [IO.File]::WriteAllText($file, '100')
+    $env:REXPLORER_TEXT_SCALE = "@$file"
+    try { Launch-Grouped $dir } finally { Remove-Item Env:REXPLORER_TEXT_SCALE -ErrorAction SilentlyContinue }
+    $null = [RexSmoke.TextLive]::MoveWindow($script:main, 20, 10, 1400, 780, $true)
+    $list = Get-List $script:main; $sb = Get-Sidebar
+    $null = Wait-Until { (Get-Count $script:main) -eq 7 } 5000; Start-Sleep -Milliseconds 500
+    $dpi = [RexSmoke.TextLive]::GetDpiForWindow($script:main)
+    foreach ($scale in '100', '225', '100') {
+      if ($out.Count) { [IO.File]::WriteAllText($file, $scale); $null = [W]::SendMessage($script:main, 0x1A, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep -Milliseconds 600 }
+      $null = Wait-Until { [int][W]::SendMessage($list, 0x8062, [IntPtr]0, [IntPtr]::Zero) -ge 0 } 3000
+      $g = Get-Rect $list 0x1062 0 1; $row = [W]::ItemRect($list, 0)
+      $c = New-Object W+RECT; $null = [W]::GetClientRect($sb, [ref]$c); $w = New-Object W+RECT; $null = [W]::GetWindowRect($sb, [ref]$w)
+      $k = if ($out.Contains("header$scale")) { "${scale}b" } else { $scale }
+      $out["header$k"] = $g.B - $g.T; $out["row$k"] = $row.B - $row.T; $out["side$k"] = $w.R - $w.L; $out["inner$k"] = $c.R
+    }
+    # The sidebar's label rectangle: 3 insets and a 16 px icon on its left, 2 insets on its right (sidebar.rs paint).
+    $s = { param($v) [int][Math]::Floor(($v * $dpi + 48) / 96) }
+    $out.room225 = $out.inner225 - 5 * (& $s 8) - (& $s 16)
+    $out.text225 = [RexSmoke.TextLive]::Widest([uint32][Math]::Floor(($dpi * 225 + 50) / 100), @('Downloads', 'Documents'))
+    $d = ($out.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' '
+    $ok = $out.header225 * 2 -ge $out.row225 -and $out.header100b -eq $out.header100 -and $out.side100 -eq (& $s 220) -and $out.side100b -eq $out.side100 -and $out.text225 -le $out.room225
+    if ($ok) { @('PASS', $d) } else { @('FAIL', $d) }
+  } finally { Remove-Fresh; Remove-Item $dir, $file -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Run-Check 'groups-reload' {
+  # While change reloads of a grouped folder run, the chevron hook always finds group 0: dropping the old change watch
+  # answers other programs' sent messages, and it once did so while the list had no groups (#128).
+  if (-not ('RexSmoke.Hammer' -as [type])) {
+    Add-Type -Namespace RexSmoke -Name Hammer -MemberDefinition @'
+[DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+// Asks the hook nonstop for `ms` while a file in `dir` is rewritten every 120 ms: {asked, answered -1}.
+public static long[] Run(IntPtr list, int ms, string dir) {
+  var sw = System.Diagnostics.Stopwatch.StartNew(); long asked = 0, bad = 0, next = 0;
+  while (sw.ElapsedMilliseconds < ms) {
+    if (sw.ElapsedMilliseconds >= next) { next += 120; System.IO.File.WriteAllText(System.IO.Path.Combine(dir, "a1.txt"), "x" + next); }
+    if ((long)SendMessage(list, 0x8062, IntPtr.Zero, IntPtr.Zero) == -1) bad++;
+    asked++;
+  }
+  return new long[] { asked, bad };
+}
+'@
+  }
+  $dir = New-GroupDir 'rexplorer-smoke-groupsreload'
+  try {
+    Launch-Grouped $dir
+    $list = Get-List $script:main
+    $null = Wait-Until { (Get-Count $script:main) -eq 7 } 5000; Start-Sleep -Milliseconds 500
+    $r = [RexSmoke.Hammer]::Run($list, 3000, $dir)
+    $d = "asked=$($r[0]) answered-1=$($r[1])"
+    if ($r[0] -gt 0 -and $r[1] -eq 0) { @('PASS', $d) } else { @('FAIL', $d) }
+  } finally { Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Run-Check 'slow-icon' {
+  # Files whose icons take 2 s to look up (REXPLORER_SLOW_ICON_MS, a cold file's stand-in), one on the first screen and
+  # one below it, hold neither the folder nor the window (#129): the rows show within 1.5 s of the start, the window
+  # answers within 250 ms while scrolled to the second, and row 0's icon replaces its placeholder 2 s on.
+  $dir = Join-Path $env:TEMP "rexplorer-smoke-slowicon-$PID"
+  New-Item -ItemType Directory $dir -Force | Out-Null
+  $image = { param($row) $after = $null; $null = [P]::Call($list, 0x104B, 0, @(2, $row) + @(0) * 20, [ref]$after); $after[9] }
+  try {
+    # .ico files: their own picture is their icon, so the real one differs from the placeholder by type.
+    $bmp = New-Object System.Drawing.Bitmap 16, 16; $bmp.SetPixel(0, 0, [System.Drawing.Color]::Red)
+    foreach ($n in 'a-slow-icon.ico', 'm-slow-icon.ico') { $fs = [IO.File]::Create((Join-Path $dir $n)); [System.Drawing.Icon]::FromHandle($bmp.GetHicon()).Save($fs); $fs.Close() }
+    foreach ($k in 1..60) { Set-Content (Join-Path $dir ('b{0:D2}.txt' -f $k)) 'x' }
+    $env:REXPLORER_SLOW_ICON_MS = '2000'
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    if (-not (Launch-Fresh $dir)) { return @('FAIL', 'no main window within 5 s') }
+    $null = Wait-Until { (Get-Count $script:main) -eq 62 } 5000
+    $shown = $sw.ElapsedMilliseconds
+    $list = Get-List $script:main
+    $first = & $image 0
+    $null = [W]::PostMessage($list, 0x1013, [IntPtr]61, [IntPtr]::Zero)  # LVM_ENSUREVISIBLE, posted: a stall must not hold the script
+    $worst = 0; $rt = [Diagnostics.Stopwatch]::StartNew()
+    while ($rt.ElapsedMilliseconds -lt 1000) {
+      $t = [Diagnostics.Stopwatch]::StartNew(); $res = [IntPtr]::Zero
+      $null = [W]::SendMessageTimeout($script:main, 0, [IntPtr]::Zero, [IntPtr]::Zero, 0, 5000, [ref]$res)
+      $worst = [Math]::Max($worst, $t.ElapsedMilliseconds); Start-Sleep -Milliseconds 20
+    }
+    $null = Wait-Until { (& $image 0) -ne $first } 5000
+    $later = & $image 0; $arrived = $sw.ElapsedMilliseconds
+    $d = "shown=${shown}ms worst-roundtrip=${worst}ms row0=$first->$later at ${arrived}ms"
+    if ($shown -lt 1500 -and $worst -lt 250 -and $later -ne $first -and $arrived -ge 2000) { @('PASS', $d) } else { @('FAIL', $d) }
+  } finally { Remove-Item Env:REXPLORER_SLOW_ICON_MS -ErrorAction SilentlyContinue; Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 Run-Check 'view-menu-details' {
@@ -2793,6 +3062,57 @@ Run-Check 'send-to-zip' {
     $d = "'$zipName' picked; zip on disk=$made ($(@(Get-ChildItem -LiteralPath $dir | ForEach-Object Name) -join ', ')); selected [$($sel -join ', ')]; label edit open=$editing reading '$editText'"
     if ($made -and $editing -and $sel.Count -eq 1 -and $sel[0] -like '*.zip') { @('PASS', $d) } else { @('FAIL', $d) }
   } finally { Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Run-Check 'desktop-send-to-zip' {
+  # The same on Explorer's desktop with the --desktop helper (#119): its menu, opened as Shift+F10 opens it (the
+  # helper's own key-menu message) and picked by keys, leaves the new zip alone selected with its name being edited.
+  if (-not $UserState) { return @('SKIP', "writes a file and its zip to this account's Desktop: needs -UserState") }
+  if ([W]::FindWindow('RexDesktop', [NullString]::Value) -ne [IntPtr]::Zero) { return @('SKIP', 'a desktop helper already runs in this session') }
+  # A $null title would arrive as "" and match no window.
+  $tops = @([W]::FindWindow('Progman', [NullString]::Value)); $w = [IntPtr]::Zero
+  while (($w = [W]::FindWindowEx([IntPtr]::Zero, $w, 'WorkerW', [NullString]::Value)) -ne [IntPtr]::Zero) { $tops += $w }
+  $views = @($tops | ForEach-Object { [W]::FindWindowEx($_, [IntPtr]::Zero, 'SHELLDLL_DefView', [NullString]::Value) } | Where-Object { $_ -ne [IntPtr]::Zero })
+  $list = if ($views) { [W]::FindWindowEx($views[0], [IntPtr]::Zero, 'SysListView32', [NullString]::Value) } else { [IntPtr]::Zero }
+  if ($list -eq [IntPtr]::Zero) { return @('SKIP', 'no Explorer desktop in this session') }
+  $sendTo = (New-Object -ComObject Shell.Application).NameSpace([Environment]::GetFolderPath('SendTo'))
+  $zipName = @($sendTo.Items() | Where-Object { $_.Path -like '*.ZFSendToTarget' } | ForEach-Object Name)[0]
+  if (-not $zipName) { return @('SKIP', 'no Compressed (zipped) folder in the SendTo folder') }
+  # An extension no program claims: Explorer shows it even with extensions hidden, so the file and its zip differ.
+  $name = "rexplorer-smoke-zip-$PID"; $desk = [Environment]::GetFolderPath('Desktop')
+  $file = Join-Path $desk "$name.zqsmoke"; $zip = Join-Path $desk "$name.zip"
+  $script:fake = Join-Path $env:TEMP "rexplorer-smoke-appdata-$PID"; $sent = $false
+  try {
+    Set-Content -LiteralPath $file -Value 'x'; New-Profile $script:fake
+    $appdata = $env:APPDATA; try { $env:APPDATA = $script:fake; $script:cur = Start-App '--desktop' } finally { $env:APPDATA = $appdata }
+    if (-not (Wait-Until { ($script:helper = [W]::FindOfProcess([uint32]$script:cur.Id, 'RexDesktop')) -ne [IntPtr]::Zero } 5000)) { return @('FAIL', 'no helper window within 5 s') }
+    if (-not (Wait-Until { (Get-RowNames $list) -contains "$name.zqsmoke" } 8000)) { return @('FAIL', "the desktop does not list $name.zqsmoke") }
+    $row = [Array]::IndexOf((Get-RowNames $list), "$name.zqsmoke")
+    # To the list, row -1 means every row: never select, and never send, the account's whole Desktop.
+    if ($row -lt 0) { return @('FAIL', "the desktop stopped listing $name.zqsmoke") }
+    [W]::SetItemState($list, -1, 0, 3); [W]::SetItemState($list, $row, 3, 3)
+    $picked = Get-SelectedRows $list
+    if ($picked.Count -ne 1 -or (Get-RowNames $list)[$picked[0]] -ne "$name.zqsmoke") { return @('FAIL', 'the scratch file is not the only selected item') }
+    $null = [W]::PostMessage($script:helper, 0x8062, $list, [IntPtr]::Zero)
+    if (($script:menu = Wait-Menu 8000) -eq [IntPtr]::Zero) { return @('FAIL', 'no helper menu') }
+    $root = $script:menu; $e = @([W]::MenuEntries($root) | ForEach-Object { $_ -replace '^\*', '' }); $k = [Array]::IndexOf($e, 'Send to')
+    if ($k -lt 0) { Close-Menu; return @('SKIP', "no 'Send to' in [$($e -join ' | ')] (not English Windows)") }
+    for ($n = 0; $n -le 2 * $e.Count -and @([W]::MenuEntries($root))[$k] -notlike '[*]*'; $n++) { $null = [W]::PostMessage($root, 0x100, [IntPtr]0x28, [IntPtr]::Zero); Start-Sleep -Milliseconds 30 }
+    $null = [W]::PostMessage($root, 0x100, [IntPtr]0x27, [IntPtr]::Zero)
+    $null = Wait-Until { $script:menu = [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32768'); $script:menu -ne $root } 1500
+    if (-not (Menu-Pick $zipName)) { $script:menu = $root; Close-Menu; return @('FAIL', "Send to does not list '$zipName'") }
+    $sent = $true; $made = Wait-Until { Test-Path -LiteralPath $zip } 10000
+    $editing = Wait-Until { ($script:edit = [W]::SendMessage($list, 0x1018, [IntPtr]::Zero, [IntPtr]::Zero)) -ne [IntPtr]::Zero } 8000
+    $rows = Get-RowNames $list; $sel = @(Get-SelectedRows $list | ForEach-Object { $rows[$_] })
+    if ($editing) { $null = [W]::PostMessage($script:edit, 0x100, [IntPtr]0x1B, [IntPtr]::Zero) }
+    $d = "'$zipName' picked; zip on disk=$made; selected [$($sel -join ', ')]; label edit open=$editing"
+    if ($made -and $editing -and $sel.Count -eq 1 -and ($sel[0] -eq $name -or $sel[0] -eq "$name.zip")) { @('PASS', $d) } else { @('FAIL', $d) }
+  } finally {
+    Stop-App $script:cur; Remove-Item $script:fake -Recurse -Force -ErrorAction SilentlyContinue
+    # A zip Explorer is still writing would land on the Desktop after this: wait for it before removing both.
+    if ($sent) { $null = Wait-Until { Test-Path -LiteralPath $zip } 10000 }
+    Start-Sleep -Milliseconds 300; Remove-Item -LiteralPath $file, $zip -Force -ErrorAction SilentlyContinue
+  }
 }
 
 Run-Check 'search-options-narrow' {

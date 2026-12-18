@@ -240,7 +240,8 @@ pub(crate) unsafe fn layout(app: *mut App, top: i32, bottom: i32, w: i32) {
     let n = s.show_sidebar as i32 + tree.is_some() as i32;
     let mut left = gap;
     if n > 0 {
-        let tw = scale(s.tree_width, dpi).min(((right - min_list - n * gap) / n).max(0));
+        // The width holds names, so it follows the Windows text size too; a dragged width is stored at 100 % text.
+        let tw = scale(s.tree_width, theme::text_dpi(dpi)).min(((right - min_list - n * gap) / n).max(0));
         let mut x = 0;
         if s.show_sidebar {
             let _ = MoveWindow(a.sidebar, x, top, tw, h, true);
@@ -295,6 +296,8 @@ pub(crate) struct Place {
 pub(crate) struct SidebarRows {
     pub rows: Vec<Row>,
     pub places: Vec<Place>,
+    /// The icons' size in pixels, for the window's display scale (0: the system's small icon size).
+    icon_px: i32,
 }
 
 impl SidebarRows {
@@ -303,7 +306,8 @@ impl SidebarRows {
         if label.is_empty() || (dedupe && self.rows.iter().any(|r| r.target.eq_ignore_ascii_case(&target))) {
             return;
         }
-        self.rows.push(Row { section, label, target, icon: small_icon(pidl), pinned: kind == Kind::Pinned, plain: false });
+        let icon = small_icon(pidl, self.icon_px);
+        self.rows.push(Row { section, label, target, icon, pinned: kind == Kind::Pinned, plain: false });
         self.places.push(Place { kind, pidl: pidl.clone() });
     }
 
@@ -313,9 +317,11 @@ impl SidebarRows {
         if label.is_empty() || self.rows.iter().any(|r| r.target.eq_ignore_ascii_case(&target)) {
             return;
         }
-        use windows::Win32::UI::Shell::{SHGSI_ICON, SHGSI_SMALLICON, SHGetStockIconInfo, SHSTOCKICONINFO, SIID_FOLDER};
+        use windows::Win32::UI::Shell::{SHGSI_ICON, SHGSI_ICONLOCATION, SHGSI_SMALLICON, SHGetStockIconInfo, SHSTOCKICONINFO, SIID_FOLDER};
         let mut sii = SHSTOCKICONINFO { cbSize: size_of::<SHSTOCKICONINFO>() as u32, ..Default::default() };
-        let icon = unsafe { SHGetStockIconInfo(SIID_FOLDER, SHGSI_ICON | SHGSI_SMALLICON, &mut sii) }.ok().map(|_| sii.hIcon).filter(|h| !h.is_invalid());
+        let at = unsafe { SHGetStockIconInfo(SIID_FOLDER, SHGSI_ICONLOCATION, &mut sii) }.ok().and_then(|_| icon_at(&sii.szPath, sii.iIcon, self.icon_px));
+        let mut sii = SHSTOCKICONINFO { cbSize: size_of::<SHSTOCKICONINFO>() as u32, ..Default::default() };
+        let icon = at.or_else(|| unsafe { SHGetStockIconInfo(SIID_FOLDER, SHGSI_ICON | SHGSI_SMALLICON, &mut sii) }.ok().map(|_| sii.hIcon).filter(|h| !h.is_invalid()));
         self.rows.push(Row { section: tr("side.favorites"), label: label.clone(), target, icon, pinned: false, plain: true });
         self.places.push(Place { kind: Kind::Bookmark(label), pidl: root.clone() });
     }
@@ -470,7 +476,7 @@ pub(crate) unsafe fn sidebar_changed(app: *mut App) {
 
 #[allow(clippy::boxed_local)] // the Box is the posted message payload
 pub(crate) unsafe fn on_sidebar_rows(app: *mut App, rows: Box<SidebarRows>) {
-    let SidebarRows { rows, places } = *rows;
+    let SidebarRows { rows, places, .. } = *rows;
     (*app).panes.sidebar_places = places;
     sidebar::set_rows((*app).sidebar, rows);
     let a = &*app;
@@ -615,11 +621,32 @@ unsafe fn quick_access_verb(app: *mut App, target: &str, verb: &str) {
     });
 }
 
-fn small_icon(pidl: &Pidl) -> Option<HICON> {
+/// The item's icon as a `px`-pixel square. The system's small icon keeps the size of the display scale the process
+/// started at; scaled to another scale it shows other artwork than a fresh start (#33), so the icon is extracted at `px`.
+fn small_icon(pidl: &Pidl, px: i32) -> Option<HICON> {
+    use windows::Win32::UI::Shell::SHGFI_ICONLOCATION;
     let mut fi = SHFILEINFOW::default();
+    let size = size_of::<SHFILEINFOW>() as u32;
+    let p = PCWSTR(pidl.as_ptr() as *const u16);
+    unsafe { SHGetFileInfoW(p, FILE_FLAGS_AND_ATTRIBUTES(0), Some(&mut fi), size, SHGFI_PIDL | SHGFI_ICONLOCATION) };
+    if let Some(h) = icon_at(&fi.szDisplayName, fi.iIcon, px) {
+        return Some(h);
+    }
     let flags = SHGFI_PIDL | SHGFI_ICON | SHGFI_SMALLICON;
     unsafe { SHGetFileInfoW(PCWSTR(pidl.as_ptr() as *const u16), FILE_FLAGS_AND_ATTRIBUTES(0), Some(&mut fi), size_of::<SHFILEINFOW>() as u32, flags) };
     (!fi.hIcon.is_invalid()).then_some(fi.hIcon)
+}
+
+/// Icon `index` of icon file `file` (a NUL-terminated path) at `px` pixels; None for no file (an icon the shell draws
+/// itself) or no size.
+fn icon_at(file: &[u16], index: i32, px: i32) -> Option<HICON> {
+    use windows::Win32::UI::Shell::SHDefExtractIconW;
+    if px <= 0 || file.first().is_none_or(|&c| c == 0) {
+        return None;
+    }
+    let mut h = HICON::default();
+    let ok = unsafe { SHDefExtractIconW(PCWSTR(file.as_ptr()), index, 0, Some(&mut h), None, px as u32) }.is_ok();
+    (ok && !h.is_invalid()).then_some(h)
 }
 
 pub(crate) fn known_folder(id: &GUID) -> Option<String> {
@@ -661,7 +688,8 @@ pub(crate) fn frequent_folders() -> Vec<String> {
 }
 
 fn sidebar_rows(bookmarks: &[(String, String)], hwnd: isize) -> SidebarRows {
-    let mut b = SidebarRows::default();
+    let dpi = unsafe { GetDpiForWindow(HWND(hwnd as *mut c_void)) };
+    let mut b = SidebarRows { icon_px: scale(16, dpi), ..Default::default() };
     if let Ok(home) = ShellFolder::parse(settings::HOME_START) {
         b.add("", home.name.clone(), home.parsing_name.clone(), &home.pidl, Kind::Place, false);
     }
@@ -799,7 +827,8 @@ pub(crate) unsafe fn on_mouse_move(app: *mut App, lparam: LPARAM) {
     match split {
         Split::Tree => {
             let n = a.session.show_sidebar as i32 + (a.session.show_tree && a.panes.tree.is_some()) as i32;
-            a.session.tree_width = clamp_width(pane_width_at(x, n, scale(SPLIT, dpi as u32)) * 96 / dpi);
+            let w = pane_width_at(x, n, scale(SPLIT, dpi as u32));
+            a.session.tree_width = clamp_width(w * 96 / theme::text_dpi(dpi as u32) as i32);
         }
         Split::Preview => a.session.preview_width = clamp_width((rc.right - x) * 96 / dpi),
     }
@@ -1117,7 +1146,7 @@ mod tests {
         while bookmark_places(&marks[..1], 0)[0].is_none() && t.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(20));
         }
-        let SidebarRows { rows, places } = sidebar_rows(&marks, 0);
+        let SidebarRows { rows, places, .. } = sidebar_rows(&marks, 0);
         let kinds: Vec<&Kind> = places.iter().map(|p| &p.kind).collect();
         let names: Vec<(&str, &str)> = rows.iter().map(|r| (r.section, r.target.as_str())).collect();
         assert_eq!(rows.len(), kinds.len());
