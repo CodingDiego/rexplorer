@@ -13,8 +13,8 @@ every release on GitHub's hosted images before it publishes: Windows Server 2025
 Windows 10 22H2 itself is not among the hosted images and has not been run. The numbers below come from Windows 11
 only.
 
-Every release is listed in [CHANGELOG.md](CHANGELOG.md). The newest is 1.0.0 (2026-11-14), the first
-stable release of the 1.x line. If you still use 0.2.0, update: it can rename the wrong file (fixed since
+Every release is listed in [CHANGELOG.md](CHANGELOG.md). The newest is 1.1.0 (2026-12-18); 1.0.0
+(2026-11-14) was the first stable release of the 1.x line. If you still use 0.2.0, update: it can rename the wrong file (fixed since
 1.0.0-rc.1, see the changelog). Dependency upkeep and translations are described in
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -714,26 +714,28 @@ through WM_APP+0x54.
 ### Known gaps
 
 **[docs/EXPLORER-PARITY.md](docs/EXPLORER-PARITY.md) is the full checklist against Windows Explorer**: every
-behaviour marked WORKS, BROKEN, UNVERIFIED, PARTIAL or MISSING. On 2026-11-14: 123 rows, 109
-proven on the exe (2026-11-11 to 2026-11-14, most with a real keyboard and mouse, some by window messages; each note
-says how), 3 more on a scratch install base, 5 UNVERIFIED and 6 PARTIAL. Dragging into Edge and VS Code was proven on 2026-11-12
+behaviour marked WORKS, BROKEN, UNVERIFIED, PARTIAL or MISSING. On 2026-12-16: 168 rows, 148
+proven on the exe (2026-11-11 to 2026-12-18, most with a real keyboard and mouse, some by window messages; each note
+says how), 3 more on a scratch install base, 6 UNVERIFIED and 11 PARTIAL. Dragging into Edge and VS Code was proven on 2026-11-12
 and into WhatsApp on 2026-11-14 ([#75](https://github.com/CodingDiego/rexplorer/issues/75)). High contrast, the light / dark
 live switch and FTP browsing (not copying or uploading from rexplorer's window) were proven on 2026-11-13. PARTIAL: Text size and per-monitor DPI (fixed after the live
 test found Folder options off the screen at 225 % and list icons that kept their size after a scale change; the
 fixes are proven by tests, not seen again under the real Windows settings), screen readers (the data is there;
 nobody has listened), MTP phones, OneDrive placeholders and the desktop icons view (`--desktop-icons` shows the
-desktop and follows it; its menu, rename, delete and drops were never run). Still UNVERIFIED (built, not
-proven on the exe): icon overlays on OneDrive files, Run as administrator and the elevation dialogs, Empty Recycle
-Bin, and the default folder handler on a real install of this build. Narrator and NVDA were never tried.
+desktop and follows it; its menu, rename, delete and drops were never run), and five built since 1.0.0: the reopen
+after a restart for an update (not run through a real update), Continue in the "You don't currently have
+permission" question and a share's sign-in box, Restore all items on a real Recycle Bin, the sidebar's touch
+panning, and the address bar's and search box's drop-down (it stays light in a dark theme, its rows overlap at
+225 %, and it is not mirrored right to left). Still UNVERIFIED (built, not proven on the exe): icon overlays on
+OneDrive files, Run as administrator and the elevation dialogs, Empty Recycle Bin, the shell's own entries such as
+Extract All, Eject and Map network drive, and the default folder handler on a real install of this build. Narrator
+and NVDA were never tried.
 
-Open in 1.0.0:
+Open in 1.1.0:
 
 - Ctrl+Z after a cancelled folder copy leaves the partial folder: undo never deletes what it cannot prove it made.
 - Tearing out a Home tab once landed in the other rexplorer window instead of a new one (1 of 2 tries). A release
   on that window's invisible resize border counted as inside it, which is fixed; the tear was not run again by hand.
-- Run for this release on one Windows 11 PC: the local smoke script (the hosted checks and the real-input ones),
-  the budgets, the FTP check and the full test suite three times; the fuzz targets and the one-hour soak ran on
-  GitHub's runner and passed.
 - Only a person can check: MTP devices and OneDrive, Windows settings such as Text size, contrast themes and display
   scale (including how the address bar trims long names), Narrator or NVDA,
   Windows 10, and Libraries in an icon view before their

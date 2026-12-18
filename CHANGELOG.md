@@ -6,6 +6,10 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 
 ## Unreleased
 
+## 1.1.0 - 2026-12-18
+
+Changes since 1.0.0. `docs/EXPLORER-PARITY.md` says which behaviours were proven on the exe and how.
+
 - Screen readers now hear where an item stands ("3 of 12") for tabs, address crumbs, toolbar buttons, sidebar rows,
   Home tiles, pills and recent files, and command palette results.
 - In the command palette each result is its own item for a screen reader, and moving with the arrow keys reads the
@@ -140,6 +144,29 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
   forgotten) and Reset Folders (everything remembered and both defaults are forgotten). Both ask first.
 - The status bar ends with two buttons, Details and Large icons, the active view marked; not on Home. More starts with
   Undo, Select all, Select none, Invert selection and Properties.
+
+**Known gaps.** The full checklist is `docs/EXPLORER-PARITY.md`: 168 behaviours, 148 proven on the exe (WORKS) and 3
+more on a scratch install base, 6 built but not proven (UNVERIFIED), 11 PARTIAL.
+- Ctrl+Z after a cancelled folder copy leaves the partial folder (undo never deletes what it cannot prove it made).
+- Undo does not restore a file overwritten by Replace, does not undo a merged folder, and gives no undo for New,
+  rename or shortcuts on a share that reports no file ids.
+- A drag out to another program once went undelivered (1 of 4 tries), and a torn-out Home tab once landed in the
+  other rexplorer window instead of a new one (1 of 2); neither was reproduced. A drag that does nothing leaves a
+  line in `rexplorer.log`.
+- With rexplorer as the file manager, Win+E through the desktop helper was proven on a test profile, not yet on a
+  registered install.
+- `ftp://` is for browsing: copying to or from an FTP folder in rexplorer's window was not proven.
+- The desktop icons view (`--desktop-icons`, opt-in) shows the desktop and follows it; its menu, rename, delete and
+  drops were never run. Run as administrator and Empty Recycle Bin were never invoked in testing.
+- New in this release and not fully proven: the reopen after a restart for an update was not run through a real
+  update; Continue in the "You don't currently have permission" question and a share's sign-in box need a person;
+  Restore all items was not run on a real Recycle Bin; the sidebar's touch panning was not run on a touch screen.
+- The address bar's and the search box's drop-down stays light in a dark theme, its rows overlap at a 225 % text
+  size, and it is not mirrored right to left (1.0.0 is the same).
+- Not yet tried by a person: Narrator or NVDA, Windows 10, MTP phones, OneDrive, a move between two monitors of
+  different scale, an install on a clean machine, and an upgrade from one release to the next. ARM64 hardware ran
+  only the smoke test's hosted checks, on a GitHub runner.
+- The exe is not code-signed, so SmartScreen may warn (#59). The winget submission is pending (#63).
 
 ## 1.0.0 - 2026-11-14
 

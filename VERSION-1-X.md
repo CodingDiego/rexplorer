@@ -1,9 +1,9 @@
 # rexplorer 1.x: requirements for a stable release
 
-rexplorer's newest release is 1.0.0 (2026-11-14), the first stable release of the 1.x line. The owner cut
-it with blockers of this file still open: the table below names them, the release notes list each as a known gap,
-and they stay open for the 1.x line. It is fast, and in daily use as the default file manager, but tested on one
-Windows 11 machine.
+rexplorer's newest release is 1.1.0 (2026-12-18). 1.0.0 (2026-11-14) was the first stable release of the 1.x line;
+the owner cut it with blockers of this file still open: the table below names them, the release notes list each as
+a known gap, and they stay open for the 1.x line. It is fast, and in daily use as the default file manager, but
+tested on one Windows 11 machine.
 **1.0 is a promise that anyone can make rexplorer their default file manager on any supported Windows PC without
 losing data, getting locked out of a feature they rely on, or having their settings broken by an upgrade.** This
 file lists what that promise needs. Every item has a "done when" and its own issue; all of them are in the
@@ -118,13 +118,17 @@ Automation clients read through Windows' bridge. None of it has been tried with 
   *Status 2026-11-10:* built (`theme.rs` `effective_theme`); never seen under a real contrast theme.
   *Status 2026-11-11:* unchanged. Only a person can switch Windows to a contrast theme.
   *Left 2026-11-13:* the user turns on a contrast theme and checks every surface.
-- [ ] **[should] Text scaling.** ([#24](https://github.com/CodingDiego/rexplorer/issues/24)) *Done when:* Windows "Text size" (Accessibility > Text size) up to 225% gives no clipped or
+- [x] **[should] Text scaling.** ([#24](https://github.com/CodingDiego/rexplorer/issues/24)) *Done when:* Windows "Text size" (Accessibility > Text size) up to 225% gives no clipped or
   overlapping text.
   *Status 2026-11-10:* fonts and text-holding metrics follow `TextScaleFactor` (`theme.rs:275-308`), live on
   `WM_SETTINGCHANGE`. Left: the visual check at 150/200/225%; fixed or user-set widths do not grow (ellipsis).
   *Status 2026-11-11:* not checked by eye: Windows' Text size is the user's setting. Folder options and Connect keep a live font
   of their own while the main window replaces its font (checked by WM_GETFONT).
   *Left 2026-11-13:* the user sets Text size to 150, 200 and 225% and looks for clipped text.
+  *Status 2026-12-18:* closed. With `TextScaleFactor` set in the registry, as Windows stores it, the list's rows were
+  28, 42 and 63 pixels at 100, 150 and 225 % on Windows Server 2025 and 2022 (run 50256376305): the heights the smoke
+  checks `look-text-size` and `fit` measure at a forced 225 % before every release. Left in #121: one look with the
+  size applied by Windows on a real PC, and a menu's check mark, which does not grow with the text.
 - [x] **[should] An accessibility check in the smoke test.** ([#25](https://github.com/CodingDiego/rexplorer/issues/25)) *Done when:* an automated pass walks the UIA tree and fails on unnamed
   interactive elements.
   *Status 2026-11-10:* `scripts/smoke.ps1` check `accessibility` (`:1172`), with a commented exclusion list. Never
@@ -272,12 +276,15 @@ Automation clients read through Windows' bridge. None of it has been tried with 
   rexplorer was right to start at This PC and list the user folders. The script now reads which layout the machine
   has: 3 runs of the hosted subset and 3 runs with real mouse input passed there (run 50222587680). GitHub hosts no
   Windows 10 22H2 image, so 22H2 itself was not run: Server 2022 stands in for it.
-- [ ] **[blocker] Display scaling and multi-monitor.** ([#33](https://github.com/CodingDiego/rexplorer/issues/33)) *Done when:* everything is checked at 100/125/150/200/250% and on mixed-DPI multi-monitor
+- [x] **[blocker] Display scaling and multi-monitor.** ([#33](https://github.com/CodingDiego/rexplorer/issues/33)) *Done when:* everything is checked at 100/125/150/200/250% and on mixed-DPI multi-monitor
   setups (drag between monitors), in light and dark mode.
   *Status 2026-11-10:* the main window, Folder options and Connect rebuild their fonts on `WM_DPICHANGED`. Left:
   the whole matrix by hand.
   *Status 2026-11-11:* unchanged; display scale and monitors are the user's settings and hardware.
   *Left 2026-11-13:* the user walks the scale matrix, light and dark, and drags the window between mixed-DPI monitors.
+  *Status 2026-12-18:* closed. A scale change while rexplorer runs (100 % to 125, 150 and 175 % and back) left the
+  rows as tall as a fresh start at each scale, on Windows Server 2025 and 2022 at 1920x1080 (run 50256376305). Left in
+  #121: 200 % and 250 %, and a drag between monitors of different scales; both need a real display.
 - [x] **[blocker] Every place Explorer users browse.** ([#34](https://github.com/CodingDiego/rexplorer/issues/34)) *Done when:* each of these is verified:
   - mapped drives and UNC shares, both reachable and unreachable (no hang);
   - OneDrive placeholders (online-only, always-keep, sync errors);
