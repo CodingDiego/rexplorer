@@ -209,6 +209,7 @@ fn main_app_message(message: u32) -> Option<&'static str> {
         (crate::panes::WM_QUICK_ACCESS_DONE, "WM_QUICK_ACCESS_DONE"),
         (crate::views::WM_ICONS_EXPORTED, "WM_ICONS_EXPORTED"),
         (crate::WM_UPDATE_FOUND, "WM_UPDATE_FOUND"),
+        (crate::WM_UPDATE_DONE, "WM_UPDATE_DONE"),
         (crate::source::WM_ARCHIVE_PASSWORD, "WM_ARCHIVE_PASSWORD"),
         (crate::WM_CRUMB_ITEMS, "WM_CRUMB_ITEMS"),
         (crate::nav::WM_TAB_RETURN, "WM_TAB_RETURN"),

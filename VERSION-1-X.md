@@ -731,6 +731,10 @@ The whole project was reviewed on 2026-10-10 and every finding was fixed. These 
   1 MiB cap. Never run against the network.
   *Status 2026-11-11:* live: off makes no request; on makes one real request; a newer version shows the status bar notice and
   the More entry.
+  *Status 2026-12-18:* Update now (#111): in the installed copy a click asks (No by default), then downloads the
+  release's `SHA256SUMS.txt` and bare exe, checks SHA-256 and PE architecture, and runs `--install --quiet` from a
+  folder inside the install folder. Tested end to end without the network (`crates/app/tests/update_now.rs`); never
+  run against a real release.
 - [x] **[should] Full changelog.** ([#67](https://github.com/CodingDiego/rexplorer/issues/67)) *Done when:* `CHANGELOG.md` keeps every release's notes, not only the latest in
   `.github/release-notes.md`.
 

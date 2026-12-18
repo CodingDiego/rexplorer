@@ -60,7 +60,9 @@ got it. To run it, click **More info**, then **Run anyway**.
 
 ### 3. Install it as a program
 
-In rexplorer, choose **More > Install rexplorer...**. A question lists what will change. Choose **Yes**.
+In rexplorer, choose **More > Install rexplorer...**. A question lists what will change. Choose **Yes**. Below it,
+**Look for new versions** is unchecked: check it if rexplorer should ask GitHub once a day whether a newer version is
+out (you can change this later in Folder options).
 
 Install copies the program to `%LOCALAPPDATA%\Programs\rexplorer\rexplorer.exe`. It adds rexplorer to the Start menu
 and to Settings > Apps, where you can uninstall it. It does **not** change which program opens folders. Windows
@@ -74,10 +76,12 @@ every change this install made. **Keep changes** keeps them, and you can still u
 
 You can also install with the script `install.ps1` from the extracted folder (see [Run a script](#run-a-script)). It
 runs the same install, then asks whether to copy your Windows Explorer settings into rexplorer. Press Enter for
-yes, or type `n` for no.
+yes, or type `n` for no. Before the install it asks whether rexplorer should look for new versions: type `y` for yes;
+Enter means no.
 
 To update to a newer version, install the new `rexplorer.exe` the same way. Windows that are already open keep
-working until you close them.
+working until you close them. If you turned on the check for new versions, the status bar says when one is out: click
+the notice and answer **Yes** to download and install it, then restart rexplorer.
 
 ### Copy your Windows Explorer settings
 
@@ -525,7 +529,7 @@ and one `[profile <name>]` section per profile.
 | `search_system` | true or false | `true` | Searches of folders that are not indexed include system folders. |
 | `search_archives` | true or false | `false` | Those searches also look inside ZIP, CAB and similar files. |
 | `search_contents` | true or false | `false` | Outside the Windows Search index, plain words also match file contents (text files, read from disk: slow). `content:` does this whatever the setting. |
-| `check_updates` | true or false | `false` | Opt-in. At most once a day, one HTTPS request to GitHub asks for the latest release. A newer one shows a notice. Nothing is downloaded or run. |
+| `check_updates` | true or false | `false` | Opt-in (also asked, unchecked, by a new `--install`). At most once a day, one HTTPS request to GitHub asks for the latest release. A newer one shows a notice; in the installed copy a click on it asks, then downloads that release's exe, checks it against the release's own `SHA256SUMS.txt` and installs it (restart rexplorer to use it). That check catches a damaged download, not a bad release: the file is not code-signed. Nothing is downloaded before you answer Yes. |
 | `bookmark.<label>` | path | none | A bookmark: shown under Favorites, in the palette and in More > Quick access. |
 
 `[keys]` is described in [Change a key](#change-a-key).
@@ -607,6 +611,8 @@ rexplorer [options] [folder...]
   --install           copy rexplorer to %LOCALAPPDATA%\Programs as a normal program (Start menu, Settings > Apps); Explorer still opens folders
   --uninstall         give folders back to Explorer, then undo --install
   --quiet             with --install, --uninstall, --register or --unregister: no dialogs, a failure rolls back; the exit code is the result (0 done, 1 failed)
+  --check-updates     with --install: look for new versions once a day (answers its question with yes)
+  --no-check-updates  with --install: do not look for new versions (answers its question with no)
   --import-explorer   copy Windows Explorer's settings into the active profile (backs up settings.ini)
   --overwrite         with --import-explorer: also replace values you changed in rexplorer
   --recover           restore the previous session after a crash

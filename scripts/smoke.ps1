@@ -66,6 +66,22 @@ public static class W {
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
   [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr h);
+  [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int i);
+  // Which of `dlg`'s push buttons is styled BS_DEFPUSHBUTTON, Enter's button: "1 of 2 (&Yes)"; "none of 2" when none
+  // is. By place: a task dialog's buttons have no control id and read in the Windows display language.
+  public static string DefaultButton(IntPtr dlg) {
+    int n = 0; string d = null;
+    EnumChildWindows(dlg, (h, l) => {
+      var c = new StringBuilder(16); GetClassName(h, c, 16);
+      int type = GetWindowLong(h, -16) & 0xF;
+      // BS_PUSHBUTTON 0, BS_DEFPUSHBUTTON 1; a check box that is a window of its own does not count.
+      if (c.ToString() != "Button" || type > 1) return true;
+      n++;
+      if (d == null && type == 1) { var s = new StringBuilder(64); GetWindowText(h, s, 64); d = n + " of {0} (" + s + ")"; }
+      return true;
+    }, IntPtr.Zero);
+    return d == null ? "none of " + n : string.Format(d, n);
+  }
   [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern int GetApplicationRestartSettings(IntPtr p, StringBuilder cmd, ref uint size, out uint flags);
   // The direct child of `parent` with window class `cls` that answers SendMessage(msg, w) with >= 0.
   public static IntPtr ChildAnswering(IntPtr parent, string cls, uint msg, int w) {
@@ -1524,6 +1540,41 @@ Run-Check 'handoff' {
   } finally { Stop-App $second; Stop-App $script:cur; Start-Sleep -Milliseconds 200; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
+# Native UIA through Windows' MSAA proxy, read in a child powershell with a time limit: once a process has used the
+# managed System.Windows.Automation client (views-tip does), its native UIA calls see rexplorer's custom controls as
+# bare panes too. One object per child of window $h: Type (ControlType), Pos, Size, Sel, Toggle (ToggleState), Name.
+$UiaKids = @'
+$ProgressPreference = 'SilentlyContinue'
+Add-Type @"
+using System; using System.Runtime.InteropServices;
+[ComImport, Guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IUia { void A1(); void A2(); void A3(); IUiaEl ElementFromHandle(IntPtr h); void A5(); void A6(); void A7(); void A8(); void A9(); void A10(); void A11(); void A12(); void A13(); IUiaWalk RawViewWalker(); }
+[ComImport, Guid("d22108aa-8ac5-49a5-837b-37bbb3d7591e"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IUiaEl { void B1(); void B2(); void B3(); void B4(); void B5(); void B6(); void B7(); [return: MarshalAs(UnmanagedType.Struct)] object GetCurrentPropertyValue(int id); }
+[ComImport, Guid("4042c624-389c-4afc-a630-9df854a541fc"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IUiaWalk { void C1(); IUiaEl First(IUiaEl e); void C3(); IUiaEl Next(IUiaEl e); }
+public static class UiaKids {
+  static string P(IUiaEl e, int id) { try { object v = e.GetCurrentPropertyValue(id); return v == null ? "" : v.ToString(); } catch { return "?"; } }
+  public static void Read(IntPtr h) {
+    var u = (IUia)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("ff48dba4-60ef-4201-aa87-54103eef594e")));
+    IUiaWalk w = u.RawViewWalker(); IUiaEl k = null;
+    try { k = w.First(u.ElementFromHandle(h)); } catch {}
+    // ControlType 30003, PositionInSet 30152, SizeOfSet 30153, SelectionItem.IsSelected 30079, Toggle.ToggleState 30086, Name 30005.
+    while (k != null) { Console.WriteLine(P(k, 30003) + "|" + P(k, 30152) + "|" + P(k, 30153) + "|" + P(k, 30079) + "|" + P(k, 30086) + "|" + P(k, 30005).Replace("\n", " ")); try { k = w.Next(k); } catch { k = null; } }
+  }
+}
+"@
+'@
+function Get-UiaKids($h) {
+  $code = $UiaKids + "`n[UiaKids]::Read([IntPtr]$([long]$h))"
+  # With a time limit: a UI Automation call that hangs fails the check instead of the run.
+  $si = New-Object Diagnostics.ProcessStartInfo 'powershell', ('-NoProfile -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code)))
+  $si.UseShellExecute = $false; $si.RedirectStandardOutput = $true; $si.CreateNoWindow = $true
+  $p = [Diagnostics.Process]::Start($si); $out = $p.StandardOutput.ReadToEndAsync()
+  if (-not $p.WaitForExit(30000)) { try { $p.Kill() } catch {}; throw 'no UI Automation answer within 30 s' }
+  @($out.Result -split "`r?`n" | Where-Object { $_ -match '^\d+\|' } | ForEach-Object {
+    $f = $_ -split '\|', 6; [pscustomobject]@{ Type = [int]$f[0]; Pos = [int]$f[1]; Size = [int]$f[2]; Sel = $f[3] -eq 'True'; Toggle = $f[4]; Name = $f[5] } })
+}
 # WM_GETTEXT (ANSI: [W]::SendMessage binds SendMessageA), since GetWindowText reads nothing from another
 # process's controls. [NullString]: a $null title would reach FindWindowEx as "" and match only untitled statics.
 function Box-Text($dlg) {
@@ -1540,13 +1591,37 @@ function Box-Text($dlg) {
 
 # Runs the exe with `$arg`, which ends in a message box: returns @(exit code, box text) once the box is closed.
 # `$confirm`: a question box comes first, whose text must match it; it is answered Yes. `$exe`: another copy to run.
-function Run-WithBox($arg, $confirm, $exe = $Exe) {
+# The install question is a task dialog, whose text is not in Static controls: read through UI Automation, it must
+# match `$confirm`, have one "Look for new versions" box, unchecked, and Yes (the first of its two buttons) as Enter's
+# button; then it is answered Yes (TDM_CLICK_BUTTON), the box ticked first (TDM_CLICK_VERIFICATION) when -Tick.
+# `$script:question` says what it read.
+function Run-WithBox($arg, $confirm, $exe = $Exe, [switch]$Tick) {
   $script:cur = Start-Process -FilePath $exe -ArgumentList $arg -PassThru; $null = $script:cur.Handle
   $script:dlg = [IntPtr]::Zero
   $asked = [IntPtr]::Zero
   if ($confirm) {
     Wait-Until { $script:dlg = [W]::FindOfProcess([uint32]$script:cur.Id, '#32770'); $script:dlg -ne [IntPtr]::Zero } 5000 | Out-Null
     if ($script:dlg -eq [IntPtr]::Zero) { return @(-1, 'no question box within 5 s') }
+    if (Wait-Until { [W]::FindWindowEx($script:dlg, [IntPtr]::Zero, 'DirectUIHWND', [NullString]::Value) -ne [IntPtr]::Zero } 1000) {
+      $asked = $script:dlg
+      $ui = [W]::FindWindowEx($script:dlg, [IntPtr]::Zero, 'DirectUIHWND', [NullString]::Value)
+      # UIA ControlType ids: Text 50020, CheckBox 50002. ToggleState 0 is Off.
+      $script:kids = @()
+      $null = Wait-Until { $script:kids = @(Get-UiaKids $ui); @($script:kids | Where-Object Type -eq 50020).Count -gt 0 } 3000
+      $text = @($script:kids | Where-Object Type -eq 50020 | ForEach-Object Name) -join ' '
+      $box = @($script:kids | Where-Object Type -eq 50002)
+      $def = [W]::DefaultButton($script:dlg)
+      $script:question = "text matches '$confirm'=$($text -match $confirm); check boxes=$($box.Count) state=$(@($box | ForEach-Object Toggle) -join ',') ('$(@($box | ForEach-Object Name) -join ',')'); Enter's button: $def"
+      if ($text -notmatch $confirm -or $box.Count -ne 1 -or $box[0].Toggle -ne '0' -or $def -notmatch '^1 of 2 ') {
+        $null = [W]::PostMessage($script:dlg, 0x466, [IntPtr]7, [IntPtr]::Zero)  # TDM_CLICK_BUTTON IDNO
+        return @(-3, "install question: $script:question; its text: $text")
+      }
+      if ($Tick) { $null = [W]::PostMessage($script:dlg, 0x471, [IntPtr]1, [IntPtr]::Zero) }
+      $null = [W]::PostMessage($script:dlg, 0x466, [IntPtr]6, [IntPtr]::Zero)
+      $confirm = $null
+    }
+  }
+  if ($confirm) {
     # The box can be found before its text is set.
     Wait-Until { (Box-Text $script:dlg) -match $confirm } 2000 | Out-Null
     $q = Box-Text $script:dlg
@@ -1774,8 +1849,15 @@ Run-Check 'install-scratch' {
   Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue
   New-Item -ItemType Directory -Path $env:REXPLORER_PROGRAMS_DIR, $env:REXPLORER_STARTUP_DIR -Force | Out-Null
   try {
-    # The standalone install: the program, its Start menu shortcut and Apps and Features entry, no association.
-    $r = Run-WithBox '--install' 'the running copy is replaced'
+    # The standalone install: the program, its Start menu shortcut and Apps and Features entry, no association. Its
+    # question's "Look for new versions" box, ticked, turns the check on in the profile.
+    $ini = Join-Path $env:APPDATA 'rexplorer\settings.ini'
+    $was = (Test-Path $ini) -and (Get-Content -Raw $ini) -match '(?m)^check_updates=true'
+    $script:question = ''
+    $r = Run-WithBox '--install' 'the running copy is replaced' -Tick
+    # Nothing installed: the steps below have no copy to run.
+    if ($r[0] -ne 0) { return @('FAIL', "install exit=$($r[0]): $($r[1])") }
+    $asked = -not $was -and (Get-Content -Raw $ini) -match '(?m)^check_updates=true'
     $early = @($keys | Where-Object { Test-Path -LiteralPath "$hk\$_" })
     $u0 = (Get-ItemProperty -LiteralPath $arp -ErrorAction SilentlyContinue).UninstallString
     $files = (Test-Path (Join-Path $dir 'rexplorer.exe')) -and (Test-Path (Join-Path $dir 'install.txt')) -and (Test-Path $startLnk)
@@ -1787,10 +1869,12 @@ Run-Check 'install-scratch' {
     $u = Run-WithBox '--uninstall' 'Uninstall rexplorer'
     $left = @(@($hk, $dir, $startLnk, $deskLnk) | Where-Object { Test-Path -LiteralPath $_ })
     if (-not $TestRootExisted -and (Test-Path 'HKCU:\Software\rexplorer-test')) { $left += 'HKCU:\Software\rexplorer-test' }
-    $d = "install exit=$($r[0]) exe+install.txt+Start shortcut=$files desktop shortcut=$desk0 association keys after install=[$($early -join ', ')] UninstallString=$u0; register exit=$($g[0]) missing keys=[$($missing -join ', ')] desktop shortcut=$desk; uninstall exit=$($u[0]) left=[$($left -join ', ')]"
-    if ($r[0] -eq 0 -and $files -and -not $desk0 -and $early.Count -eq 0 -and $u0 -like '*--uninstall --quiet' -and $g[0] -eq 0 -and $missing.Count -eq 0 -and $desk -and $u[0] -eq 0 -and $left.Count -eq 0) { @('PASS', "install: exe + Start shortcut + Apps entry only; --register: 6 keys + desktop shortcut; all gone after --uninstall; $d") }
+    $d = "install exit=$($r[0]) question: [$script:question] exe+install.txt+Start shortcut=$files check_updates turned on by its question=$asked desktop shortcut=$desk0 association keys after install=[$($early -join ', ')] UninstallString=$u0; register exit=$($g[0]) missing keys=[$($missing -join ', ')] desktop shortcut=$desk; uninstall exit=$($u[0]) left=[$($left -join ', ')]"
+    if ($r[0] -eq 0 -and $files -and $asked -and -not $desk0 -and $early.Count -eq 0 -and $u0 -like '*--uninstall --quiet' -and $g[0] -eq 0 -and $missing.Count -eq 0 -and $desk -and $u[0] -eq 0 -and $left.Count -eq 0) { @('PASS', "install: exe + Start shortcut + Apps entry only; --register: 6 keys + desktop shortcut; all gone after --uninstall; $d") }
     else { @('FAIL', "$d; install box: $($r[1]); register box: $($g[1]); uninstall box: $($u[1])") }
   } finally {
+    # The ticked box turned the check on in the shared scratch profile: off again, so no later launch asks GitHub.
+    if ($ini -and (Test-Path $ini)) { [IO.File]::WriteAllText($ini, ((Get-Content -Raw $ini) -replace '(?m)^check_updates=true', 'check_updates=false')) }
     Remove-Item -LiteralPath $hk -Recurse -Force -ErrorAction SilentlyContinue
     if (-not $TestRootExisted) { Remove-Item 'HKCU:\Software\rexplorer-test' -Recurse -Force -ErrorAction SilentlyContinue }
     Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue
@@ -1813,7 +1897,11 @@ Run-Check 'install-scripts' {
   $backups = Join-Path $env:LOCALAPPDATA 'rexplorer\backup'
   $before = @(Get-ChildItem $backups -Filter '*.reg' -ErrorAction SilentlyContinue).Count
   try {
-    $m = & $run 'master-install.ps1' @('-Exe', "`"$Exe`"", '-NoImport')
+    # -NoCheckUpdates reaches the exe through install.ps1: check_updates=false in the profile, whatever it was.
+    $ini = Join-Path $env:APPDATA 'rexplorer\settings.ini'
+    if (Test-Path $ini) { [IO.File]::WriteAllText($ini, ((Get-Content -Raw $ini) -replace '(?m)^check_updates=false', 'check_updates=true')) }
+    $m = & $run 'master-install.ps1' @('-Exe', "`"$Exe`"", '-NoImport', '-NoCheckUpdates')
+    $off = (Test-Path $ini) -and (Get-Content -Raw $ini) -match '(?m)^check_updates=false'
     $keys = @('Classes\Folder\shell\open\command', 'Classes\Directory\shell\open\command', 'Classes\Drive\shell\open\command') | Where-Object { (Get-ItemProperty -LiteralPath "$hk\$_" -ErrorAction SilentlyContinue).'(default)' -like "*$dir*" }
     $made = (Test-Path (Join-Path $dir 'rexplorer.exe')) -and (Test-Path $startLnk) -and (Test-Path $deskLnk) -and (Test-Path "$hk\Microsoft\Windows\CurrentVersion\Uninstall\rexplorer")
     $bak = @(Get-ChildItem $backups -Filter '*.reg' -ErrorAction SilentlyContinue).Count -gt $before
@@ -1822,9 +1910,11 @@ Run-Check 'install-scripts' {
     $base = Get-Item -LiteralPath $hk -ErrorAction SilentlyContinue
     $left = @(@($dir, $startLnk, $deskLnk) | Where-Object { Test-Path -LiteralPath $_ })
     if ($base -and ($base.SubKeyCount -or $base.ValueCount)) { $left += "$hk (not empty)" }
-    $d = "master-install exit=$m (exe, both shortcuts, Apps entry=$made; $(@($keys).Count)/3 folder keys; .reg backup=$bak); restore-explorer -RemoveProgram exit=$r left=[$($left -join ', ')]"
-    if ($m -eq 0 -and $made -and @($keys).Count -eq 3 -and $bak -and $r -eq 0 -and $left.Count -eq 0) { @('PASS', $d) } else { @('FAIL', $d) }
+    $d = "master-install exit=$m (exe, both shortcuts, Apps entry=$made; $(@($keys).Count)/3 folder keys; .reg backup=$bak; check_updates=false=$off); restore-explorer -RemoveProgram exit=$r left=[$($left -join ', ')]"
+    if ($m -eq 0 -and $made -and @($keys).Count -eq 3 -and $bak -and $off -and $r -eq 0 -and $left.Count -eq 0) { @('PASS', $d) } else { @('FAIL', $d) }
   } finally {
+    # A failed install leaves the check on: no later smoke check may ask GitHub for a version.
+    if ($ini -and (Test-Path $ini)) { [IO.File]::WriteAllText($ini, ((Get-Content -Raw $ini) -replace '(?m)^check_updates=true', 'check_updates=false')) }
     Remove-Item -LiteralPath $hk -Recurse -Force -ErrorAction SilentlyContinue
     if (-not $TestRootExisted) { Remove-Item 'HKCU:\Software\rexplorer-test' -Recurse -Force -ErrorAction SilentlyContinue }
     Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue
@@ -2173,41 +2263,7 @@ Run-Check 'accessibility' {
 
 # What a UI Automation client such as Narrator reads (#21): "2 of 18" (PositionInSet, SizeOfSet) on the sidebar's rows
 # and Home's items, a Home tile's second line in its name, and the command palette's rows as a list whose highlighted
-# row is selected after Down. Native UIA through Windows' MSAA proxy, read in a child powershell: once a process has
-# used the managed System.Windows.Automation client (views-tip does), its native UIA calls see these controls as bare
-# panes too. Prints "type|pos|size|selected|name" per child of window $h.
-$UiaKids = @'
-$ProgressPreference = 'SilentlyContinue'
-Add-Type @"
-using System; using System.Runtime.InteropServices;
-[ComImport, Guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-public interface IUia { void A1(); void A2(); void A3(); IUiaEl ElementFromHandle(IntPtr h); void A5(); void A6(); void A7(); void A8(); void A9(); void A10(); void A11(); void A12(); void A13(); IUiaWalk RawViewWalker(); }
-[ComImport, Guid("d22108aa-8ac5-49a5-837b-37bbb3d7591e"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-public interface IUiaEl { void B1(); void B2(); void B3(); void B4(); void B5(); void B6(); void B7(); [return: MarshalAs(UnmanagedType.Struct)] object GetCurrentPropertyValue(int id); }
-[ComImport, Guid("4042c624-389c-4afc-a630-9df854a541fc"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-public interface IUiaWalk { void C1(); IUiaEl First(IUiaEl e); void C3(); IUiaEl Next(IUiaEl e); }
-public static class UiaKids {
-  static string P(IUiaEl e, int id) { try { object v = e.GetCurrentPropertyValue(id); return v == null ? "" : v.ToString(); } catch { return "?"; } }
-  public static void Read(IntPtr h) {
-    var u = (IUia)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("ff48dba4-60ef-4201-aa87-54103eef594e")));
-    IUiaWalk w = u.RawViewWalker(); IUiaEl k = null;
-    try { k = w.First(u.ElementFromHandle(h)); } catch {}
-    // ControlType 30003, PositionInSet 30152, SizeOfSet 30153, SelectionItem.IsSelected 30079, Name 30005.
-    while (k != null) { Console.WriteLine(P(k, 30003) + "|" + P(k, 30152) + "|" + P(k, 30153) + "|" + P(k, 30079) + "|" + P(k, 30005)); try { k = w.Next(k); } catch { k = null; } }
-  }
-}
-"@
-'@
-function Get-UiaKids($h) {
-  $code = $UiaKids + "`n[UiaKids]::Read([IntPtr]$([long]$h))"
-  # With a time limit: a UI Automation call that hangs fails the check instead of the run.
-  $si = New-Object Diagnostics.ProcessStartInfo 'powershell', ('-NoProfile -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code)))
-  $si.UseShellExecute = $false; $si.RedirectStandardOutput = $true; $si.CreateNoWindow = $true
-  $p = [Diagnostics.Process]::Start($si); $out = $p.StandardOutput.ReadToEndAsync()
-  if (-not $p.WaitForExit(30000)) { try { $p.Kill() } catch {}; throw 'no UI Automation answer within 30 s' }
-  @($out.Result -split "`r?`n" | Where-Object { $_ } | ForEach-Object {
-    $f = $_ -split '\|', 5; [pscustomobject]@{ Type = [int]$f[0]; Pos = [int]$f[1]; Size = [int]$f[2]; Sel = $f[3] -eq 'True'; Name = $f[4] } })
-}
+# row is selected after Down, through Get-UiaKids.
 Run-Check 'accessibility-uia' {
   try {
     if (-not (Launch-Fresh $HomeStart)) { return @('FAIL', 'no main window within 5 s') }

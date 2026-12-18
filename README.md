@@ -173,7 +173,7 @@ cloud-sync roots.
 This PC or the profile's own), single or double click to open with the underline choice (`underline_titles`), Home's
 Privacy switches (`show_recent`, `show_frequent`) and a Clear button for the Ctrl+P recent folders list (rexplorer's own
 `recent.txt`; Windows' Recent folder is never touched), and **Check GitHub daily for a new version**
-(`check_updates`, off by default; see "Update check" below). View: hidden files, hide extensions (folder lists and search results alike; ZIP and CAB files count as files, and a
+(`check_updates`, off by default, also asked by `--install`; see "Update check" below). View: hidden files, hide extensions (folder lists and search results alike; ZIP and CAB files count as files, and a
 rename keeps the hidden extension), status bar
 (`show_status`), shell preview handlers in the preview pane (`preview_handlers`), check boxes to select items
 (`item_checkboxes`), hiding protected operating system files (`show_protected`), icons instead of thumbnails
@@ -317,6 +317,8 @@ rexplorer [options] [folder...]
   --install           copy rexplorer to %LOCALAPPDATA%\Programs as a normal program (Start menu, Settings > Apps); Explorer still opens folders
   --uninstall         give folders back to Explorer, then undo --install
   --quiet             with --install, --uninstall, --register, --unregister or --import-explorer: no dialogs, a failure rolls back; the exit code is the result (0 done, 1 failed)
+  --check-updates     with --install: look for new versions once a day (answers its question with yes)
+  --no-check-updates  with --install: do not look for new versions (answers its question with no)
   --import-explorer   copy Windows Explorer's settings into the active profile (backs up settings.ini)
   --overwrite         with --import-explorer: also replace values you changed in rexplorer
   --recover           restore the previous session after a crash
@@ -349,11 +351,14 @@ rexplorer answers for `explorer.exe`.
 From 1.0 these options keep their meaning until 2.0: `--select` and `/select,`, `--profile`, `--new-tab` and `-t`,
 `--search`, `--register`, `--unregister`, `--install`, `--uninstall`, `--import-explorer`, `--overwrite`,
 `--recover`, `--elevated`, `-h` and `--help`, and the Explorer argument forms above. `--new-window`,
-`--desktop-icons`, `--desktop` and `--quiet` are not frozen: they may change in any release.
+`--desktop-icons`, `--desktop`, `--quiet`, `--check-updates` and `--no-check-updates` are not frozen: they may change
+in any release.
 
 `--quiet` is for scripted installs (the winget package and the scripts below): with `--install` or `--register` it
 skips the question, rolls back a failure without asking and shows no summary; with `--uninstall` or `--unregister`
 it skips the question and shows no summary. Exit codes: 0 done, 1 failed, and 2 when you answer No to the interactive question.
+With `--install`, `--check-updates` or `--no-check-updates` answers the update question below and stores the answer;
+`--quiet` alone leaves `check_updates` as it is.
 
 Hand-off to a running window: the second launch sends its arguments as `key=value` lines whose first line is
 `v=1` (`cli::PROTOCOL`). A running window answers 1 when it takes them and 0 when the version differs; the new
@@ -382,8 +387,12 @@ means. `icons\<name>\` has no version: its PNG file layout is the format.
 ### Install
 
 Releases ship two zips, `rexplorer-<version>-x64.zip` and `rexplorer-<version>-arm64.zip` (arm64 is cross-compiled;
-the release job smoke-tests it on a Windows 11 arm64 runner before publishing). `SHA256SUMS.txt` lists both zips and both exes, the exes with their folder
-(`rexplorer-<version>-x64/rexplorer.exe`); check a download with `Get-FileHash <file>` against it. A winget package
+the release job smoke-tests it on a Windows 11 arm64 runner before publishing). Releases after 1.0.1 also ship the two
+exes on their own, `rexplorer-<version>-x64.exe` and `rexplorer-<version>-arm64.exe` (the same bytes as in the zips),
+for the update notice's Update now. `SHA256SUMS.txt` lists the zips and the exes, the zipped exes with their folder
+(`rexplorer-<version>-x64/rexplorer.exe`); check a download with `Get-FileHash <file>` against it. The build
+provenance of each of these files is attested (`gh attestation verify <file> --repo CodingDiego/rexplorer`); none is
+code-signed. A winget package
 (`CodingDiego.rexplorer`) is drafted under `manifests\` but not published yet.
 
 Installing and making rexplorer the default file manager are two separate steps. Three scripts in `scripts\`
@@ -403,7 +412,9 @@ powershell -ExecutionPolicy Bypass -File scripts\master-install.ps1
 
 `install.ps1` builds `target\release\rexplorer.exe` if missing, runs `rexplorer.exe --install` (which asks first and
 offers Roll back if it fails), then asks whether to import your Windows Explorer settings (Y/n, default Y;
-`-ImportExplorer` answers yes and `-NoImport` no, without asking) and ends with where rexplorer is installed, how to
+`-ImportExplorer` answers yes and `-NoImport` no, without asking). Before a new install (not over an installed copy) it
+asks whether rexplorer should look for new versions (y/N, default N; `-CheckUpdates` and `-NoCheckUpdates` answer
+without asking) and passes the answer to the exe. It ends with where rexplorer is installed, how to
 start it, make it the default and uninstall. `-Exe <path>` installs another build; `-Uninstall` reverts. All three
 take `-Quiet` (no question at all, no dialog from the exe; no import unless `-ImportExplorer`), `-WhatIf` (shows what
 would run, changes nothing), and the test overrides `-InstallDir`, `-RegBase`, `-ProgramsDir` and `-StartupDir`.
@@ -452,7 +463,9 @@ InstallLocation, DisplayIcon, UninstallString `"<dir>\rexplorer.exe" --uninstall
 It writes no folder, drive, App Paths or other association key and adds no Startup helper: Windows Explorer still
 opens folders, and rexplorer is a program you start yourself. Everything it created is listed in
 `%LOCALAPPDATA%\Programs\rexplorer\install.txt`. Running it again updates the copy (a running copy is renamed to
-`rexplorer.old`, deleted at the next start). It asks first and exits with code 2 if you answer No. If it fails
+`rexplorer.old`, deleted at the next start). It asks first and exits with code 2 if you answer No; a new install's
+question also has a **Look for new versions** box, unchecked, which stores `check_updates` in the profile rexplorer
+starts with (an update over an installed copy does not show it and leaves the setting as it is). If it fails
 partway, a dialog offers **Roll back**, which restores every value (of any registry type), key and file it had
 changed to what was there before, or **Keep changes**, which you can still undo with `--uninstall`.
 
@@ -606,14 +619,40 @@ start. The newest 10 dumps are kept, each with its `.txt`; older ones go at star
 crash the recovered window offers to open that folder; to report a crash, attach the `.txt` and the `.dmp` to an
 issue or a private security advisory on GitHub (see `SECURITY.md`, "Sending a crash report").
 
-Update check (`check_updates=true` in the profile, or Folder options > General): at most one HTTPS GET a day, at
-start or when the box is turned on, to `api.github.com/repos/CodingDiego/rexplorer/releases/latest`. It sends only
-`User-Agent: rexplorer/<version>` (no cookies, credentials or ids), follows no redirect and reads at most 1 MiB.
-WinHTTP uses the system's automatic proxy settings, so on a network with proxy auto-discovery Windows may look one
-up. The answer is cached in `update-check.txt` (its time is the last check, its text the version found; delete it to
-check at the next start). A newer version shows "rexplorer X is out" on the right of the status bar and an entry in
-More; both open the release page in the browser. Nothing is downloaded or run, every failure is silent and waits a
-day too, and a window left open for days checks again only at its next start.
+Update check (`check_updates=true` in the profile: Folder options > General, the question a new `--install` asks, or
+`--check-updates`; off by default; turned off, it makes no further request, though a notice already on screen stays
+until rexplorer restarts): at most one HTTPS GET
+a day, at start or when the box is turned on, to `api.github.com/repos/CodingDiego/rexplorer/releases/latest`. It
+sends only `User-Agent: rexplorer/<version>` (no cookies, credentials or ids), follows no redirect, reads at most
+1 MiB and takes only the release's version (digits and dots) from the answer. WinHTTP uses the system's automatic
+proxy settings, so on a network with proxy auto-discovery Windows may look one up. The answer is cached in
+`update-check.txt` (its time is the last check, its text the version found; delete it to check at the next start).
+Every failure is silent and waits a day too, and a window left open for days checks again only at its next start.
+
+A newer version shows on the right of the status bar and as an entry in More. In the installed copy
+(`%LOCALAPPDATA%\Programs\rexplorer`) it reads "rexplorer X is out: click to install it"; nothing is downloaded until
+that click. The click first asks, No by default: the download is checked against the release's own `SHA256SUMS.txt`,
+which catches a damaged download and not a bad release, and the file is not code-signed. No leaves the notice as it
+was. If the installed copy is already X or newer (updated another way since the check), the click says it is
+installed instead of downloading. An elevated window (`--elevated`) keeps the release page notice. Yes makes two
+HTTPS GETs, same User-Agent, no cookies or credentials, to
+`github.com/CodingDiego/rexplorer/releases/download/vX/` (the path built from the version's numbers): `SHA256SUMS.txt`
+(at most 64 KiB) and this build's `rexplorer-X-x64.exe` or `rexplorer-X-arm64.exe` (at most 64 MiB). GitHub
+redirects both to its download host; the redirect is followed over HTTPS only, and a longer file is a failure, not a
+cut. The exe must be listed exactly once in `SHA256SUMS.txt` (strictly read: a malformed line or a file listed twice
+refuses the whole list), its SHA-256 (Windows' BCrypt) must match in full, and it must be an exe for this PC's
+architecture. Each GET ends as a failure after 10 minutes, however slowly the bytes come. Then the exe is written to a
+new folder `rexplorer-update-<pid>-<n>` inside the install folder (only this user can write there, unlike a shared
+temp folder), held open against changes and hashed again, and run from that folder, its working directory too, as
+`rexplorer.exe --install --quiet`, which replaces the installed copy as `--install` does (on a failure it tries to
+roll back; the `check_updates` setting stays). The folder is deleted afterwards (one left by a rexplorer closed
+mid-update goes at the next start) and the notice says "rexplorer X is installed: restart rexplorer to use it";
+nothing restarts by itself. On a failure it names the reason and a click opens the release page. A failed download
+or check runs nothing; after "the installer reported an error or did not finish" (no end within 5 minutes; it may
+still finish) what it changed is not known, and the release page has the files to install by hand. A release without the bare exe (1.0.1 and earlier) opens the release
+page, as does the notice of a copy run from anywhere else. The files are not code-signed: the check ties the exe to
+the release's own `SHA256SUMS.txt`, both from GitHub over HTTPS, so whoever can publish a release can publish what it
+installs (the build provenance attestation is not checked by the app).
 
 The exe carries a manifest (`crates/app/app.manifest` and the Common Controls 6 dependency, `crates/app/build.rs`):
 icon views and the themed controls need Common Controls 6, it declares Windows 10 and 11, and it is `longPathAware`,
@@ -654,12 +693,13 @@ is moved back whatever happens), handoff (with one instance running, a second la
 script's process creation to the new tab's title: under 300 ms, 36-78 ms measured), install-scratch (`--install`,
 `--register` by the installed copy, then `--uninstall`, with the undocumented `REXPLORER_INSTALL_DIR` /
 `REXPLORER_REG_BASE` overrides pointing at a scratch folder and `HKCU\Software\rexplorer-test\<pid>`: both questions
-are checked and answered Yes; after the install only the copy, install.txt, the Start menu shortcut and the Apps
+are answered Yes, the install's (a task dialog, not read) with its Look for new versions box ticked, which must leave
+`check_updates=true` in the scratch profile; the register question's text is checked; after the install only the copy, install.txt, the Start menu shortcut and the Apps
 entry exist (no association key), after `--register` the five command keys, App Paths and the desktop helper's
 Startup shortcut appear, then all of it is gone, the scratch key included; the real keys, App Paths, Start menu and
-Startup folder are never written), install-scripts (`master-install.ps1 -Quiet` then `restore-explorer.ps1
--RemoveProgram -Quiet` on the same scratch places: the install, both shortcuts, the folder keys and a `.reg` backup
-appear, then nothing of them is left) and explorer-args (`/select,<file>` selects it; `/e,<dir>`, `<dir>\`,
+Startup folder are never written), install-scripts (`master-install.ps1 -Quiet -NoCheckUpdates` then
+`restore-explorer.ps1 -RemoveProgram -Quiet` on the same scratch places: the install, both shortcuts, the folder keys,
+a `.reg` backup and `check_updates=false` in the scratch profile appear, then nothing of them is left) and explorer-args (`/select,<file>` selects it; `/e,<dir>`, `<dir>\`,
 `/zzz /e,<dir>` and `/idlist,:0:0,<dir>` open it; no Explorer window). `-Only <regex>` runs the matching checks. The whole run uses a scratch `APPDATA` and
 `LOCALAPPDATA`, so the user's settings, window placement and open rexplorer window are never touched;
 `REXPLORER_INSTALL_DIR`, `REXPLORER_REG_BASE`, `REXPLORER_PROGRAMS_DIR` and `REXPLORER_STARTUP_DIR` point at

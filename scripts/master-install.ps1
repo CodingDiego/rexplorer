@@ -6,12 +6,13 @@
 #   - rexplorer --unregister, or More > Give folders back to Windows Explorer (rexplorer keeps working as a program);
 #   - restore-explorer.ps1 (next to this script), which needs no working rexplorer.exe;
 #   - reg import <backup>.reg, which puts those keys back exactly as they were.
-# -Exe, -ImportExplorer, -NoImport, -Quiet, -InstallDir, -RegBase, -ProgramsDir and -StartupDir are passed to
-# install.ps1 (the last four are test overrides). -WhatIf shows what would run and changes nothing.
+# -Exe, -ImportExplorer, -NoImport, -CheckUpdates, -NoCheckUpdates, -Quiet, -InstallDir, -RegBase, -ProgramsDir and
+# -StartupDir are passed to install.ps1 (the last four are test overrides). -WhatIf shows what would run and changes
+# nothing.
 # Exit codes: 0 done, 1 failed (a failed take-over is rolled back; the program stays installed), 2 cancelled.
 [CmdletBinding(SupportsShouldProcess = $true)]
 param([string]$Exe, [string]$InstallDir, [string]$RegBase, [string]$ProgramsDir, [string]$StartupDir,
-  [switch]$ImportExplorer, [switch]$NoImport, [switch]$Quiet)
+  [switch]$ImportExplorer, [switch]$NoImport, [switch]$CheckUpdates, [switch]$NoCheckUpdates, [switch]$Quiet)
 $ErrorActionPreference = 'Stop'
 
 # The keys `rexplorer --register` writes, relative to HKCU\<RegBase>: the take-over half of $KnownKeys in
@@ -39,7 +40,7 @@ try {
   # 1. The program (install.ps1 shares this window and returns its exit code).
   $pass = @{ InstallDir = $InstallDir; RegBase = $RegBase }
   foreach ($n in 'Exe', 'ProgramsDir', 'StartupDir') { if ($PSBoundParameters[$n]) { $pass[$n] = $PSBoundParameters[$n] } }
-  foreach ($n in 'ImportExplorer', 'NoImport', 'Quiet') { if ($PSBoundParameters[$n]) { $pass[$n] = $true } }
+  foreach ($n in 'ImportExplorer', 'NoImport', 'CheckUpdates', 'NoCheckUpdates', 'Quiet') { if ($PSBoundParameters[$n]) { $pass[$n] = $true } }
   if ($WhatIfPreference) { $pass['WhatIf'] = $true }
   & (Join-Path $PSScriptRoot 'install.ps1') @pass
   if ($LASTEXITCODE) { Write-Host "The install did not finish (exit code $LASTEXITCODE); Windows Explorer was not replaced."; exit $LASTEXITCODE }

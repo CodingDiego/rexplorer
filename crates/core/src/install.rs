@@ -87,6 +87,16 @@ pub fn is_installed(dir: &Path) -> bool {
     dir.join(RECORD).is_file()
 }
 
+/// This process runs the copy `install` put in `dir`: the one "Update now" replaces.
+pub fn runs_installed(dir: &Path) -> bool {
+    is_installed(dir) && std::env::current_exe().is_ok_and(|e| same_file(&e, &dir.join(EXE)))
+}
+
+/// The version the Apps and Features entry under `reg_base` names: the installed copy's, whoever installed it.
+pub fn installed_version(reg_base: &str) -> Option<String> {
+    register::read_sz(&HSTRING::from(arp(reg_base)), windows::core::w!("DisplayVersion"))
+}
+
 /// The exe `--register` points folders, App Paths and the Startup shortcut at: the copy installed in `dir`, never
 /// the exe it runs from (run from a folder other accounts can write to, one of them could swap the exe that then
 /// runs as this user at every sign-in). Err, with the message to show, when `dir` holds no install.
@@ -672,6 +682,8 @@ fn uninstall_in(dir: &Path, reg_base: &str, links: Option<&(PathBuf, PathBuf)>) 
             }
         }
     }
+    // An update folder left by a rexplorer killed mid-update would keep the install folder.
+    remove_update_dirs_in(dir);
     remove_dirs(&rec, dir);
     summary.push(trf("inst.un.removed", &[("path", &exe.display())]));
     Ok(summary.join("\n"))
@@ -693,12 +705,32 @@ fn remove_old_in(dir: &Path) {
     let _ = std::fs::remove_file(dir.join(OLD));
 }
 
-/// Deletes copies moved aside by `install` (next to the exe) and `uninstall` (in %TEMP%). Touches the disk:
-/// call on a worker thread.
+/// Update now's folders in `dir` (`rexplorer-update-<pid>-<hex>`) whose rexplorer is gone: closed or crashed mid-update.
+fn remove_update_dirs_in(dir: &Path) {
+    let digits = |t: &str, hex: bool| !t.is_empty() && t.bytes().all(|b| if hex { b.is_ascii_hexdigit() } else { b.is_ascii_digit() });
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let pid = name
+            .strip_prefix(crate::update::UPDATE_DIR)
+            .and_then(|r| r.split_once('-'))
+            .filter(|(p, t)| digits(p, false) && digits(t, true))
+            .and_then(|(p, _)| p.parse::<u32>().ok());
+        if let Some(pid) = pid
+            && e.file_type().is_ok_and(|t| t.is_dir())
+            && !process_alive(pid)
+        {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// Deletes copies moved aside by `install` (next to the exe) and `uninstall` (in %TEMP%), and Update now's folders
+/// left in the install folder. Touches the disk: call on a worker thread.
 pub fn cleanup_old() {
     if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
         remove_old_in(&dir);
     }
+    remove_update_dirs_in(&default_dir());
     // Same name as archive_view::extract_dir(): one subfolder per archive version. A day old is past any app that
     // still has one of its files open (another instance, or a scratch profile, may be using the recent ones).
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 3600);
@@ -781,6 +813,54 @@ mod tests {
         fn drop(&mut self) {
             self.clean();
         }
+    }
+
+    #[test]
+    fn update_folders_of_a_gone_rexplorer_are_swept_and_no_others() {
+        let s = Scratch::new("sweep");
+        std::fs::create_dir_all(&s.dir).unwrap();
+        // No process has this pid: Windows hands out multiples of 4.
+        let gone = 4_294_967_291u32;
+        let me = std::process::id();
+        let kept = [
+            format!("rexplorer-update-{me}-1a2b"),
+            format!("rexplorer-update-+{gone}-1a2b"),
+            format!("rexplorer-update-{gone}-"),
+            format!("rexplorer-update-{gone}-xyz"),
+            format!("rexplorer-update-{gone}"),
+            format!("rexplorer-show-{gone}"),
+        ];
+        for n in kept.iter().chain([&format!("rexplorer-update-{gone}-1a2b")]) {
+            std::fs::create_dir(s.dir.join(n)).unwrap();
+        }
+        std::fs::write(s.dir.join(format!("rexplorer-update-{gone}-1a2b")).join("rexplorer.exe"), "x").unwrap();
+        let file = format!("rexplorer-update-{gone}-1a2c");
+        std::fs::write(s.dir.join(&file), "a file, not a folder").unwrap();
+        remove_update_dirs_in(&s.dir);
+        let mut want: Vec<String> = kept.into_iter().chain([file]).collect();
+        want.sort();
+        assert_eq!(files(&s.dir), want);
+    }
+
+    #[test]
+    fn uninstall_removes_an_update_folder_left_behind() {
+        let s = Scratch::new("leftover");
+        install(&s.dir, &s.base).unwrap();
+        let left = s.dir.join("rexplorer-update-4294967291-1a2b");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::write(left.join("rexplorer.exe"), "x").unwrap();
+        uninstall_in(&s.dir, &s.base, None).unwrap();
+        assert!(!s.dir.exists(), "{:?}", files(&s.dir));
+    }
+
+    #[test]
+    fn the_installed_version_is_the_apps_entrys() {
+        let s = Scratch::new("version");
+        assert_eq!(installed_version(&s.base), None);
+        install(&s.dir, &s.base).unwrap();
+        assert_eq!(installed_version(&s.base).as_deref(), Some(env!("CARGO_PKG_VERSION")));
+        register::set_sz(&HSTRING::from(arp(&s.base)), w!("DisplayVersion"), "1.2.3").unwrap();
+        assert_eq!(installed_version(&s.base).as_deref(), Some("1.2.3"));
     }
 
     #[test]

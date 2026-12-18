@@ -8,6 +8,10 @@
 # After an install it offers to import your current Windows Explorer settings (rexplorer --import-explorer, which
 # only reads them): -ImportExplorer says yes, -NoImport says no, neither asks (default yes); with -Quiet it never asks
 # (no import unless -ImportExplorer) and the exe shows no dialog.
+# A new install (no install.txt yet) also asks whether rexplorer should look for new versions, default no:
+# -CheckUpdates says yes, -NoCheckUpdates says no (both is an error), and either is passed to the exe (--check-updates /
+# --no-check-updates), which stores it in the profile. With -Quiet, or over an installed copy, it never asks and,
+# without either switch, the setting stays as it is.
 # -Exe <path> defaults to rexplorer.exe next to this script (a release zip), else target\release\rexplorer.exe, built
 # with cargo build --release when missing. In a release zip (LICENSE next to this script) a missing exe is an error.
 # -InstallDir / -RegBase / -ProgramsDir / -StartupDir carry REXPLORER_INSTALL_DIR / REXPLORER_REG_BASE /
@@ -15,12 +19,13 @@
 # Exit codes: 0 done, 1 failed, 2 cancelled (nothing changed).
 [CmdletBinding(SupportsShouldProcess = $true)]
 param([string]$Exe, [switch]$Uninstall, [string]$InstallDir, [string]$RegBase, [string]$ProgramsDir, [string]$StartupDir,
-  [switch]$ImportExplorer, [switch]$NoImport, [switch]$Quiet)
+  [switch]$ImportExplorer, [switch]$NoImport, [switch]$CheckUpdates, [switch]$NoCheckUpdates, [switch]$Quiet)
 $ErrorActionPreference = 'Stop'
 
 $flag = if ($Uninstall) { '--uninstall' } else { '--install' }
 $code = 0
 try {
+  if ($CheckUpdates -and $NoCheckUpdates) { throw '-CheckUpdates and -NoCheckUpdates contradict each other: pass one of them, or neither to be asked.' }
   if (-not $InstallDir) { $InstallDir = $env:REXPLORER_INSTALL_DIR }
   if (-not $RegBase) { $RegBase = $env:REXPLORER_REG_BASE }
 
@@ -51,7 +56,13 @@ try {
   if ($RegBase) { $env:REXPLORER_REG_BASE = $RegBase }
   if ($ProgramsDir) { $env:REXPLORER_PROGRAMS_DIR = $ProgramsDir }
   if ($StartupDir) { $env:REXPLORER_STARTUP_DIR = $StartupDir }
-  $exeArgs = @($flag) + @(if ($Quiet) { '--quiet' })
+  # Asked here, so the exe does not ask it again; the default is no.
+  $updates = if ($Uninstall) { $null } elseif ($CheckUpdates) { '--check-updates' } elseif ($NoCheckUpdates) { '--no-check-updates' }
+  if (-not $Uninstall -and -not $updates -and -not $Quiet -and -not $WhatIfPreference -and -not (Test-Path -LiteralPath (Join-Path $dir 'install.txt'))) {
+    $answer = Read-Host 'Let rexplorer look for new versions (one request to GitHub a day; Folder options can change this)? [y/N]'
+    $updates = if ($answer -match '^\s*y') { '--check-updates' } else { '--no-check-updates' }
+  }
+  $exeArgs = @($flag) + @(if ($Quiet) { '--quiet' }) + @(if ($updates) { $updates })
   if (-not $PSCmdlet.ShouldProcess("$dir (registry base HKCU\$(if ($RegBase) { $RegBase } else { 'Software' }))", "rexplorer $($exeArgs -join ' ')")) { exit 0 }
   # The exe asks first (install only, unless --quiet), shows its own result box (unless --quiet) and exits 0, 2 when
   # cancelled, or 1 on failure.

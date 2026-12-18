@@ -31,6 +31,8 @@ pub struct Args {
     pub import_explorer: bool,
     /// With `--import-explorer`: also replace values the profile already changed.
     pub overwrite: bool,
+    /// With `--install`: `--check-updates` / `--no-check-updates`, the answer to its update question.
+    pub check_updates: Option<bool>,
     /// Keep an elevated token (drive-wide indexed search) instead of restarting under the desktop shell's.
     pub elevated: bool,
     /// Run the desktop context-menu helper (install starts it at sign-in).
@@ -219,6 +221,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> std::result::Result<Arg
             "--quiet" => out.quiet = true,
             "--import-explorer" => out.import_explorer = true,
             "--overwrite" => out.overwrite = true,
+            "--check-updates" => out.check_updates = Some(true),
+            "--no-check-updates" => out.check_updates = Some(false),
             "--elevated" => out.elevated = true,
             "--desktop" => out.desktop = true,
             "--desktop-icons" => out.desktop_icons = true,
@@ -242,7 +246,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> std::result::Result<Arg
 }
 
 /// Option column and the key of its description, in usage order. Only the description is translated.
-const OPTS: [(&str, &str); 18] = [
+const OPTS: [(&str, &str); 20] = [
     ("--select <path>", "cli.opt.select"),
     ("--profile <name>", "cli.opt.profile"),
     ("--new-tab, -t", "cli.opt.new_tab"),
@@ -252,6 +256,8 @@ const OPTS: [(&str, &str); 18] = [
     ("--install", "cli.opt.install"),
     ("--uninstall", "cli.opt.uninstall"),
     ("--quiet", "cli.opt.quiet"),
+    ("--check-updates", "cli.opt.check_updates"),
+    ("--no-check-updates", "cli.opt.no_check_updates"),
     ("--import-explorer", "cli.opt.import_explorer"),
     ("--overwrite", "cli.opt.overwrite"),
     ("--recover", "cli.opt.recover"),
@@ -624,6 +630,8 @@ mod tests {
             (vec!["--install", "--quiet"], Args { install: true, quiet: true, ..d() }),
             (vec!["--import-explorer"], Args { import_explorer: true, ..d() }),
             (vec!["--overwrite"], Args { overwrite: true, ..d() }),
+            (vec!["--check-updates"], Args { check_updates: Some(true), ..d() }),
+            (vec!["--no-check-updates"], Args { check_updates: Some(false), ..d() }),
             (vec!["--recover"], Args { recover: true, ..d() }),
             (vec!["--elevated"], Args { elevated: true, ..d() }),
             (vec!["--desktop"], Args { desktop: true, ..d() }),
@@ -673,7 +681,7 @@ mod tests {
     fn usage_mentions_every_option() {
         let u = usage();
         assert!(u.starts_with("rexplorer [options] [folder...]\n"));
-        for o in ["--select", "/select,", "--profile", "--new-tab", "-t", "--register", "--unregister", "--install", "--uninstall", "--quiet", "--import-explorer", "--overwrite", "--recover", "--elevated", "--desktop", "--desktop-icons", "--new-window", "--search", "-h", "--help"] {
+        for o in ["--select", "/select,", "--profile", "--new-tab", "-t", "--register", "--unregister", "--install", "--uninstall", "--quiet", "--import-explorer", "--overwrite", "--check-updates", "--no-check-updates", "--recover", "--elevated", "--desktop", "--desktop-icons", "--new-window", "--search", "-h", "--help"] {
             assert!(u.contains(o), "{o}");
         }
     }
@@ -732,6 +740,11 @@ mod tests {
         assert!(["--install", "--uninstall", "--register", "--unregister", "--import-explorer"].iter().all(|f| quiet.contains(f)), "{quiet}");
         let a = p(&["--register", "--quiet"]).unwrap();
         assert!(a.register && a.quiet && !a.install);
+        for opt in ["--check-updates ", "--no-check-updates"] {
+            assert!(line(opt).contains("--install"), "{u}");
+        }
+        let a = p(&["--install", "--quiet", "--no-check-updates"]).unwrap();
+        assert!(a.install && a.quiet && a.check_updates == Some(false));
     }
 
     #[test]

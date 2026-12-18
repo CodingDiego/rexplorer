@@ -83,9 +83,31 @@ const WM_ENUM_DONE: u32 = WM_APP + 1;
 const WM_SHELL_CHANGE: u32 = WM_APP + 2;
 /// The folder a tab shows was removed or renamed (`ChangeWatch::watch_gone`).
 const WM_SHELL_GONE: u32 = WM_APP + 18;
-/// The update check found a newer release: its version waits in UPDATE_FOUND.
+/// The update check found a newer release: its version, and whether this is the installed copy, wait in UPDATE_FOUND.
 const WM_UPDATE_FOUND: u32 = WM_APP + 11;
-static UPDATE_FOUND: mailbox::Mailbox<String> = mailbox::Mailbox::new();
+static UPDATE_FOUND: mailbox::Mailbox<(String, bool)> = mailbox::Mailbox::new();
+/// "Update now" ended: its result waits in UPDATE_DONE.
+const WM_UPDATE_DONE: u32 = WM_APP + 20;
+static UPDATE_DONE: mailbox::Mailbox<std::result::Result<(), rexplorer_core::update::Failure>> = mailbox::Mailbox::new();
+/// What the update notice says and what a click on it does.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Notice {
+    /// "Update now": this is the installed copy.
+    Install,
+    Installing,
+    Installed,
+    /// The release page: a copy run from elsewhere, or a release without a bare exe.
+    Page,
+    /// Update now failed for this reason (a text key); a click opens the release page.
+    Failed(&'static str),
+}
+static NOTICE: std::sync::Mutex<Notice> = std::sync::Mutex::new(Notice::Page);
+pub(crate) fn notice() -> Notice {
+    *NOTICE.lock().unwrap_or_else(|e| e.into_inner())
+}
+fn set_notice(n: Notice) {
+    *NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = n;
+}
 /// A breadcrumb dropdown's folders are listed: they wait in ui::CRUMB_ITEMS.
 const WM_CRUMB_ITEMS: u32 = WM_APP + 13;
 /// That version, for the status bar and the More menu.
@@ -402,7 +424,7 @@ fn main() -> Result<()> {
     }
     if args.install || args.uninstall {
         // Both ask first unless --quiet, which the Apps and Features entry's UninstallString passes.
-        std::process::exit(code(unsafe { ui::install_flow(None, args.uninstall, true, args.quiet) }));
+        std::process::exit(code(unsafe { ui::install_flow(None, args.uninstall, true, args.quiet, args.check_updates) }));
     }
     if args.import_explorer {
         std::process::exit(if unsafe { ui::import_explorer_flow(args.profile.as_deref(), args.overwrite, args.quiet) } { 0 } else { 1 });
@@ -664,9 +686,39 @@ fn check_updates(hwnd: HWND) {
     std::thread::spawn(move || {
         ui::background_priority();
         if let Some(v) = rexplorer_core::update::check(&settings::dir(), env!("CARGO_PKG_VERSION")) {
-            let _ = UPDATE_FOUND.post(hwnd, WM_UPDATE_FOUND, v);
+            let installed = rexplorer_core::install::runs_installed(&rexplorer_core::install::default_dir());
+            let _ = UPDATE_FOUND.post(hwnd, WM_UPDATE_FOUND, (v, installed));
         }
     });
+}
+
+/// "Update now", on a worker: downloads, checks and installs the release found; WM_UPDATE_DONE brings the result.
+unsafe fn update_now(app: *mut App) {
+    use rexplorer_core::{install, update};
+    let Some(v) = UPDATE.get().cloned() else { return };
+    // Installed another way since the check (a window open for days): never an older version over a newer one.
+    if install::installed_version(&install::reg_base()).and_then(|have| update::is_newer(&v, &have)) == Some(false) {
+        set_notice(Notice::Installed);
+        ui::update_status(app);
+        return;
+    }
+    let q = HSTRING::from(rexplorer_core::i18n::trf("dlg.update.confirm", &[("version", &v)]));
+    let style = MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION | rtl::message_box();
+    if MessageBoxW(Some((*app).hwnd), PCWSTR(q.as_ptr()), w!("rexplorer"), style) != IDYES {
+        return;
+    }
+    set_notice(Notice::Installing);
+    ui::update_status(app);
+    let hwnd = (*app).hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let r = rexplorer_core::update::install_release(&v, rexplorer_core::update::download);
+        let _ = UPDATE_DONE.post(hwnd, WM_UPDATE_DONE, r);
+    });
+}
+
+unsafe fn open_release_page(hwnd: HWND) {
+    let page = HSTRING::from(rexplorer_core::update::RELEASE_PAGE);
+    ShellExecuteW(Some(hwnd), w!("open"), &page, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
 }
 
 /// Rebuilds the taskbar jump list on a worker: Quick Access's frequent folders and `recent`. A call made while one
@@ -935,8 +987,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
         }
         WM_UPDATE_FOUND => {
-            if let Some(v) = UPDATE_FOUND.take(hwnd) {
-                let _ = UPDATE.set(v);
+            if let Some((v, installed)) = UPDATE_FOUND.take(hwnd) {
+                // Elevated (--elevated), the installer would run elevated from a folder this user can write unelevated.
+                if UPDATE.set(v).is_ok() && installed && !rexplorer_core::elevation::is_elevated() {
+                    set_notice(Notice::Install);
+                }
+                ui::update_status(app);
+            }
+        }
+        WM_UPDATE_DONE => {
+            if let Some(r) = UPDATE_DONE.take(hwnd) {
+                use rexplorer_core::update::Failure;
+                set_notice(match r {
+                    Ok(()) => Notice::Installed,
+                    // A release without a bare exe (up to 1.0.1): its page, as the notice did before Update now.
+                    Err(Failure::NotPublished) => {
+                        open_release_page(hwnd);
+                        Notice::Page
+                    }
+                    Err(Failure::Download) => Notice::Failed("status.update.fail_download"),
+                    Err(Failure::Verify) => Notice::Failed("status.update.fail_verify"),
+                    Err(Failure::Install) => Notice::Failed("status.update.fail_install"),
+                });
                 ui::update_status(app);
             }
         }
@@ -1326,15 +1398,21 @@ unsafe fn on_command(app: *mut App, cmd: u16) {
             ui::register_flow(Some((*app).hwnd), cmd == CMD_UNREGISTER, false);
         }
         CMD_INSTALL | CMD_UNINSTALL => {
-            ui::install_flow(Some((*app).hwnd), cmd == CMD_UNINSTALL, true, false);
+            ui::install_flow(Some((*app).hwnd), cmd == CMD_UNINSTALL, true, false, None);
+            // The install question may have saved check_updates: Folder options shows what is saved.
+            let saved = Settings::load();
+            if let Some(p) = saved.profiles.iter().find(|p| p.name == (*app).profile.name) {
+                (*app).profile.check_updates = p.check_updates;
+            }
         }
         CMD_FOLDER_OPTIONS => folder_options::run(app),
         CMD_SETTINGS => nav::new_tab(app, nav::Target::Name(settings::dir().display().to_string()), true, None),
         CMD_ABOUT => ui::about(app),
-        CMD_UPDATE => {
-            let page = HSTRING::from(rexplorer_core::update::RELEASE_PAGE);
-            ShellExecuteW(Some((*app).hwnd), w!("open"), &page, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-        }
+        CMD_UPDATE => match notice() {
+            Notice::Install => update_now(app),
+            Notice::Page | Notice::Failed(_) => open_release_page((*app).hwnd),
+            Notice::Installing | Notice::Installed => {}
+        },
         CMD_PIN => list::pin_to_home(app),
         c if (CMD_TAB1..CMD_TAB1 + 9).contains(&c) => {
             // Ctrl+9 is the last tab, as in browsers.
