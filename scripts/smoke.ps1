@@ -519,7 +519,8 @@ if (-not (Test-Path $Bench)) {
 
 Run-Check 'startup' {
   if (-not (Launch $null)) { return @('FAIL', 'no main window within 5 s') }
-  Start-Sleep -Seconds 3; $script:cur.Refresh()
+  # A cold first start lists Home after more than 3 s on a hosted arm64 runner (seen once): waited for.
+  Start-Sleep -Seconds 3; $null = Wait-Until { (Get-Count $script:main) -ge 1 } 12000; $script:cur.Refresh()
   $t = Get-Title $script:main; $c = Get-Count $script:main
   if ($script:cur.HasExited) { return @('FAIL', 'process exited') }
   if ($t.EndsWith(' - rexplorer') -and $c -ge 1) { @('PASS', "title='$t' count=$c") } else { @('FAIL', "title='$t' count=$c") }
