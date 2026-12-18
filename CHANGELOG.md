@@ -6,6 +6,15 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 
 ## Unreleased
 
+- Fixed (in 1.0.0 too): `master-install.ps1` never returned after making rexplorer the default file manager. It
+  waited for the desktop helper, which keeps running; the install itself was complete. `install.ps1` had the same
+  wait after an update.
+- The status bar's two view buttons tell a screen reader their action in the interface language (they said "Press"
+  in Spanish too).
+- Every release is now smoke-tested before it is published, on Windows Server 2025 and Windows Server 2022 (x64;
+  2022 has the Windows 10 generation of the shell) and on Windows 11 on arm64 hardware. The arm64 exe had never been
+  run on ARM before.
+- The release job refuses to publish release notes whose first line does not name the version being released.
 - Fixed (in 1.0.0 too, once rexplorer is the default file manager): a program's "Show in folder" (Chrome's, a
   download list's, an editor's "Open file location") opened the folder in rexplorer with nothing selected, and the
   program then hung for over 15 seconds. Now the file is selected and in view, several files end up selected

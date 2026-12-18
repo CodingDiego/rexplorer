@@ -24,12 +24,23 @@ jobs:
       - run: cargo build --release --locked
         env:
           RUSTFLAGS: -D warnings
+      # A test process that dies leaves its stack: Windows keeps a full dump of it, uploaded below (#94: one run in 60
+      # died inside a Windows DLL and left nothing to read).
+      - name: Keep a dump of any crash
+        shell: pwsh
+        run: |
+          $w = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting'
+          Set-ItemProperty $w Disabled 0 -Type DWord; Set-ItemProperty $w DontShowUI 1 -Type DWord
+          New-Item "$w\LocalDumps", "$env:RUNNER_TEMP\dumps" -ItemType Directory -Force | Out-Null
+          Set-ItemProperty "$w\LocalDumps" DumpFolder "$env:RUNNER_TEMP\dumps"
+          Set-ItemProperty "$w\LocalDumps" DumpType 2 -Type DWord; Set-ItemProperty "$w\LocalDumps" DumpCount 5 -Type DWord
       - run: cargo test --release --locked
-      # The smoke test's message-driven checks on the exe just built. -Hosted skips the ones that need a desktop
-      # someone could be using (real input, the foreground, the Explorer shell, machine-specific timings: the
-      # $DesktopOnly list in the script); run those locally with no switch. Windows PowerShell 5.1, as the script needs.
-      - name: Smoke test (hosted subset)
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\smoke.ps1 -Hosted
+      # The whole smoke test on the exe just built, real mouse input included: a hosted runner has a desktop
+      # nobody else uses (#54; 7 runs of 7 passed on 2026-12-18). Left out: the two time budgets set for a known
+      # machine (perf, handoff; budgets.ps1 below has the hosted ones). -UserState lets pin and home-open change this
+      # throwaway account's Quick Access and Recent list. Windows PowerShell 5.1, as the script needs.
+      - name: Smoke test
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\smoke.ps1 -UserState -Only '^(?!(perf|handoff)$)'
       # Performance budgets (#48) on the same exe. A regression tripwire, not a performance claim: about 10x the
       # medians in scripts\bench-results.md (start ~190 ms, 100,000-file list ~183 ms, idle 0.0 %), because a shared
       # runner is slower and noisier than the machine the script's defaults were set on. Churn keeps the issue's
@@ -38,6 +49,14 @@ jobs:
       # WM_ENUM_DONE; the issue's 100 ms is the script's default).
       - name: Performance budgets (hosted values)
         run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\budgets.ps1 -StartMs 2000 -ListMs 2000 -IdlePct 3 -ChurnPerSec 1 -UiMs 1000
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: crash-dumps
+          path: ${{ runner.temp }}/dumps/
+          if-no-files-found: ignore
+          retention-days: 14
 
   # Builds with exactly the rust-version in Cargo.toml (read here, not repeated), so code or a dependency that needs a
   # newer Rust fails CI (#56).

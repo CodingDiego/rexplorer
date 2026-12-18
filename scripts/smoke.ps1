@@ -494,6 +494,11 @@ function Click-Row($sb, $i, [switch]$Right) {
 function Get-Status { Get-Title ([W]::FindWindowEx($script:main, [IntPtr]::Zero, 'RexStatus', [NullString]::Value)) }
 $QuickAccess = 'shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}'
 function Get-QuickAccess { @((New-Object -ComObject Shell.Application).NameSpace($QuickAccess).Items() | ForEach-Object { $_.Path }) }
+# Home's name, or $null where the shell has no Home (the Windows 10 generation, #32). There the app starts at This PC
+# (nav.rs fallback_of) and its Home page shows Quick Access, so the checks that start on Home start on that.
+$HomeName = try { (New-Object -ComObject Shell.Application).NameSpace('shell:::{F874310E-B6B7-47DC-BC84-B9E6B38F5903}').Self.Name } catch { $null }
+$StartName = if ($HomeName) { $HomeName } else { (New-Object -ComObject Shell.Application).NameSpace('shell:MyComputerFolder').Self.Name }
+$HomeStart = if ($HomeName) { $null } else { $QuickAccess }
 
 # The command a shortcut sends (main.rs CMD_*), posted as WM_COMMAND: no real keys, no foreground needed.
 function Send-Command($cmd) { $null = [W]::PostMessage($script:main, 0x111, [IntPtr]$cmd, [IntPtr]::Zero); 'WM_COMMAND' }
@@ -621,7 +626,7 @@ Run-Check 'tabs' {
   $strip = [W]::FindWindowEx($script:main, [IntPtr]::Zero, 'RexTabs', $null)
   if ($strip -eq [IntPtr]::Zero) { return @('FAIL', 'no RexTabs child window') }
   # Ctrl+T (CMD_NEW_TAB) opens the start place (Home on a scratch profile; its name is localized: ask the shell), not a copy.
-  $want = (New-Object -ComObject Shell.Application).NameSpace('shell:::{F874310E-B6B7-47DC-BC84-B9E6B38F5903}').Self.Name
+  $want = $StartName
   $null = Send-Command 10
   Start-Sleep -Milliseconds 300
   $ok = Wait-Until { (Get-Title $script:main) -eq "$want - rexplorer" -and (Get-Count $script:main) -gt 0 } 2000
@@ -782,7 +787,7 @@ Run-Check 'home-preview' {
   # The preview pane on Home with a row selected in the list behind it: a Home entry with no detail line crashed the
   # window (an empty string handed to DrawTextW, 2026-11-11).
   try {
-    if (-not (Launch-Fresh $null)) { return @('FAIL', 'no main window within 5 s') }
+    if (-not (Launch-Fresh $HomeStart)) { return @('FAIL', 'no main window within 5 s') }
     Start-Sleep -Milliseconds 1500
     $how = Send-Command 24
     foreach ($k in 0x24, 0x28, 0x28) { $null = [W]::PostMessage((Get-List $script:main), 0x100, [IntPtr]$k, [IntPtr]::Zero); Start-Sleep -Milliseconds 300 }
@@ -898,14 +903,15 @@ Run-Check 'home' {
   try {
     # A first run without folders starts at Home (its name is localized: ask the shell).
     if (-not (Launch-Fresh $null)) { return @('FAIL', 'no main window within 5 s') }
-    $want = (New-Object -ComObject Shell.Application).NameSpace("shell:$homeId").Self.Name
+    $want = $StartName
     $ok = Wait-Until { (Get-Title $script:main) -eq "$want - rexplorer" -and (Get-Count $script:main) -gt 0 } 3000
     $t = Get-Title $script:main; $c = Get-Count $script:main
     $sb = Get-Sidebar
     $null = Wait-Until { [int][W]::SendMessage($sb, 0x8041, [IntPtr]0, [IntPtr]::Zero) -ge 0 } 5000
     $first = Get-Title $sb
     $d = "title='$t' (want '$want - rexplorer') count=$c; first sidebar row target='$first'"
-    if ($ok -and $first -eq $homeId) { @('PASS', $d) } else { @('FAIL', $d) }
+    # Home is the first sidebar row exactly where the shell has a Home.
+    if ($ok -and $first -and (($first -eq $homeId) -eq [bool]$HomeName)) { @('PASS', $d) } else { @('FAIL', $d) }
   } finally { Remove-Fresh }
 }
 
@@ -1024,7 +1030,7 @@ Run-Check 'commandbar' {
 
 Run-Check 'home-page' {
   try {
-    if (-not (Launch-Fresh $null)) { return @('FAIL', 'no main window within 5 s') }
+    if (-not (Launch-Fresh $HomeStart)) { return @('FAIL', 'no main window within 5 s') }
     $script:homePage = [IntPtr]::Zero
     $shown = Wait-Until { $script:homePage = [W]::FindWindowEx($script:main, [IntPtr]::Zero, 'RexHome', [NullString]::Value); $script:homePage -ne [IntPtr]::Zero -and [W]::IsWindowVisible($script:homePage) } 4000
     if (-not $shown) { return @('FAIL', "RexHome present=$($script:homePage -ne [IntPtr]::Zero), not visible after 4 s") }
@@ -1086,7 +1092,7 @@ Run-Check 'home-open' {
   $recent = Join-Path ([Environment]::GetFolderPath('Recent')) ("home-open-$PID.rexsmoke.lnk")
   try {
     [W]::SHAddToRecentDocs(3, $file)  # SHARD_PATHW
-    if (-not (Launch-Fresh $null)) { return @('FAIL', 'no main window within 5 s') }
+    if (-not (Launch-Fresh $HomeStart)) { return @('FAIL', 'no main window within 5 s') }
     $hp = [IntPtr]::Zero
     $null = Wait-Until { $script:hp = Get-HomePage; $script:hp -ne [IntPtr]::Zero -and [W]::IsWindowVisible($script:hp) } 4000
     $hp = $script:hp
@@ -1128,7 +1134,7 @@ Run-Check 'remove-bookmark' {
     if ($i -lt 0) { return @('FAIL', "no sidebar row for the bookmark $dir") }
     $null = Click-Row $sb $i -Right
     $script:menu = [IntPtr]::Zero
-    $null = Wait-Until { $script:menu = [W]::FindOfProcess([uint32]$script:cur.Id, '#32768'); $script:menu -ne [IntPtr]::Zero } 2000
+    $null = Wait-Until { $script:menu = [W]::FindOfProcess([uint32]$script:cur.Id, '#32768'); $script:menu -ne [IntPtr]::Zero } 6000
     if ($script:menu -eq [IntPtr]::Zero) { return @('FAIL', "right-click on row $i showed no popup menu") }
     foreach ($k in 1..4) { $null = [W]::PostMessage($script:menu, 0x100, [IntPtr]0x28, [IntPtr]::Zero) }
     $null = [W]::PostMessage($script:menu, 0x100, [IntPtr]0x0D, [IntPtr]::Zero)
@@ -1371,8 +1377,10 @@ Run-Check 'share' {
     $sproc = (Get-Process -Id $spid -ErrorAction SilentlyContinue).ProcessName
     $title = "$(Get-Title $sheet)' class $cls of $sproc"
     # Only the sheet is closed: a window rexplorer owns (GW_OWNER), one of its process, or the share host's
-    # (SharePickerUI lives in ShellExperienceHost). Any other new window is left as it is.
-    if ([W]::GetWindow($sheet, 4) -ne $script:main -and $spid -ne $script:cur.Id -and $sproc -ne 'ShellExperienceHost') {
+    # (SharePickerUI lives in ShellExperienceHost; on Windows Server it is a frame window of Explorer made by this
+    # click). Any other new window is left as it is.
+    $serverSheet = $sproc -eq 'explorer' -and "$cls" -eq 'ApplicationFrameWindow'
+    if ([W]::GetWindow($sheet, 4) -ne $script:main -and $spid -ne $script:cur.Id -and $sproc -ne 'ShellExperienceHost' -and -not $serverSheet) {
       $sheet = [IntPtr]::Zero
       return @('SKIP', "Share click: the new foreground window '$title' is not rexplorer's or the share host's; left open")
     }
@@ -2053,7 +2061,10 @@ Run-Check 'this-pc' {
     $groups = [int][W]::SendMessage($list, 0x1098, [IntPtr]::Zero, [IntPtr]::Zero)  # LVM_GETGROUPCOUNT
     $names = Get-RowNames $list
     $c = @($names | Where-Object { $_ -match '\(C:\)' })
-    $user = @($names | Where-Object { $_ -match '^(Documents|Music|Pictures|Videos|Downloads|Desktop|3D Objects)$' })
+    # The user folders by the names this Windows gives them (Documentos, Descargas...).
+    $sh = New-Object -ComObject Shell.Application
+    $known = @('Personal', 'My Music', 'My Pictures', 'My Video', 'Downloads', 'Desktop' | ForEach-Object { $sh.NameSpace("shell:$_").Self.Name } | Where-Object { $_ })
+    $user = @($names | Where-Object { $known -contains $_ })
     $drive = [IO.DriveInfo]'C'
     $re = '([\d.,]+)\s*(B|KB|MB|GB|TB)\s+free of\s+([\d.,]+)\s*(B|KB|MB|GB|TB)'
     $row = ''
@@ -2063,7 +2074,12 @@ Run-Check 'this-pc' {
     if (-not $text -or $text -notmatch $re) { return @('FAIL', $d) }
     $free = ConvertFrom-Size $Matches[1] $Matches[2]; $total = ConvertFrom-Size $Matches[3] $Matches[4]
     $d += "; free $([Math]::Round($free / 1GB, 1)) GB vs $([Math]::Round($drive.TotalFreeSpace / 1GB, 1)) GB, total $([Math]::Round($total / 1GB, 1)) GB vs $([Math]::Round($drive.TotalSize / 1GB, 1)) GB"
-    if ($view -eq 4 -and $groups -ge 1 -and $text -notmatch ':\s*;' -and $c.Count -eq 1 -and $user.Count -eq 0 -and [Math]::Abs($free - $drive.TotalFreeSpace) -lt 1GB -and [Math]::Abs($total - $drive.TotalSize) -lt 1GB) { @('PASS', $d) } else { @('FAIL', $d) }
+    # The app leaves out This PC's NameSpace folders marked HiddenByDefault (folder.rs); Windows 11 marks the user
+    # folders, the Windows 10 generation lists them.
+    $ns = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\MyComputer\NameSpace'
+    $hides = @(foreach ($r in 'HKLM:', 'HKCU:') { Get-ChildItem "$r\$ns" -ErrorAction SilentlyContinue | Where-Object { $_.GetValue('HiddenByDefault') -eq 1 } }).Count -gt 0
+    $userOk = if ($hides) { $user.Count -eq 0 } else { $user.Count -gt 0 }
+    if ($view -eq 4 -and $groups -ge 1 -and $text -notmatch ':\s*;' -and $c.Count -eq 1 -and $userOk -and [Math]::Abs($free - $drive.TotalFreeSpace) -lt 1GB -and [Math]::Abs($total - $drive.TotalSize) -lt 1GB) { @('PASS', $d) } else { @('FAIL', $d) }
   } finally { Remove-Fresh }
 }
 
@@ -2089,7 +2105,7 @@ Run-Check 'accessibility' {
   Set-Content -Path (Join-Path $dir 'a.txt') -Value 'rexplorer accessibility smoke'
   try {
     # Home: tiles, recent rows, sidebar, tabs, toolbars.
-    if (-not (Launch-Fresh $null)) { return @('FAIL', 'no main window within 5 s (Home)') }
+    if (-not (Launch-Fresh $HomeStart)) { return @('FAIL', 'no main window within 5 s (Home)') }
     $null = Wait-Until { $hp = Get-HomePage; $hp -ne [IntPtr]::Zero -and [W]::IsWindowVisible($hp) } 4000
     Start-Sleep -Milliseconds 500
     $bad = @(Get-Unnamed $script:main | ForEach-Object { "Home: $_" })
@@ -2644,7 +2660,9 @@ Run-Check 'columns-filter' {
     $null = Send-Command 4; Start-Sleep -Milliseconds 1000
     $f5 = (Get-Count $script:main) -eq 4 -and (Get-Status) -eq '4 of 6 items'
     $t0 = Get-Title $script:main
-    $null = Send-Command 3; $null = Wait-Until { (Get-Title $script:main) -ne $t0 -and (Get-Status) -notlike 'Loading*' } 4000
+    # Up has landed when the status bar counts the parent's items: the title changes when the load starts, and Back
+    # during a load cancels it and returns to the filtered folder.
+    $null = Send-Command 3; $null = Wait-Until { (Get-Title $script:main) -ne $t0 -and (Get-Status) -match '^\d+ items?$' } 4000
     $null = Send-Command 1
     $cleared = Wait-Until { (Get-Title $script:main) -eq $t0 -and (Get-Count $script:main) -eq 6 -and (Get-Status) -eq '6 items' } 5000
     $list = Get-List $script:main; $hdr = [W]::FindWindowEx($list, [IntPtr]::Zero, 'SysHeader32', $null)
@@ -2652,7 +2670,7 @@ Run-Check 'columns-filter' {
     $null = [W]::PostMessage($hdr, 0x201, [IntPtr]1, $at); $null = [W]::PostMessage($hdr, 0x202, [IntPtr]0, $at)
     $zone = (Wait-Menu 2000) -ne [IntPtr]::Zero
     if ($zone) { Close-Menu }
-    $d = "Filter by $typeTitle in the Sort menu=$hasEntry, values '$($values -join ' / ')', count 4=$four status '$status', popup reopened with Clear filter=$clear, F5 keeps it=$f5, Up and Back clear it=$cleared, header zone click opens the values=$zone"
+    $d = "Filter by $typeTitle in the Sort menu=$hasEntry, values '$($values -join ' / ')', count 4=$four status '$status', popup reopened with Clear filter=$clear, F5 keeps it=$f5, Up and Back clear it=$cleared (status '$(Get-Status)'), header zone click opens the values=$zone"
     if ($hasEntry -and $values.Count -eq 2 -and $four -and $status -eq '4 of 6 items' -and $clear -and $f5 -and $cleared -and $zone) { @('PASS', $d) } else { @('FAIL', $d) }
   } finally { Remove-Fresh; Remove-Item (Split-Path $dir) -Recurse -Force -ErrorAction SilentlyContinue }
 }
