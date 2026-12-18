@@ -197,3 +197,24 @@ look before you share it, and send only the `.txt` if you prefer.
     shell ignores the per-user override there), so the desktop helper takes Win+E itself; a shortcut's arrow was
     drawn at the wrong size after the display scale changed.
   The limitations above are what remains.
+
+## Security reviews since 1.0.0
+
+- **2026-12-16** (pull request #102: search inside files, renaming several items, network devices, sidebar menus):
+  a security review of the whole diff found one medium and four low points, all fixed in that pull request: links
+  are no longer followed when file contents are read, device names are refused in a batch rename, folders that
+  differ only in case are kept apart, a dead network folder in the sidebar no longer holds the window, and machine
+  details went out of the docs.
+- **2026-12-17** (pull request #103: the remaining gaps against Windows Explorer): a review of the diff found one
+  medium point (a relative name without an extension could start a program beside it) and one low one (a bookmark
+  naming a link, opened in a new window); both were fixed there. The same pull request stops text that names a link
+  (`scheme:...`) from starting the program registered for it, whether typed in the address bar, given on the command
+  line or kept in a saved tab; 1.0.0 had that fault. Kept, from the command line only and only as the single
+  argument: an `http:`, `https:`, `mailto:` or `ms-settings:` link and a `shell:AppsFolder` app.
+- **2026-12-18** (pull requests #113 and #120): a review of both diffs. #113 passed; #120 passed with fixes, all
+  applied: the smoke check that looks up a host that does not exist runs only on CI, and the accessibility annotation
+  server checks its pointers, writes its out-parameter without dropping it and is disconnected when its window goes.
+  #120 also stops registration from taking another file manager's folder command for its own when its path contains
+  "rexplorer" (#105; 1.0.0 had that fault).
+
+These three rounds were released together as 1.1.0.
