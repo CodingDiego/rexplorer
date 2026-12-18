@@ -209,7 +209,8 @@ look before you share it, and send only the `.txt` if you prefer.
   medium point (a relative name without an extension could start a program beside it) and one low one (a bookmark
   naming a link, opened in a new window); both were fixed there. The same pull request stops text that names a link
   (`scheme:...`) from starting the program registered for it, whether typed in the address bar, given on the command
-  line or kept in a saved tab. 1.0.0 had that fault.
+  line or kept in a saved tab; 1.0.0 had that fault. Kept, from the command line only and only as the single
+  argument: an `http:`, `https:`, `mailto:` or `ms-settings:` link and a `shell:AppsFolder` app.
 - **2026-12-18** (pull requests #113 and #120): a review of both diffs. #113 passed; #120 passed with fixes, all
   applied: the smoke check that looks up a host that does not exist runs only on CI, and the accessibility annotation
   server checks its pointers, writes its out-parameter without dropping it and is disconnected when its window goes.
