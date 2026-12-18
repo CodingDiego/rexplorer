@@ -784,13 +784,14 @@ Open in 1.1.0:
 
 The list below holds the gaps of rexplorer's own features.
 
-Language: rexplorer's own text is English or Spanish, following Windows; `language=es` (or `en`, `system`) under
-`[general]` in `settings.ini` chooses, and a `lang\<code>.ini` file of `key=text` lines in the settings folder
-overrides or adds a language (a region is written `pt-BR` or `pt_BR`, in any case). A restart applies it. `--help`, argument errors and the install, uninstall and
+Language: rexplorer's own text is English, Spanish or Arabic, following Windows; `language=es` (or `en`, `ar`,
+`system`) under `[general]` in `settings.ini` chooses, and a `lang\<code>.ini` file of `key=text` lines in the
+settings folder overrides or adds a language (a region is written `pt-BR` or `pt_BR`, in any case). A restart applies it. `--help`, argument errors and the install, uninstall and
 register messages follow it too (the `cli.*`, `inst.*` and `reg.*` keys). A language file with a `[meta]`
 section holding `direction=rtl` lays the window out right to left (mirrored panes, tabs and breadcrumb, right-to-left
-reading order, Left and Right swapped in the strips, menus opening leftwards). No right-to-left translation ships
-yet; `crates/core/tests/lang/xr.ini` is a test language for it, and the layout was checked on screenshots with it on
+reading order, Left and Right swapped in the strips, menus opening leftwards). Arabic is the one right-to-left
+translation that ships; no fluent reader has checked it yet, and it was seen only on screenshots from a hosted runner.
+`crates/core/tests/lang/xr.ini` is a test language for the layout, which was checked on screenshots with it on
 2026-11-13.
 
 Known and not fixed: the notifications the system's list view sends the main window (`WM_NOTIFY` from comctl32) are
@@ -860,8 +861,8 @@ and Ctrl+W do the same).
 
 - Moving a tab to another window carries its folder only, not its Back / Forward history; a tab the other window
   refuses comes back at the end of the strip.
-- Right-to-left layout was looked at only with the test language, and no right-to-left translation ships. The
-  desktop icons window is not mirrored (it would flip the wallpaper).
+- Right-to-left layout was looked at with the test language and, for Arabic, on screenshots from a hosted runner.
+  The Arabic translation has not been checked by a fluent reader. The desktop icons window is not mirrored (it would flip the wallpaper).
 
 Not part of 1.0 (decided, not built):
 

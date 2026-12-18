@@ -369,6 +369,9 @@ Spanish dialogs have not been checked for clipped text; #37 stays open until tha
   *Live 2026-11-13:* with `xr.ini`, every pane, the context menu, a message box and the rename edit were mirrored and
   read correctly on screenshots; menus opening rightwards was fixed that day. Left: a real Arabic or Hebrew
   translation and a fluent reader.
+  *Status 2026-12-18:* an Arabic translation ships (`crates/core/src/lang/ar.ini`,
+  [#112](https://github.com/CodingDiego/rexplorer/issues/112)); its main window, Home, Folder options and View menu
+  were seen laid out right to left on screenshots from a hosted runner. Left: a fluent reader, and Hebrew.
 
 ## 6. Explorer parity for daily use
 

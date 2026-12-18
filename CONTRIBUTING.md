@@ -49,7 +49,7 @@ flag. Every pull request only type-checks the targets (the `clippy` job). A cras
 
 ## Translations
 
-English and Spanish are built in. Text lives in `crates/core/src/lang/<code>.ini`, one `key=text` per line.
+English, Spanish and Arabic are built in. Text lives in `crates/core/src/lang/<code>.ini`, one `key=text` per line.
 
 1. Copy `crates/core/src/lang/en.ini` to `<code>.ini` (`fr.ini`, `de.ini`...). Translate the text after `=`; never
    change a key. A key you leave out falls back to English.

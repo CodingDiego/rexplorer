@@ -1,4 +1,5 @@
-//! Localization: one lookup (`tr` / `trf` / `trn`), English built in, Spanish shipped, `lang\<code>.ini` overrides.
+//! Localization: one lookup (`tr` / `trf` / `trn`), English built in, Spanish and Arabic shipped, `lang\<code>.ini`
+//! overrides.
 //! Pure Rust, no Win32.
 
 use std::collections::HashMap;
@@ -8,7 +9,8 @@ use std::sync::OnceLock;
 
 pub const EN: &str = include_str!("lang/en.ini");
 pub const ES: &str = include_str!("lang/es.ini");
-pub const BUILTIN: [(&str, &str); 2] = [("en", EN), ("es", ES)];
+pub const AR: &str = include_str!("lang/ar.ini");
+pub const BUILTIN: [(&str, &str); 3] = [("en", EN), ("es", ES), ("ar", AR)];
 /// First segment of every key.
 pub const AREAS: [&str; 19] =
     ["menu", "tb", "status", "group", "col", "home", "side", "fo", "conn", "pal", "preview", "tabs", "desk", "dlg", "err", "num", "cli", "inst", "reg"];
@@ -140,7 +142,7 @@ fn lang_files(dir: &Path) -> impl Iterator<Item = (String, std::path::PathBuf)> 
     })
 }
 
-/// `en`, `es` and the codes of `<dir>\lang\*.ini`.
+/// `en`, `es`, `ar` and the codes of `<dir>\lang\*.ini`.
 pub fn available(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = BUILTIN.iter().map(|(c, _)| c.to_string()).collect();
     for (s, _) in lang_files(dir) {
@@ -320,28 +322,32 @@ mod tests {
     }
 
     #[test]
-    fn spanish_is_complete() {
-        let (en, es) = (Table::parse(EN), Table::parse(ES));
+    fn translations_are_complete() {
+        let en = Table::parse(EN);
         let ek: BTreeSet<_> = en.keys().collect();
-        let sk: BTreeSet<_> = es.keys().collect();
-        let missing: Vec<_> = ek.difference(&sk).collect();
-        let extra: Vec<_> = sk.difference(&ek).collect();
-        assert!(missing.is_empty() && extra.is_empty(), "missing in es: {missing:?}; extra in es: {extra:?}");
-        let mut bad = Vec::new();
-        for (k, ev) in &en {
-            let sv = &es[k];
-            if sv.is_empty() {
-                bad.push(format!("{k}: empty"));
+        for (lang, text) in [("es", ES), ("ar", AR)] {
+            let tr = Table::parse(text);
+            // `[meta]` keys (`name`, `direction`) have no dot and are not text.
+            let sk: BTreeSet<_> = tr.keys().filter(|k| k.contains('.')).collect();
+            let missing: Vec<_> = ek.difference(&sk).collect();
+            let extra: Vec<_> = sk.difference(&ek).collect();
+            assert!(missing.is_empty() && extra.is_empty(), "missing in {lang}: {missing:?}; extra in {lang}: {extra:?}");
+            let mut bad = Vec::new();
+            for (k, ev) in &en {
+                let sv = &tr[k];
+                if sv.is_empty() {
+                    bad.push(format!("{k}: empty"));
+                }
+                if placeholders(ev) != placeholders(sv) {
+                    bad.push(format!("{k}: placeholders {ev:?} vs {sv:?}"));
+                }
+                if accels(ev) != accels(sv) {
+                    bad.push(format!("{k}: & count {ev:?} vs {sv:?}"));
+                }
             }
-            if placeholders(ev) != placeholders(sv) {
-                bad.push(format!("{k}: placeholders {ev:?} vs {sv:?}"));
-            }
-            if accels(ev) != accels(sv) {
-                bad.push(format!("{k}: & count {ev:?} vs {sv:?}"));
-            }
+            assert!(bad.is_empty(), "{lang}: {bad:#?}");
         }
-        assert!(bad.is_empty(), "{bad:#?}");
-        assert_eq!((en["num.decimal"].as_str(), es["num.decimal"].as_str()), (".", ","));
+        assert_eq!((en["num.decimal"].as_str(), Table::parse(ES)["num.decimal"].as_str()), (".", ","));
     }
 
     #[test]
@@ -404,7 +410,9 @@ mod tests {
         let xr = Table::load(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests"), "xr");
         assert!(xr.rtl());
         assert_eq!(xr.get("status.items.one"), Table::new(None).get("status.items.one"));
-        assert!(!BUILTIN.iter().any(|(c, text)| *c == "xr" || Table::new(Some(text)).rtl()), "no built-in language is right to left");
+        assert!(!BUILTIN.iter().any(|(c, _)| *c == "xr"), "the test language is never built in");
+        let rtl: Vec<_> = BUILTIN.iter().filter(|(_, text)| Table::new(Some(text)).rtl()).map(|(c, _)| *c).collect();
+        assert_eq!(rtl, ["ar"], "only Arabic of the built-in languages is right to left");
         assert!(!Table::new(Some("[meta]\ndirection=ltr")).rtl());
         assert!(!Table::new(Some("[other]\ndirection=rtl")).rtl(), "only [meta] says it");
         assert!(Table::new(Some("[Meta]\nDirection = RTL")).rtl());
