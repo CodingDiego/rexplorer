@@ -92,6 +92,12 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       # Releases also ship an arm64 exe (cross-compiled); this catches arm64-only errors before a tag.
       - run: cargo clippy --locked --target aarch64-pc-windows-msvc -- -D warnings
+      # The fuzz crate is outside the workspace, so nothing above compiles it: a change that broke one target (#123)
+      # showed only in the weekly "Fuzz and soak" workflow. Type-check only; without --locked because the crate
+      # keeps no lock file (fuzz/.gitignore), as in that workflow.
+      - run: cargo check --manifest-path fuzz/Cargo.toml --bins
+        env:
+          RUSTFLAGS: --cfg fuzzing
 
   notices:
     runs-on: ubuntu-latest
