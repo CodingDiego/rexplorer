@@ -13,3 +13,7 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # This action picks the Rust version from the commit it is pinned to ("# 1.99.1", "# nightly", "# stable"), so
+      # one new commit for every pin would move the release build to stable and the fuzz job off nightly (#98).
+      - dependency-name: dtolnay/rust-toolchain
