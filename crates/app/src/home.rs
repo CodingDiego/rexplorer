@@ -1625,7 +1625,8 @@ unsafe fn text(dc: HDC, s: &str, r: RECT, flags: DRAW_TEXT_FORMAT) {
     }
     let mut w: Vec<u16> = s.encode_utf16().collect();
     let mut r = r;
-    DrawTextW(dc, &mut w, &mut r, crate::rtl::text(flags | DT_NOPREFIX));
+    let f = crate::rtl::text(dc, &w, flags | DT_NOPREFIX);
+    DrawTextW(dc, &mut w, &mut r, f);
 }
 
 unsafe fn draw_bitmap(dc: HDC, bmp: HBITMAP, x: i32, y: i32, size: i32) {

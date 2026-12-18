@@ -583,7 +583,8 @@ eye at 225% on Windows 11.
 
 rexplorer speaks English, Spanish and Arabic. With `language=system` it follows Windows. To choose, set
 `language=en`, `language=es` or `language=ar` under `[general]` and restart rexplorer. Arabic lays the window out right
-to left. The Arabic text has not yet been checked by a fluent reader.
+to left. The Arabic wording was reviewed by a second model (GPT Astra) on 2026-12-18 and corrected; no person who
+reads Arabic has checked it yet.
 
 To add or change a language, put a UTF-8 file `%APPDATA%\rexplorer\lang\<code>.ini` with `key=text` lines (under
 1 MiB) in place and set `language=<code>`. The key names are in the English file of the source,

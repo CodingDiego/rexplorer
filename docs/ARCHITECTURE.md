@@ -343,7 +343,8 @@ dialog) and `RexOptList` inside `RexFolderOptions` (`folder_options.rs`). The fi
   nothing and beeps.
 - Right-to-left layout: `i18n::is_rtl` (a language file's `[meta]` `direction=rtl`) and `crates/app/src/rtl.rs`.
   Anything new that paints into a memory DC calls `rtl::match_dc` after selecting the bitmap; anything that draws
-  words passes its DrawText flags through `rtl::text`; a menu anchored on a screen rectangle uses `rtl::menu_x`. The
+  words passes its DC, text and DrawText flags through `rtl::text`, which adds DT_RTLREADING only where the text's
+  first strong letter wants another reading order than the DC's own (a mirrored DC already reads right to left); a menu anchored on a screen rectangle uses `rtl::menu_x`. The
   helpers must not run before `i18n::init` in `main`, or the table freezes to English.
 
 ## Rules that keep the UI thread free

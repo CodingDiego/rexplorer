@@ -80,9 +80,11 @@ pub fn format_size(bytes: u64) -> String {
 pub fn summary(count: usize, held: usize, selected: usize, selected_bytes: Option<u64>) -> String {
     let mut s = if held > 0 { trf("status.filtered", &[("shown", &count), ("total", &(count + held))]) } else { trn("status.items", count as u64) };
     if selected > 0 {
-        s += &format!(", {}", trn("status.selected", selected as u64));
+        // Arabic writes its comma as "،".
+        let comma = tr("status.comma");
+        s += &format!("{comma} {}", trn("status.selected", selected as u64));
         if let Some(b) = selected_bytes {
-            s += &format!(", {}", format_size(b));
+            s += &format!("{comma} {}", format_size(b));
         }
     }
     s
@@ -493,6 +495,13 @@ mod tests {
         assert_eq!(summary(12, 0, 3, None), "12 items, 3 selected");
         assert_eq!(summary(12, 0, 3, Some(4_718_592)), "12 items, 3 selected, 4.5 MB");
         assert_eq!(summary(4, 8, 1, None), "4 of 12 items, 1 selected", "a filter holds eight back");
+    }
+
+    #[test]
+    fn summary_comma_is_translated() {
+        use rexplorer_core::i18n::{AR, ES, Table};
+        let comma = |t: Option<&str>| Table::new(t).get("status.comma").to_string();
+        assert_eq!((comma(None), comma(Some(ES)), comma(Some(AR))), (",".into(), ",".into(), "\u{60C}".into()));
     }
 
     #[test]

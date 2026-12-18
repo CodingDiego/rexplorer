@@ -621,7 +621,8 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
             SetTextColor(dc, COLORREF(t.secondary_text));
             let mut hr = RECT { left: 2 * inset, top: top - scale(HEADER, tdpi), right: cw - inset, bottom: top - scale(4, tdpi) };
             let mut text: Vec<u16> = row.section.encode_utf16().collect();
-            DrawTextW(dc, &mut text, &mut hr, crate::rtl::text(DT_SINGLELINE | DT_BOTTOM | DT_NOPREFIX | DT_END_ELLIPSIS));
+            let f = crate::rtl::text(dc, &text, DT_SINGLELINE | DT_BOTTOM | DT_NOPREFIX | DT_END_ELLIPSIS);
+            DrawTextW(dc, &mut text, &mut hr, f);
             SelectObject(dc, font.into());
         }
         let pill = RECT { left: inset, top, right: cw - inset, bottom };

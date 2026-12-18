@@ -371,7 +371,9 @@ Spanish dialogs have not been checked for clipped text; #37 stays open until tha
   translation and a fluent reader.
   *Status 2026-12-18:* an Arabic translation ships (`crates/core/src/lang/ar.ini`,
   [#112](https://github.com/CodingDiego/rexplorer/issues/112)); its main window, Home, Folder options and View menu
-  were seen laid out right to left on screenshots from a hosted runner. Left: a fluent reader, and Hebrew.
+  were seen laid out right to left on screenshots from a hosted runner. Its wording was reviewed by a second model
+  (GPT Astra) on 2026-12-18 and corrected; no person who reads Arabic has checked it yet. Left: a person who reads
+  Arabic, and Hebrew.
 
 ## 6. Explorer parity for daily use
 

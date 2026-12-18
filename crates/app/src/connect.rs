@@ -409,7 +409,8 @@ pub(crate) unsafe fn draw_pill(t: &Theme, font: HFONT, text: &str, di: &DRAWITEM
     let old = SelectObject(dc, font.into());
     let mut r = di.rcItem;
     let mut text: Vec<u16> = text.encode_utf16().collect();
-    DrawTextW(dc, &mut text, &mut r, crate::rtl::text(DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX));
+    let f = crate::rtl::text(dc, &text, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(dc, &mut text, &mut r, f);
     SelectObject(dc, old);
 }
 

@@ -790,7 +790,8 @@ settings folder overrides or adds a language (a region is written `pt-BR` or `pt
 register messages follow it too (the `cli.*`, `inst.*` and `reg.*` keys). A language file with a `[meta]`
 section holding `direction=rtl` lays the window out right to left (mirrored panes, tabs and breadcrumb, right-to-left
 reading order, Left and Right swapped in the strips, menus opening leftwards). Arabic is the one right-to-left
-translation that ships; no fluent reader has checked it yet, and it was seen only on screenshots from a hosted runner.
+translation that ships; its wording was reviewed by a second model (GPT Astra) on 2026-12-18 and corrected, no
+person who reads Arabic has checked it yet, and it was seen only on screenshots from a hosted runner.
 `crates/core/tests/lang/xr.ini` is a test language for the layout, which was checked on screenshots with it on
 2026-11-13.
 
@@ -862,7 +863,8 @@ and Ctrl+W do the same).
 - Moving a tab to another window carries its folder only, not its Back / Forward history; a tab the other window
   refuses comes back at the end of the strip.
 - Right-to-left layout was looked at with the test language and, for Arabic, on screenshots from a hosted runner.
-  The Arabic translation has not been checked by a fluent reader. The desktop icons window is not mirrored (it would flip the wallpaper).
+  The Arabic wording was reviewed by a second model (GPT Astra) on 2026-12-18 and corrected; no person who reads
+  Arabic has checked it yet. The desktop icons window is not mirrored (it would flip the wallpaper).
 
 Not part of 1.0 (decided, not built):
 
