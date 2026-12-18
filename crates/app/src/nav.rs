@@ -777,6 +777,7 @@ pub(crate) unsafe fn on_enum_done(app: *mut App, done: Box<EnumDone>) {
     let refresh = done.history == History::Refresh;
     // Read before the listing goes: in group view the list asks it (the groups callback) where each row is.
     let (shown, shown_top) = if refresh && active { (list::selected_indices(list), SendMessageW(list, LVM_GETTOPINDEX, None, None).0 as i32) } else { (Vec::new(), 0) };
+    let editing = active && SendMessageW(list, LVM_GETEDITCONTROL, None, None).0 != 0;
     // Search results left for good are kept with where the list was (Tab::leave).
     if active && !refresh {
         save_view_state(app);
@@ -890,7 +891,7 @@ pub(crate) unsafe fn on_enum_done(app: *mut App, done: Box<EnumDone>) {
         {
             list::select_after_delete(list, i, l.items.len());
         }
-        commands::rename_new_item(app);
+        commands::rename_new_item(app, editing);
     } else {
         tab.top = top;
         tab.selected = keep;
@@ -1787,6 +1788,10 @@ pub(crate) unsafe fn switch_tab(app: *mut App, t: usize) {
         return;
     }
     save_view_state(app);
+    // A zip Send to makes in the tab left is not renamed in the one shown.
+    if (*app).new_zip.is_some() {
+        (*app).new_item = None;
+    }
     show_tab(app, t, true);
 }
 

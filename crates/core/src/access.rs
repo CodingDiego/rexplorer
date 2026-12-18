@@ -3,22 +3,24 @@
 use std::cell::Cell;
 
 use windows::Win32::Foundation::{
-    CO_E_OBJNOTCONNECTED, DISP_E_MEMBERNOTFOUND, E_INVALIDARG, E_NOTIMPL, HWND, LPARAM, LRESULT, POINT, RECT, S_FALSE, WPARAM,
+    CO_E_OBJNOTCONNECTED, DISP_E_MEMBERNOTFOUND, E_INVALIDARG, E_NOTIMPL, E_POINTER, HWND, LPARAM, LRESULT, POINT, RECT, S_FALSE, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::System::Com::{CoDisconnectObject, IDispatch, IDispatch_Impl, ITypeInfo};
 use windows::Win32::System::Variant::{VARIANT, VT_I4};
 use windows::Win32::UI::Accessibility::{
-    AccessibleObjectFromWindow, IAccessible, IAccessible_Impl, LresultFromObject, NAVDIR_FIRSTCHILD, NAVDIR_LASTCHILD,
-    NAVDIR_NEXT, NAVDIR_PREVIOUS, NotifyWinEvent,
+    ANNO_CONTAINER, AccessibleObjectFromWindow, CAccPropServices, IAccPropServer, IAccPropServer_Impl, IAccPropServices, IAccessible,
+    IAccessible_Impl, LresultFromObject, NAVDIR_FIRSTCHILD, NAVDIR_LASTCHILD, NAVDIR_NEXT, NAVDIR_PREVIOUS, NotifyWinEvent,
+    PositionInSet_Property_GUID, ROLE_SYSTEM_BUTTONDROPDOWN, ROLE_SYSTEM_BUTTONMENU, ROLE_SYSTEM_LISTITEM, ROLE_SYSTEM_MENUITEM,
+    ROLE_SYSTEM_OUTLINEITEM, ROLE_SYSTEM_PAGETAB, ROLE_SYSTEM_PUSHBUTTON, SizeOfSet_Property_GUID,
 };
 use windows::Win32::UI::Controls::{STATE_SYSTEM_FOCUSABLE, STATE_SYSTEM_INVISIBLE, STATE_SYSTEM_OFFSCREEN, STATE_SYSTEM_UNAVAILABLE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetWindowRect, IsWindowVisible, OBJID_CLIENT, OBJID_WINDOW, PostMessageW, STATE_SYSTEM_FOCUSED,
+    GetClientRect, GetWindowRect, IsChild, IsWindowVisible, OBJID_CLIENT, OBJID_WINDOW, PostMessageW, STATE_SYSTEM_FOCUSED,
     STATE_SYSTEM_SELECTED, SendMessageW, WM_APP,
 };
-use windows::core::{BSTR, ComObject, GUID, IUnknown, Interface, Result, implement};
+use windows::core::{BOOL, BSTR, ComObject, GUID, IUnknown, Interface, Result, implement};
 
 /// Sent by the object; lparam = *mut Tree to fill. The control returns LRESULT(1) when it filled it.
 pub const WM_ACC_ITEMS: u32 = WM_APP + 0x3F00;
@@ -49,11 +51,14 @@ pub struct Item {
 }
 
 /// One per control window, owned by the control's State; that is the control's only strong reference.
-pub struct Server(ComObject<Accessible>);
+pub struct Server(ComObject<Accessible>, Option<(IAccPropServices, IAccPropServer)>);
+
+/// The UIA properties that say "3 of 12": MSAA has no field for them, so an oleacc annotation answers them.
+const SET_PROPS: [GUID; 2] = [PositionInSet_Property_GUID, SizeOfSet_Property_GUID];
 
 impl Server {
     pub fn new(hwnd: HWND) -> Server {
-        Server(ComObject::new(Accessible { hwnd: Cell::new(hwnd) }))
+        Server(ComObject::new(Accessible { hwnd: Cell::new(hwnd) }), annotate(hwnd).ok())
     }
 
     pub fn answer(&self, wparam: WPARAM) -> LRESULT {
@@ -64,6 +69,10 @@ impl Server {
 impl Drop for Server {
     // Clients may keep the object after the window is gone: cut the window link and the remote proxies.
     fn drop(&mut self) {
+        if let Some((svc, sets)) = &self.1 {
+            let _ = unsafe { svc.ClearHwndProps(self.0.hwnd.get(), OBJID_CLIENT.0 as u32, 0, &SET_PROPS) };
+            let _ = unsafe { CoDisconnectObject(sets, None) };
+        }
         self.0.hwnd.set(HWND::default());
         let _ = unsafe { CoDisconnectObject(&self.0.to_interface::<IUnknown>(), None) };
     }
@@ -118,6 +127,72 @@ pub fn set_name(hwnd: HWND, name: &str) -> Result<()> {
     }
 }
 
+/// Puts `Sets` behind the window's items' PositionInSet and SizeOfSet. COM must be up on the window's thread.
+fn annotate(hwnd: HWND) -> Result<(IAccPropServices, IAccPropServer)> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    unsafe {
+        let svc: IAccPropServices = CoCreateInstance(&CAccPropServices, None, CLSCTX_INPROC_SERVER)?;
+        let server: IAccPropServer = Sets { hwnd, svc: svc.clone() }.into();
+        svc.SetHwndPropServer(hwnd, OBJID_CLIENT.0 as u32, 0, &SET_PROPS, &server, ANNO_CONTAINER)?;
+        Ok((svc, server))
+    }
+}
+
+/// The set an item counts in: list items, tabs, tree and menu items among their own kind, every button kind as one.
+fn set_kind(role: u32) -> Option<u32> {
+    match role {
+        ROLE_SYSTEM_LISTITEM | ROLE_SYSTEM_PAGETAB | ROLE_SYSTEM_OUTLINEITEM | ROLE_SYSTEM_MENUITEM => Some(role),
+        ROLE_SYSTEM_PUSHBUTTON | ROLE_SYSTEM_BUTTONMENU | ROLE_SYSTEM_BUTTONDROPDOWN => Some(ROLE_SYSTEM_PUSHBUTTON),
+        _ => None,
+    }
+}
+
+/// Item `i`'s (1-based position, size) in its set: the run of shown neighbours of the same kind, so Home's tiles, pills
+/// and rows are three sets and the tab strip's New tab button is not a tab. None for a button alone in its run (one
+/// list item still reads "1 of 1").
+pub fn position(items: &[Item], i: usize) -> Option<(usize, usize)> {
+    let kind = |j: usize| set_kind(items[j].role);
+    let shown: Vec<usize> = (0..items.len()).filter(|&j| items[j].state & STATE_SYSTEM_INVISIBLE.0 == 0).collect();
+    let k = kind(i)?;
+    let at = shown.iter().position(|&j| j == i)?;
+    let start = shown[..at].iter().rposition(|&j| kind(j) != Some(k)).map_or(0, |p| p + 1);
+    let end = shown[at..].iter().position(|&j| kind(j) != Some(k)).map_or(shown.len(), |p| at + p);
+    (end - start > 1 || k != ROLE_SYSTEM_PUSHBUTTON).then_some((at - start + 1, end - start))
+}
+
+// Not agile, like Accessible: it reads the tree with a send that only the window's own thread may make.
+#[implement(IAccPropServer, Agile = false)]
+struct Sets {
+    hwnd: HWND,
+    svc: IAccPropServices,
+}
+
+impl IAccPropServer_Impl for Sets_Impl {
+    fn GetPropValue(&self, pidstring: *const u8, dwidstringlen: u32, idprop: &GUID, pvarvalue: *mut VARIANT, pfhasprop: *mut BOOL) -> Result<()> {
+        if pidstring.is_null() || pvarvalue.is_null() || pfhasprop.is_null() {
+            return Err(E_POINTER.into());
+        }
+        unsafe { pfhasprop.write(false.into()) };
+        let (mut hwnd, mut obj, mut kid) = (HWND::default(), 0, 0);
+        unsafe { self.svc.DecomposeHwndIdentityString(std::slice::from_raw_parts(pidstring, dwidstringlen as usize), &mut hwnd, &mut obj, &mut kid)? };
+        let (Some(i), Some(t)) = ((kid as usize).checked_sub(1), (hwnd == self.hwnd).then(|| tree_of(hwnd)).flatten()) else { return Ok(()) };
+        if let Some((pos, size)) = (i < t.items.len()).then(|| position(&t.items, i)).flatten() {
+            unsafe {
+                // The caller's VARIANT may be uninitialised: written over, never dropped.
+                pvarvalue.write(VARIANT::from(if *idprop == PositionInSet_Property_GUID { pos } else { size } as i32));
+                pfhasprop.write(true.into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The control's items, asked of the window; None when it is gone or does not answer.
+fn tree_of(hwnd: HWND) -> Option<Tree> {
+    let mut tree = Tree::default();
+    (!hwnd.is_invalid() && send_own(hwnd, WM_ACC_ITEMS, WPARAM(0), LPARAM(&mut tree as *mut Tree as isize)).0 == 1).then_some(tree)
+}
+
 pub fn object(hwnd: HWND) -> Result<IAccessible> {
     let mut p = std::ptr::null_mut();
     unsafe { AccessibleObjectFromWindow(hwnd, OBJID_CLIENT.0 as u32, &IAccessible::IID, &mut p)? };
@@ -133,9 +208,7 @@ pub struct Accessible {
 impl Accessible {
     fn tree(&self) -> Result<(HWND, Tree)> {
         let hwnd = self.hwnd.get();
-        let mut tree = Tree::default();
-        let ok = !hwnd.is_invalid() && send_own(hwnd, WM_ACC_ITEMS, WPARAM(0), LPARAM(&mut tree as *mut Tree as isize)).0 == 1;
-        if ok { Ok((hwnd, tree)) } else { Err(CO_E_OBJNOTCONNECTED.into()) }
+        tree_of(hwnd).map(|t| (hwnd, t)).ok_or_else(|| CO_E_OBJNOTCONNECTED.into())
     }
 
     fn client_rect(hwnd: HWND) -> RECT {
@@ -174,7 +247,7 @@ impl Accessible {
                 }
                 if tree.focusable {
                     s |= STATE_SYSTEM_FOCUSABLE.0;
-                    if focused && tree.focus == Some(i) {
+                    if items_focused(hwnd) && tree.focus == Some(i) {
                         s |= STATE_SYSTEM_FOCUSED;
                     }
                 }
@@ -182,6 +255,13 @@ impl Accessible {
             }
         }
     }
+}
+
+/// Whether the keyboard is on the control's items: in its window, or in a child window that drives them (the
+/// command palette's search box moves the highlighted row and keeps the focus).
+fn items_focused(hwnd: HWND) -> bool {
+    let f = unsafe { GetFocus() };
+    f == hwnd || unsafe { IsChild(hwnd, f) }.as_bool()
 }
 
 /// VT_I4 0 = the object itself, 1..=n = items, anything else is invalid.
@@ -299,7 +379,7 @@ impl IAccessible_Impl for Accessible_Impl {
 
     fn accFocus(&self) -> Result<VARIANT> {
         let (hwnd, t) = self.tree()?;
-        if unsafe { GetFocus() } != hwnd {
+        if !items_focused(hwnd) {
             return empty();
         }
         Ok(VARIANT::from(child_id(t.focus.filter(|&f| f < t.items.len()))))
@@ -752,6 +832,60 @@ mod tests {
         assert!(!own_send(other, WM_NOTIFY, outer), "wrong window");
         assert!(!own_send(h, WM_ACC_ITEMS, outer), "wrong message");
         SENDING.set((0, 0, 0));
+        unsafe { DestroyWindow(h).unwrap() };
+    }
+
+    fn kinds(roles: &[(u32, u32)]) -> Vec<Item> {
+        roles.iter().map(|&(role, state)| Item { role, state, ..Default::default() }).collect()
+    }
+
+    #[test]
+    fn a_set_is_a_run_of_shown_items_of_one_kind() {
+        let hid = STATE_SYSTEM_INVISIBLE.0;
+        // Home: two tiles, three pills, two rows; a tab strip: three tabs and New tab; a toolbar mixing button kinds.
+        let home = kinds(&[(ROLE_SYSTEM_LISTITEM, 0), (ROLE_SYSTEM_LISTITEM, 0), (ROLE_SYSTEM_PAGETAB, 0), (ROLE_SYSTEM_PAGETAB, 0), (ROLE_SYSTEM_PAGETAB, 0), (ROLE_SYSTEM_LISTITEM, 0), (ROLE_SYSTEM_LISTITEM, 0)]);
+        assert_eq!((0..7).map(|i| position(&home, i)).collect::<Vec<_>>(), [Some((1, 2)), Some((2, 2)), Some((1, 3)), Some((2, 3)), Some((3, 3)), Some((1, 2)), Some((2, 2))]);
+        let tabs = kinds(&[(ROLE_SYSTEM_PAGETAB, 0), (ROLE_SYSTEM_PAGETAB, 0), (ROLE_SYSTEM_PAGETAB, 0), (ROLE_SYSTEM_PUSHBUTTON, 0)]);
+        assert_eq!((0..4).map(|i| position(&tabs, i)).collect::<Vec<_>>(), [Some((1, 3)), Some((2, 3)), Some((3, 3)), None]);
+        // A hidden button neither counts nor splits the run; a status text has no set.
+        let bar = kinds(&[(ROLE_SYSTEM_PUSHBUTTON, 0), (ROLE_SYSTEM_PUSHBUTTON, hid), (ROLE_SYSTEM_BUTTONMENU, 0), (ROLE_SYSTEM_STATICTEXT, 0), (ROLE_SYSTEM_PUSHBUTTON, 0)]);
+        assert_eq!((0..5).map(|i| position(&bar, i)).collect::<Vec<_>>(), [Some((1, 2)), None, Some((2, 2)), None, None]);
+        assert_eq!(position(&kinds(&[(ROLE_SYSTEM_LISTITEM, 0)]), 0), Some((1, 1)), "one recent file is still 1 of 1");
+    }
+
+    #[test]
+    fn a_uia_client_reads_position_in_set() {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+        let _com = ComInit::sta();
+        let h = window();
+        let mut t = test_tree();
+        t.items = [("A", ROLE_SYSTEM_LISTITEM), ("B", ROLE_SYSTEM_LISTITEM), ("C", ROLE_SYSTEM_LISTITEM), ("New", ROLE_SYSTEM_PUSHBUTTON)]
+            .map(|(name, role)| Item { name: name.into(), role, rect: rc(0, 0, 10, 10), ..Default::default() })
+            .into();
+        TREE.with(|x| *x.borrow_mut() = Some(t));
+        let target = h.0 as isize;
+        // A native UIA client on another thread, as Narrator is in another process: the MSAA proxy plus the annotation.
+        let client = std::thread::spawn(move || {
+            let _com = ComInit::mta();
+            unsafe {
+                let u: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
+                let walk = u.RawViewWalker().unwrap();
+                let mut out = Vec::new();
+                let mut k = walk.GetFirstChildElement(&u.ElementFromHandle(HWND(target as *mut _)).unwrap()).ok();
+                while let Some(e) = k {
+                    let get = |id| i4(&e.GetCurrentPropertyValue(id).unwrap());
+                    out.push((e.CurrentName().unwrap().to_string(), get(UIA_PositionInSetPropertyId), get(UIA_SizeOfSetPropertyId)));
+                    k = walk.GetNextSiblingElement(&e).ok();
+                }
+                out
+            }
+        });
+        while !client.is_finished() {
+            pump();
+            std::thread::yield_now();
+        }
+        let got = client.join().unwrap();
+        assert_eq!(got, [("A", 1, 3), ("B", 2, 3), ("C", 3, 3), ("New", 0, 0)].map(|(n, p, s)| (n.to_string(), p, s)));
         unsafe { DestroyWindow(h).unwrap() };
     }
 

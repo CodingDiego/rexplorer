@@ -1195,7 +1195,8 @@ unsafe fn acc_tree(hwnd: HWND, s: &State, t: &mut access::Tree) {
         let x = s.entry(e)?;
         let description = if e < nt { x.subtitle.clone() } else { std::iter::once(&x.subtitle).chain(&x.cells).filter(|c| !c.is_empty()).cloned().collect::<Vec<_>>().join(", ") };
         Some(access::Item {
-            name: x.name.clone(),
+            // A tile's second line in its name too: screen readers read the name, not the description, by default.
+            name: if e < nt && !x.subtitle.is_empty() { format!("{}, {}", x.name, x.subtitle) } else { x.name.clone() },
             description,
             role: ROLE_SYSTEM_LISTITEM,
             state: STATE_SYSTEM_SELECTABLE | if s.selected[e] { STATE_SYSTEM_SELECTED } else { 0 },
@@ -2236,7 +2237,15 @@ mod tests {
             );
             let acc = object(h);
             let k = kids(&acc);
-            assert_eq!(k.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), ["T0", "T1", "Recent", "Favorites", "Shared", "r0.txt", "r1.txt"]);
+            // A tile's second line is in its name, where a screen reader reads it by default.
+            let names = ["T0", "T1, Docs", "Recent", "Favorites", "Shared", "r0.txt", "r1.txt"];
+            assert_eq!(k.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), names);
+            // Tiles, pills and recent rows are three sets ("2 of 2", "1 of 3", ...); the scroll bar is not ours.
+            let u = uia_kids(h);
+            assert_eq!(
+                u.iter().filter(|k| names.contains(&k.0.as_str())).map(|k| (k.0.as_str(), k.1, k.2)).collect::<Vec<_>>(),
+                [("T0", 1, 2), ("T1, Docs", 2, 2), ("Recent", 1, 3), ("Favorites", 2, 3), ("Shared", 3, 3), ("r0.txt", 1, 2), ("r1.txt", 2, 2)]
+            );
             assert_eq!(
                 k.iter().map(|k| k.role).collect::<Vec<_>>(),
                 [ROLE_SYSTEM_LISTITEM, ROLE_SYSTEM_LISTITEM, ROLE_SYSTEM_PAGETAB, ROLE_SYSTEM_PAGETAB, ROLE_SYSTEM_PAGETAB, ROLE_SYSTEM_LISTITEM, ROLE_SYSTEM_LISTITEM]

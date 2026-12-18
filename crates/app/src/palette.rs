@@ -9,7 +9,7 @@ use rexplorer_core::access;
 use rexplorer_core::i18n::tr;
 use rexplorer_core::fuzzy::{Candidate, rank};
 use rexplorer_core::settings::Theme;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{ROLE_SYSTEM_LIST, ROLE_SYSTEM_LISTITEM};
@@ -139,6 +139,8 @@ struct State {
     width: i32,
     picked: Option<String>,
     tracking: bool,
+    /// Where the pointer was at the last mouse move (at first, where it rested when the popup opened).
+    pointer: POINT,
     closing: bool,
     acc: Option<access::Server>,
 }
@@ -174,6 +176,8 @@ pub fn open(parent: HWND, id: usize, candidates: Vec<Candidate>, t: &Theme, font
         let y = (pr.top + sc(TOP_GAP, dpi)).clamp(work.top, (work.bottom - height_for(1, dpi)).max(work.top));
         model.limit(rows_that_fit(y, work.bottom, dpi));
         let ht = height_for(model.results().len(), dpi);
+        let mut pointer = POINT::default();
+        let _ = GetCursorPos(&mut pointer);
         // shortcut: if CreateWindowExW fails before WM_NCCREATE this Box leaks; negligible.
         let st = Box::into_raw(Box::new(State {
             model,
@@ -187,6 +191,7 @@ pub fn open(parent: HWND, id: usize, candidates: Vec<Candidate>, t: &Theme, font
             width: wd,
             picked: None,
             tracking: false,
+            pointer,
             closing: false,
             acc: None,
         }));
@@ -351,6 +356,8 @@ unsafe fn acc_tree(hwnd: HWND, st: *mut State, t: &mut access::Tree) {
     let _ = GetClientRect(hwnd, &mut rc);
     t.name = tr("pal.name").into();
     t.role = ROLE_SYSTEM_LIST;
+    t.focusable = true;
+    t.focus = (!s.model.results().is_empty()).then(|| s.model.selected());
     for (i, &ci) in s.model.results().iter().enumerate() {
         let c = &s.model.cands[ci];
         t.items.push(access::Item {
@@ -417,8 +424,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_APP_KEY => {
             match VIRTUAL_KEY(wparam.0 as u16) {
                 VK_UP | VK_DOWN => {
+                    let was = (*st).model.selected();
                     (*st).model.move_sel(if wparam.0 as u16 == VK_UP.0 { -1 } else { 1 });
                     let _ = InvalidateRect(Some(hwnd), None, false);
+                    // The row the arrows reached takes the focus a screen reader follows; typing stays in the search box.
+                    if (*st).model.selected() != was {
+                        access::event(EVENT_OBJECT_FOCUS, hwnd, Some((*st).model.selected()));
+                    }
                     selection_changed(hwnd, st);
                 }
                 VK_RETURN => confirm(hwnd, st),
@@ -439,7 +451,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
                 (*st).tracking = TrackMouseEvent(&mut tme).is_ok();
             }
-            if let Some(row) = row_under(st, lparam) {
+            // Windows sends a move when the popup opens under a resting pointer: only a real move highlights a row,
+            // or the arrows would start from wherever the pointer happened to be.
+            let mut at = POINT::default();
+            let moved = GetCursorPos(&mut at).is_ok() && std::mem::replace(&mut (*st).pointer, at) != at;
+            if moved && let Some(row) = row_under(st, lparam) {
                 let delta = row as i32 - (*st).model.selected() as i32;
                 if delta != 0 {
                     (*st).model.move_sel(delta);
@@ -646,6 +662,7 @@ mod tests {
             assert_eq!([k[0].name.as_str(), k[1].name.as_str()], ["Documents", "Downloads"]);
             assert_eq!(k[0].description, "C:\\Documents");
             assert!(k.iter().all(|k| k.role == ROLE_SYSTEM_LISTITEM));
+            assert!(k.iter().all(|k| k.state & windows::Win32::UI::Controls::STATE_SYSTEM_FOCUSABLE.0 != 0));
             assert_ne!(k[0].state & STATE_SYSTEM_SELECTED, 0);
             assert_eq!(k[1].state & STATE_SYSTEM_SELECTED, 0);
             let mut rc = RECT::default();
@@ -656,8 +673,20 @@ mod tests {
             assert_eq!((r0.name.as_str(), r0.role), ("Command palette", ROLE_SYSTEM_LIST));
             let hk = hook();
             SendMessageW(p, WM_APP_KEY, Some(WPARAM(VK_DOWN.0 as usize)), None);
-            assert!(hk.take().contains(&(EVENT_OBJECT_SELECTION, p, 2)));
+            let ev = hk.take();
+            assert!(ev.contains(&(EVENT_OBJECT_FOCUS, p, 2)) && ev.contains(&(EVENT_OBJECT_SELECTION, p, 2)), "{ev:?}");
+            // At the last row Down moves nothing: no focus event to repeat it.
+            SendMessageW(p, WM_APP_KEY, Some(WPARAM(VK_DOWN.0 as usize)), None);
+            assert!(!hk.take().iter().any(|e| e.0 == EVENT_OBJECT_FOCUS));
             drop(hk);
+            // The highlighted row is focused while the keyboard is in the palette's search box, which keeps it.
+            let k = kids(&acc);
+            let in_box = IsChild(p, GetFocus()).as_bool();
+            assert_eq!(k.iter().map(|k| k.state & STATE_SYSTEM_FOCUSED != 0).collect::<Vec<_>>(), [false, in_box]);
+            // A UI Automation client sees the rows as a list's items, "2 of 2" selected (the search box is a child too).
+            let u = uia_kids(p);
+            let rows: Vec<_> = u.iter().filter(|k| k.0.starts_with("Do")).map(|k| (k.0.as_str(), k.1, k.2, k.3)).collect();
+            assert_eq!(rows, [("Documents", 1, 2, false), ("Downloads", 2, 2, true)]);
             assert!(IsWindow(Some(p)).as_bool());
             invoke(&acc, 2).unwrap();
             assert_eq!(NOTES.with(|n| n.borrow().clone()), [(PN_PICK, Some("C:\\Downloads".to_string()))]);

@@ -6,6 +6,20 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 
 ## Unreleased
 
+- Screen readers now hear where an item stands ("3 of 12") for tabs, address crumbs, toolbar buttons, sidebar rows,
+  Home tiles, pills and recent files, and command palette results.
+- In the command palette each result is its own item for a screen reader, and moving with the arrow keys reads the
+  highlighted result while typing stays in the search box. A Home tile's second line is read with its name.
+- After Send to > Compressed (zipped) folder, the new zip is selected on its own and its name is ready to edit, as
+  in Windows Explorer.
+- Fixed: the command palette highlighted the result under the mouse pointer as it opened, although the pointer had
+  not moved.
+- Fixed (in 1.0.0 too): making rexplorer the default file manager, or removing it, could replace or delete the
+  setting of another file manager whose name contains "rexplorer", such as Better Explorer.
+- Fixed (in 1.0.0 too): `rexplorer --import-explorer --quiet` runs without showing a window, so
+  `install.ps1 -Quiet -ImportExplorer` no longer waits forever on an unattended machine.
+- Fixed (in 1.0.0 too): a language file named with a region, such as `pt_BR.ini`, `pt-BR.ini` or `PT-br.ini`, is
+  used for that language instead of falling back to English.
 - Fixed (in 1.0.0 too): `master-install.ps1` never returned after making rexplorer the default file manager. It
   waited for the desktop helper, which keeps running; the install itself was complete. `install.ps1` had the same
   wait after an update.

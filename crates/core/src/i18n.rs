@@ -81,13 +81,13 @@ impl Table {
         Table { map, rtl: lang.and_then(direction).unwrap_or(false) }
     }
 
-    /// English, the built-in table for `code`, then `<dir>\lang\<code>.ini` when it exists, is UTF-8 and under 1 MiB.
-    /// An emptied value in that file keeps the text under it.
+    /// English, the built-in table for `code`, then the `<dir>\lang\*.ini` whose stem is `code` (any case, `_` or `-`)
+    /// when it is UTF-8 and under 1 MiB. An emptied value in that file keeps the text under it.
     pub fn load(dir: &Path, code: &str) -> Table {
-        let code = code.to_ascii_lowercase();
+        let code = code.to_ascii_lowercase().replace('_', "-");
         let mut t = Table::new(BUILTIN.iter().find(|(c, _)| *c == code).map(|(_, s)| *s));
-        let p = dir.join("lang").join(format!("{code}.ini"));
-        if std::fs::metadata(&p).is_ok_and(|m| m.len() <= 1 << 20)
+        if let Some(p) = lang_files(dir).find_map(|(c, p)| (c == code).then_some(p))
+            && std::fs::metadata(&p).is_ok_and(|m| m.len() <= 1 << 20)
             && let Ok(text) = std::fs::read_to_string(&p)
         {
             t.map.extend(Table::parse(&text).into_iter().filter(|(_, v)| !v.is_empty()));
@@ -131,18 +131,21 @@ impl Table {
     }
 }
 
-/// `en`, `es` and the lowercase stems of `<dir>\lang\*.ini`.
+/// The files of `<dir>\lang\*.ini` with their code: the stem in lowercase with `_` as `-` (`pt_BR.ini` is `pt-br`).
+fn lang_files(dir: &Path) -> impl Iterator<Item = (String, std::path::PathBuf)> {
+    std::fs::read_dir(dir.join("lang")).into_iter().flatten().flatten().filter_map(|e| {
+        let p = e.path();
+        let code = p.file_stem()?.to_str()?.to_ascii_lowercase().replace('_', "-");
+        p.extension().is_some_and(|x| x.eq_ignore_ascii_case("ini")).then_some((code, p))
+    })
+}
+
+/// `en`, `es` and the codes of `<dir>\lang\*.ini`.
 pub fn available(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = BUILTIN.iter().map(|(c, _)| c.to_string()).collect();
-    for e in std::fs::read_dir(dir.join("lang")).into_iter().flatten().flatten() {
-        let p = e.path();
-        if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("ini"))
-            && let Some(s) = p.file_stem().and_then(|s| s.to_str())
-        {
-            let s = s.to_ascii_lowercase();
-            if !v.contains(&s) {
-                v.push(s);
-            }
+    for (s, _) in lang_files(dir) {
+        if !v.contains(&s) {
+            v.push(s);
         }
     }
     v
@@ -350,6 +353,23 @@ mod tests {
         assert_eq!(resolve("ES", "en-US", &a(&["en", "es"])), "es");
         assert_eq!(resolve("de", "es-ES", &a(&["en", "es"])), "en");
         assert_eq!(resolve("", "es-ES", &a(&["en", "es"])), "es");
+    }
+
+    #[test]
+    fn a_regional_file_is_picked_whatever_its_case_or_separator() {
+        for name in ["pt_BR.ini", "pt-BR.ini", "PT-br.ini"] {
+            let tag = format!("regional-{name}");
+            let d = tmp(&tag);
+            std::fs::create_dir_all(d.join("lang")).unwrap();
+            std::fs::write(d.join("lang").join(name), "num.decimal=R\n").unwrap();
+            for (setting, system) in [("system", "pt-BR"), ("pt_BR", "en-US")] {
+                let code = resolve(setting, system, &available(&d));
+                assert_eq!(code, "pt-br", "{name} {setting} {system}");
+                assert_eq!(Table::load(&d, &code).get("num.decimal"), "R", "{name}");
+            }
+            assert_eq!(Table::load(&d, "pt_BR").get("num.decimal"), "R", "{name}");
+            cleanup(&tag);
+        }
     }
 
     #[test]

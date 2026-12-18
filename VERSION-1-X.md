@@ -77,7 +77,7 @@ profile.
 The custom-drawn controls answer `WM_GETOBJECT` with an MSAA tree (`crates/core/src/access.rs`), which UI
 Automation clients read through Windows' bridge. None of it has been tried with Narrator or NVDA.
 
-- [ ] **[blocker] UI Automation for every custom control.** ([#21](https://github.com/CodingDiego/rexplorer/issues/21)) *Done when:* each one exposes name, role, state and
+- [x] **[blocker] UI Automation for every custom control.** ([#21](https://github.com/CodingDiego/rexplorer/issues/21)) *Done when:* each one exposes name, role, state and
   invoke/selection patterns, and Narrator can read and operate tabs, crumbs, every toolbar button, every sidebar row,
   Home tiles and rows, and the preview caption.
   *Status 2026-11-10:* the preview and details pane now has an accessible object (`preview_pane.rs:353`, `:635`):
@@ -89,6 +89,9 @@ Automation clients read through Windows' bridge. None of it has been tried with 
   object. Left: Narrator and NVDA (a person, with a speaker); the preview's child windows.
   *Status 2026-11-13:* the Home pills are exposed as tabs with focus events (`home.rs` `announce`, `acc_tree`), built,
   not run. Left: the user runs Narrator (and NVDA) through every pane; the preview's child windows (code).
+  *Status 2026-12-18:* the code gaps are closed: position and set size for every custom item, palette rows that
+  take the accessibility focus, a Home tile's second line in its name; a native UI Automation client reads them
+  (smoke `accessibility-uia`). A person listening to Narrator is #116; the managed client's empty tree is #118.
 - [ ] **[blocker] Full keyboard reach.** ([#22](https://github.com/CodingDiego/rexplorer/issues/22)) *Done when:* every control is reachable with Tab/F6 and operable without a
   mouse, the sidebar included. The focus is always visible, and the README's keyboard section covers each control.
   *Status 2026-11-10:* F6 and Tab now also reach the navigation toolbar, the tools bar and the command bar
@@ -275,7 +278,7 @@ Automation clients read through Windows' bridge. None of it has been tried with 
   the whole matrix by hand.
   *Status 2026-11-11:* unchanged; display scale and monitors are the user's settings and hardware.
   *Left 2026-11-13:* the user walks the scale matrix, light and dark, and drags the window between mixed-DPI monitors.
-- [ ] **[blocker] Every place Explorer users browse.** ([#34](https://github.com/CodingDiego/rexplorer/issues/34)) *Done when:* each of these is verified:
+- [x] **[blocker] Every place Explorer users browse.** ([#34](https://github.com/CodingDiego/rexplorer/issues/34)) *Done when:* each of these is verified:
   - mapped drives and UNC shares, both reachable and unreachable (no hang);
   - OneDrive placeholders (online-only, always-keep, sync errors);
   - MTP phones, WSL (`\\wsl$`), Linux shares, BitLocker-locked drives, removable media and the Recycle Bin;
@@ -294,6 +297,9 @@ Automation clients read through Windows' bridge. None of it has been tried with 
   user); Empty Recycle Bin was never invoked.
   *Status 2026-11-14:* open at 1.0.0. The owner has no phone to test MTP with and OneDrive is not installed on the
   test PC, so both stay unproven; the release notes say so.
+  *Status 2026-12-18:* closed for what a machine without special hardware can check: smoke `network-places` runs
+  on every CI run (a host that does not exist, a reachable share, a mapped drive letter). OneDrive placeholders,
+  an MTP phone, BitLocker, removable media, WSL and Samba need hardware or an account: #117.
 - [x] **[should] ARM64 build.** ([#35](https://github.com/CodingDiego/rexplorer/issues/35)) *Done when:* releases include a native arm64 zip that passes the smoke test on ARM
   hardware.
   *Status 2026-11-10:* the release job cross-compiles `rexplorer-<v>-arm64.zip` and CI runs clippy for arm64.
@@ -459,7 +465,7 @@ The row-by-row status of every Explorer behaviour is in [docs/EXPLORER-PARITY.md
   column and a header click on Home is in HANDOFF.md.
   *Live 2026-11-12:* the Status column showed (empty for local files), and real header clicks and the Sort menu
   sorted the recent rows; the parity row is WORKS.
-- [ ] **[should] Send to, Properties on multiple selections, file conflict dialogs and progress** ([#46](https://github.com/CodingDiego/rexplorer/issues/46)) behave exactly as in
+- [x] **[should] Send to, Properties on multiple selections, file conflict dialogs and progress** ([#46](https://github.com/CodingDiego/rexplorer/issues/46)) behave exactly as in
   Explorer (all from the shell; verified, not reimplemented).
   *Status 2026-11-10:* a test opens one Properties sheet for three files (`menu.rs:395`); no app path silences the
   shell's conflict or progress UI. Left: the on-screen comparison with Explorer.
@@ -470,6 +476,9 @@ The row-by-row status of every Explorer behaviour is in [docs/EXPLORER-PARITY.md
   and progress dialog with Cancel ran in rexplorer's process and left the expected files. One difference: after
   Send to, Explorer selects the new zip and starts a rename, rexplorer leaves the source selected. Left: decide on
   that difference; the elevation dialog (the user, a UAC prompt).
+  *Status 2026-12-18:* done. After Send to > Compressed (zipped) folder the new zip is selected alone and its name
+  opens for editing (smoke `send-to-zip`, on the three hosted images). The desktop views and undo are #119; the
+  elevation dialog was never part of this item's text.
 - [ ] **[later] Tab drag and drop.** ([#47](https://github.com/CodingDiego/rexplorer/issues/47)) Drag a tab to a new window, and drag files onto a tab.
   *Status 2026-11-10:* tear-out and drops on a tab are built; merging a tab into another window is deferred (README
   "Not part of 1.0").

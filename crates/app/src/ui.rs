@@ -1006,8 +1006,8 @@ unsafe fn offer_rollback(
 }
 
 /// --import-explorer: copies Windows Explorer's settings (read only) into the profile's keys in settings.ini,
-/// after a dated backup, and reports what was imported and skipped. True unless writing failed.
-pub(crate) unsafe fn import_explorer_flow(profile: Option<&str>, overwrite: bool) -> bool {
+/// after a dated backup, and reports what was imported and skipped (unless `quiet`). True unless writing failed.
+pub(crate) unsafe fn import_explorer_flow(profile: Option<&str>, overwrite: bool, quiet: bool) -> bool {
     use rexplorer_core::import_explorer as ie;
     let dir = settings::dir();
     Settings::ensure_files(&dir);
@@ -1043,8 +1043,10 @@ pub(crate) unsafe fn import_explorer_flow(profile: Option<&str>, overwrite: bool
             ],
         )
     };
-    let h = HSTRING::from(text);
-    MessageBoxW(None, PCWSTR(h.as_ptr()), w!("rexplorer"), crate::rtl::message_box() | MB_OK | if ok { MB_ICONINFORMATION } else { MB_ICONERROR });
+    if !quiet {
+        let h = HSTRING::from(text);
+        MessageBoxW(None, PCWSTR(h.as_ptr()), w!("rexplorer"), crate::rtl::message_box() | MB_OK | if ok { MB_ICONINFORMATION } else { MB_ICONERROR });
+    }
     ok
 }
 

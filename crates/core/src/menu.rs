@@ -12,7 +12,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DeleteMenu, DestroyMenu, GET_MENU_DEFAULT_ITEM_FLAGS, GMDI_GOINTOPOPUPS, GetMenuDefaultItem, GetMenuItemCount, GetMenuItemID,
-    GetMenuItemInfoW, GetMenuStringW, GetSubMenu, HMENU, InsertMenuItemW, InsertMenuW, MENUITEMINFOW, MF_BYPOSITION, MF_POPUP, MF_STRING, MFT_SEPARATOR, MFT_STRING, MIIM_BITMAP, MIIM_FTYPE, MIIM_ID, MIIM_STRING, SW_SHOWNORMAL, TPM_LAYOUTRTL, TPM_RETURNCMD,
+    GetMenuItemInfoW, GetMenuStringW, GetSubMenu, HMENU, InsertMenuItemW, InsertMenuW, MENUITEMINFOW, MF_BYCOMMAND, MF_BYPOSITION, MF_POPUP, MF_STRING, MFT_SEPARATOR, MFT_STRING, MIIM_BITMAP, MIIM_FTYPE, MIIM_ID, MIIM_STRING, SW_SHOWNORMAL, TPM_LAYOUTRTL, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_INITMENUPOPUP,
 };
 use windows::core::{HSTRING, Interface, PCSTR, PCWSTR, PSTR, PWSTR, Result};
@@ -43,6 +43,8 @@ pub enum Picked {
     Delete,
     /// An entry of the New submenu, already run: the view renames and records what appears.
     New,
+    /// Send to's zip entry, already run: the shell writes the zip after this returns, the view renames it when it appears.
+    SentToZip,
     Cancelled,
     /// One of the caller's own entries of a `show_in` menu: its id minus `OWN_FIRST`.
     Own(usize),
@@ -177,11 +179,19 @@ impl ContextMenu {
                 return Ok(Picked::Delete);
             }
             let new = self.in_new_menu(menu, picked);
+            // Send to's entries have no verb: only then is the Send to folder read.
+            let zip = !new && verb.is_empty() && is_send_to_zip(menu, picked);
             if verb.eq_ignore_ascii_case("properties") && self.scattered_properties()? {
                 return Ok(Picked::Invoked(verb));
             }
             self.invoke_id(hwnd, id, Some(POINT { x, y }), false)?;
-            Ok(if new { Picked::New } else { Picked::Invoked(verb) })
+            Ok(if new {
+                Picked::New
+            } else if zip {
+                Picked::SentToZip
+            } else {
+                Picked::Invoked(verb)
+            })
         }
     }
 
@@ -528,6 +538,18 @@ impl ContextMenu {
         }
         None
     }
+}
+
+/// Whether command `id` of `menu` is Send to's zip entry. Its entries have no verb and localized words: the entry
+/// is the one shown by the display name of the zip target in the user's SendTo folder.
+unsafe fn is_send_to_zip(menu: HMENU, id: u32) -> bool {
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetMenuStringW(menu, id, Some(&mut buf), MF_BYCOMMAND) }.max(0) as usize;
+    let text = String::from_utf16_lossy(&buf[..n]).replace('&', "");
+    !text.is_empty()
+        && ShellFolder::parse("shell:sendto")
+            .and_then(|f| f.enumerate())
+            .is_ok_and(|items| items.iter().any(|i| i.parsing_name().to_lowercase().ends_with(".zfsendtotarget") && i.display_name() == text))
 }
 
 impl Drop for ContextMenu {

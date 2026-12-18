@@ -39,9 +39,18 @@ pub fn command_keys(base: &str) -> Vec<(HSTRING, bool)> {
     classes.chain(verbs).collect()
 }
 
-/// True when a command or path value names rexplorer (ours to replace or remove).
+/// True when a command or path value names a file whose name starts with `rexplorer` and ends in `.exe` (ours to
+/// replace or remove: 0.1.4 to 0.2.0 registered the exe they ran from, such as `rexplorer (1).exe`), not merely a
+/// name containing it such as `BetterExplorer.exe`. It is the regex `(^|[\\/"])rexplorer[^\\/"]*\.exe($|["\s])`,
+/// case-insensitive, as restore-explorer.ps1's `Test-Ours` has it.
 pub(crate) fn is_ours(value: &str) -> bool {
-    value.to_lowercase().contains("rexplorer")
+    let v = value.to_lowercase();
+    v.match_indices("rexplorer").any(|(i, m)| {
+        let tail = &v[i + m.len()..];
+        let name = &tail[..tail.find(['\\', '/', '"']).unwrap_or(tail.len())];
+        v[..i].chars().next_back().is_none_or(|c| matches!(c, '\\' | '/' | '"'))
+            && name.match_indices(".exe").any(|(k, _)| tail[k + 4..].chars().next().is_none_or(|c| c == '"' || c.is_whitespace()))
+    })
 }
 
 pub(crate) fn key_exists(key: &str) -> bool {
@@ -73,7 +82,7 @@ fn has_content(key: &HSTRING) -> bool {
     !ok || subkeys + values > 0
 }
 
-/// A key that holds anything but a default value naming rexplorer is another program's.
+/// A key that holds anything but a default value naming rexplorer.exe is another program's.
 pub(crate) fn is_foreign(key: &HSTRING) -> bool {
     !read_default(key).is_some_and(|v| is_ours(&v)) && has_content(key)
 }
@@ -314,6 +323,32 @@ mod tests {
         assert_eq!(read_raw(&key, w!("NoModify")), None);
         delete_value(&HSTRING::from(format!(r"{base}\missing")), w!("x")).unwrap();
         cleanup(&root);
+    }
+
+    #[test]
+    fn is_ours_needs_a_rexplorer_exe_file() {
+        let exe = Path::new(r"C:\Users\u\AppData\Local\Programs\rexplorer\rexplorer.exe");
+        let mut ours: Vec<String> = writes(REAL_BASE, exe).into_iter().map(|(_, _, v)| v).filter(|v| !v.is_empty()).collect();
+        // App Paths' default and DisplayIcon (bare path), UninstallString, and other spellings of a path to it.
+        let e = exe.display();
+        ours.extend([e.to_string(), format!(r#""{e}" --uninstall --quiet"#), format!("{e} %1")]);
+        ours.extend([r"C:/x/REXPLORER.EXE", "rexplorer.exe"].map(String::from));
+        // An exe registered under the name it was downloaded as.
+        ours.extend([r#""C:\Users\u\Downloads\rexplorer (1).exe" "%1""#, r"C:\x\rexplorer-0.2.0.exe", r"C:\x\rexplorer-1.1.0-x64.exe"].map(String::from));
+        for v in &ours {
+            assert!(is_ours(v), "{v}");
+        }
+        for v in [
+            r#""C:\Program Files\BetterExplorer\BetterExplorer.exe" "%1""#,
+            r"C:\x\myrexplorer.exe",
+            r"C:\rexplorer-old\other.exe",
+            r"C:\rexplorer\rexplorer.exe.bak",
+            r"C:\x\rexplorer.cmd",
+            "rexplorer",
+            "",
+        ] {
+            assert!(!is_ours(v), "{v}");
+        }
     }
 
     #[test]

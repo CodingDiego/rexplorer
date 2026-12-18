@@ -997,6 +997,8 @@ mod tests {
             assert_eq!((k[3].rect.left, k[3].rect.right), (r.left, r.right));
             let r0 = root(&acc);
             assert_eq!((r0.name.as_str(), r0.role), ("Tabs", ROLE_SYSTEM_PAGETABLIST));
+            // A screen reader's "2 of 3": New tab is not one of the tabs.
+            assert_eq!(uia_kids(tabs).iter().map(|k| (k.0.as_str(), k.1, k.2)).collect::<Vec<_>>(), [("a", 1, 3), ("b", 2, 3), ("c", 3, 3), ("New tab", 0, 0)]);
             NOTES.with_borrow_mut(|c| c.clear());
             invoke(&acc, 2).unwrap();
             assert_eq!(NOTES.with_borrow(|c| c.clone()), [(TN_SELECT, 1)]);

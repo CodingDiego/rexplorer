@@ -74,7 +74,9 @@ try {
   $HKCU = [Microsoft.Win32.Registry]::CurrentUser
   $baseLen = $RegBase.Length
 
-  function Test-Ours($v) { ($v -is [string]) -and $v.ToLowerInvariant().Contains('rexplorer') }
+  # register.rs is_ours(): the value names a file rexplorer*.exe (0.1.4 to 0.2.0 registered the exe as downloaded,
+  # such as "rexplorer (1).exe"), not BetterExplorer.exe or myrexplorer.exe.
+  function Test-Ours($v) { ($v -is [string]) -and $v -match '(^|[\\/"])rexplorer[^\\/"]*\.exe($|["\s])' }
   function Test-Mine($key) { $key.StartsWith("$RegBase\", [StringComparison]::OrdinalIgnoreCase) }
   # A record is a file in a user-writable folder; like install.rs revert(), it may name only the keys rexplorer
   # writes ($KnownKeys and the Apps and Features entry), with -Parents also an empty key on the way to one.

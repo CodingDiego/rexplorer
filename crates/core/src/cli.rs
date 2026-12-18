@@ -729,7 +729,7 @@ mod tests {
         assert!(line("--unregister").contains("back to Windows Explorer") && line("--unregister").contains("--register"), "{u}");
         assert!(line("--uninstall ").contains("back to Explorer"), "{u}");
         let quiet = line("--quiet");
-        assert!(["--install", "--uninstall", "--register", "--unregister"].iter().all(|f| quiet.contains(f)), "{quiet}");
+        assert!(["--install", "--uninstall", "--register", "--unregister", "--import-explorer"].iter().all(|f| quiet.contains(f)), "{quiet}");
         let a = p(&["--register", "--quiet"]).unwrap();
         assert!(a.register && a.quiet && !a.install);
     }
