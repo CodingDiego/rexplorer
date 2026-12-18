@@ -2382,9 +2382,10 @@ Run-Check 'look-text-size' {
         $null = [RexSmoke.Move]::MoveWindow($script:main, 20, 10, 1400, 780, $true)
         $list = Get-List $script:main
         $null = Wait-Until { (Get-Count $script:main) -eq 7 } 5000; Start-Sleep -Milliseconds 500
+        # The hook answers -1 while a reload of the folder is under way (seen once on a hosted runner): asked until it answers.
+        $null = Wait-Until { $script:chev = [int][W]::SendMessage($list, 0x8062, [IntPtr]0, [IntPtr]::Zero); $script:chev -ge 0 } 3000
         $g = Get-Rect $list 0x1062 0 1; $row = [W]::ItemRect($list, 0)
-        $c = [int][W]::SendMessage($list, 0x8062, [IntPtr]0, [IntPtr]::Zero)
-        $out["chevron$scale"] = ($c -band 0xFFFF) - $g.L
+        $out["chevron$scale"] = ($script:chev -band 0xFFFF) - $g.L
         $out["header$scale"] = $g.B - $g.T; $out["row$scale"] = $row.B - $row.T
         if ($scale -eq '225') {
           $null = Send-Command 66
