@@ -29,7 +29,8 @@ message.
 
 Fuzzing: [fuzz/README.md](fuzz/README.md) has the targets and commands (nightly and `cargo-fuzz`). The weekly
 "Fuzz and soak" workflow runs every target with `--sanitizer none`; reproduce a crash it uploads with the same
-flag. A crash becomes a test in `crates/core/src/fuzz.rs` (or the session test) before the parser is fixed.
+flag. Every pull request only type-checks the targets (the `clippy` job). A crash becomes a test in
+`crates/core/src/fuzz.rs` (or the session test) before the parser is fixed.
 
 ## Rules for changes
 
