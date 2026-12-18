@@ -2179,8 +2179,8 @@ pub(crate) fn skip_crashed(saved: Vec<String>) -> Vec<String> {
 pub(crate) unsafe fn save_session(app: *mut App) {
     if (*app).restartable {
         let names: Vec<&str> = (*app).tabs.iter().map(|t| t.name.as_str()).collect();
-        let line = session::restart_command((*app).secondary, &names);
-        let _ = windows::Win32::System::Recovery::RegisterApplicationRestart(&HSTRING::from(line.as_str()), session::RESTART_FLAGS);
+        let line = crate::instance::restart_command((*app).secondary, &names);
+        let _ = windows::Win32::System::Recovery::RegisterApplicationRestart(&HSTRING::from(line.as_str()), crate::instance::RESTART_FLAGS);
     }
     if (*app).secondary {
         return;

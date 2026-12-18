@@ -244,6 +244,30 @@ pub fn open_default_app(path: &Path) -> Result<()> {
     if r.0 as isize > 32 { Ok(()) } else { Err(Error::from(E_FAIL)) }
 }
 
+/// Windows starts the app again after a restart for an update or a patch, never after a crash or a hang (the crash
+/// handler's `--recover` does that).
+pub const RESTART_FLAGS: windows::Win32::System::Recovery::REGISTER_APPLICATION_RESTART_FLAGS =
+    windows::Win32::System::Recovery::REGISTER_APPLICATION_RESTART_FLAGS(windows::Win32::System::Recovery::RESTART_NO_CRASH.0 | windows::Win32::System::Recovery::RESTART_NO_HANG.0);
+
+/// The arguments Windows restarts a window's process with: the main window `--restart` (its tabs are in the session
+/// file); a separate window `--new-window` and its tabs' places, those a command line may carry (`new_window_args`),
+/// as many as fit Windows' 1024 characters.
+pub fn restart_command(secondary: bool, names: &[&str]) -> String {
+    if !secondary {
+        return "--restart".into();
+    }
+    let mut line = String::from("--new-window");
+    for n in names {
+        let Some(place) = new_window_args(n).into_iter().nth(1) else { continue };
+        let arg = format!(" {}", rexplorer_core::crash::quote_arg(&place));
+        if line.len() + arg.len() >= 1024 {
+            break;
+        }
+        line.push_str(&arg);
+    }
+    line
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,5 +446,32 @@ mod tests {
     #[test]
     fn find_main_window_no_panic() {
         let _ = find_main_window();
+    }
+
+    #[test]
+    fn restart_command_brings_back_the_window() {
+        assert_eq!(restart_command(false, &[r"C:\x", "y"]), "--restart", "the main window's tabs are in the session file");
+        assert_eq!(restart_command(true, &[r"C:\", r"C:\a b", "ftp://bob:pw@h/", ""]), r#"--new-window "C:\\" "C:\a b""#, "no password, a root's quote kept");
+        let v: Vec<u16> = format!("x {}\0", restart_command(true, &[r"C:\", r"D:\a b\"])).encode_utf16().collect();
+        let mut n = 0;
+        let argv = unsafe { windows::Win32::UI::Shell::CommandLineToArgvW(windows::core::PCWSTR(v.as_ptr()), &mut n) };
+        let got: Vec<String> = (1..n as usize).map(|i| unsafe { (*argv.add(i)).to_string().unwrap() }).collect();
+        unsafe { windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(argv as _))) };
+        assert_eq!(got, ["--new-window", r"C:\", r"D:\a b\"]);
+        let long = "C:\\".to_string() + &"a".repeat(200);
+        assert!(restart_command(true, &[long.as_str(); 10]).len() < 1024, "Windows' limit");
+    }
+
+    #[test]
+    fn the_restart_registration_reads_back() {
+        use windows::Win32::System::Recovery::GetApplicationRestartSettings;
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let line = restart_command(true, &[r"C:\Windows"]);
+        unsafe { windows::Win32::System::Recovery::RegisterApplicationRestart(&windows::core::HSTRING::from(line.as_str()), RESTART_FLAGS) }.unwrap();
+        let (mut buf, mut len, mut flags) = ([0u16; 1024], 1024u32, 0u32);
+        unsafe { GetApplicationRestartSettings(GetCurrentProcess(), Some(windows::core::PWSTR(buf.as_mut_ptr())), &mut len, Some(&mut flags)) }.unwrap();
+        let _ = unsafe { windows::Win32::System::Recovery::UnregisterApplicationRestart() };
+        assert_eq!(String::from_utf16_lossy(&buf[..len as usize]).trim_end_matches('\0'), line);
+        assert_eq!(flags, 3, "RESTART_NO_CRASH | RESTART_NO_HANG: an update or a patch only");
     }
 }
