@@ -494,7 +494,7 @@ and one `[profile <name>]` section per profile.
 | Key | Type | Default | Effect |
 |---|---|---|---|
 | `profile` | name | `default` | Which `[profile <name>]` is active. A name with no section uses the first profile. `--profile <name>` picks one for a single start. |
-| `language` | `system`, `en`, `es` or a code with a `lang\<code>.ini` | `system` | Language of rexplorer's own text. Applies at the next start. |
+| `language` | `system`, `en`, `es`, `ar` or a code with a `lang\<code>.ini` | `system` | Language of rexplorer's own text. Applies at the next start. |
 
 `[profile <name>]`:
 
@@ -581,14 +581,14 @@ eye at 225% on Windows 11.
 
 ## Languages
 
-rexplorer speaks English and Spanish. With `language=system` it follows Windows. To choose, set `language=en` or
-`language=es` under `[general]` and restart rexplorer.
+rexplorer speaks English, Spanish and Arabic. With `language=system` it follows Windows. To choose, set
+`language=en`, `language=es` or `language=ar` under `[general]` and restart rexplorer. Arabic lays the window out right
+to left. The Arabic text has not yet been checked by a fluent reader.
 
 To add or change a language, put a UTF-8 file `%APPDATA%\rexplorer\lang\<code>.ini` with `key=text` lines (under
 1 MiB) in place and set `language=<code>`. The key names are in the English file of the source,
 `crates/core/src/lang/en.ini`. Keys you leave out stay in English. A file with a `[meta]` section holding
-`direction=rtl` lays the window out right to left. No such translation ships yet, and that layout has not been
-checked on screen.
+`direction=rtl` lays the window out right to left.
 
 ## Command line
 

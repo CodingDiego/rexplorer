@@ -687,20 +687,25 @@ mod tests {
     }
 
     fn flags(u: &str) -> std::collections::BTreeSet<String> {
-        u.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '/' || c == ',')).filter(|w| w.starts_with("--") || w.starts_with('/')).map(str::to_string).collect()
+        // A comma after a flag belongs to the sentence, and not every language writes it as `,` (Arabic uses `،`).
+        u.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '/' || c == ','))
+            .filter(|w| w.starts_with("--") || w.starts_with('/'))
+            .map(|w| w.trim_end_matches(',').to_string())
+            .collect()
     }
 
     #[test]
-    fn spanish_usage_keeps_every_option() {
-        let es = crate::i18n::Table::new(Some(crate::i18n::ES));
-        let (en, sp) = (usage(), usage_in(&es));
-        assert_ne!(en, sp, "the Spanish table is used");
-        assert_eq!(flags(&en), flags(&sp));
-        assert!(flags(&sp).len() >= 15);
-        assert!(sp.starts_with("rexplorer [options] [folder...]
+    fn translated_usage_keeps_every_option() {
+        for text in [crate::i18n::ES, crate::i18n::AR] {
+            let (en, sp) = (usage(), usage_in(&crate::i18n::Table::new(Some(text))));
+            assert_ne!(en, sp, "the translated table is used");
+            assert_eq!(flags(&en), flags(&sp));
+            assert!(flags(&sp).len() >= 15);
+            assert!(sp.starts_with("rexplorer [options] [folder...]
 "));
-        for o in ["-t", "-h", "<path>", "<text>", "/select,<path>", r"%LOCALAPPDATA%\Programs", "settings.ini"] {
-            assert!(sp.contains(o), "{o}");
+            for o in ["-t", "-h", "<path>", "<text>", "/select,<path>", r"%LOCALAPPDATA%\Programs", "settings.ini"] {
+                assert!(sp.contains(o), "{o}");
+            }
         }
     }
 
@@ -718,7 +723,7 @@ mod tests {
 
     #[test]
     fn usage_columns_align_in_every_language() {
-        for table in [crate::i18n::Table::new(None), crate::i18n::Table::new(Some(crate::i18n::ES))] {
+        for table in [None, Some(crate::i18n::ES), Some(crate::i18n::AR)].map(crate::i18n::Table::new) {
             for l in usage_in(&table).lines().skip(1) {
                 assert!(l.starts_with("  -"), "{l}");
                 assert_eq!(l.chars().nth(21), Some(' '), "{l}");

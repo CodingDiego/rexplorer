@@ -6,6 +6,8 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 
 ## Unreleased
 
+- Arabic (`language=ar`, or `system` on an Arabic Windows), laid out right to left. No fluent reader has checked
+  it yet; the layout was seen on screenshots from a hosted runner.
 - A new install asks whether rexplorer should look for new versions. The box is unchecked; `--check-updates` and
   `--no-check-updates`, or `-CheckUpdates` and `-NoCheckUpdates` in `install.ps1`, answer it ahead of time.
 - Update now: in the installed copy, the update notice can download and install the new version. It asks first, No
