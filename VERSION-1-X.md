@@ -13,7 +13,8 @@ file lists what that promise needs. Every item has a "done when" and its own iss
 Legend: **[blocker]** must be done for 1.0 · **[should]** expected for 1.0 unless explicitly deferred with a reason in
 the release notes · **[later]** fine for 1.x.
 
-A box is ticked only when the code or text that meets its "done when" was read in the tree. *Status 2026-11-10*
+A box is ticked only when the code or text that meets its "done when" was read in the tree, or on a maintainer's
+decision recorded in a *Status 2026-12-18* line (below). *Status 2026-11-10*
 lines record what the v1 release-candidate round (branch `ADD/v1-release-candidate`) built; *Status 2026-11-11*
 lines record what was then run: the whole test suite (233 app, 214 core and 7 data-operation tests, three runs in a
 row), clippy, `scripts/smoke.ps1` (0 FAIL, 2 SKIP that need `-UserState`), and live checks on a copy of the exe,

@@ -96,9 +96,10 @@ more on a scratch install base, 6 built but not proven (UNVERIFIED), 11 PARTIAL.
   on a physical display. At Text size 225 % the wider sidebar takes width from the list, and the arrow of the "Open
   rexplorer to" box in Folder options stays small. Fixed or user-set widths do not grow with the text.
 - Screen readers: NVDA was heard only through its speech log on a hosted runner; nobody has listened, and Narrator
-  was never run. Three smaller things from that log are not fixed: a toolbar menu opened from the
-  keyboard is announced as "Context menu" with no item selected until the first Down; Alt+P says nothing; and the
-  preview pane's caption is not read on its own (selecting a file reads the same name, type and size in the list). A screen reader that does not
+  was never run. Three smaller things from that log are not fixed: the preview pane's caption is not
+  read on its own (selecting a file reads the same name, type and size in the list); a sidebar row was read twice in
+  one place; and a toolbar menu opened from the keyboard is announced as "Context menu" with no item selected until
+  the first Down, while Alt+P says nothing. A screen reader that does not
   bring its own IAccessible2 support into rexplorer's process gets no position from it.
 - Arabic: no person who reads Arabic has checked it; its layout was seen only on screenshots from a hosted runner.
 - Not yet tried by a person: Windows 10 (22H2 was never run; Windows Server 2022 stands in for it, #114), OneDrive
