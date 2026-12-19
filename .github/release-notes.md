@@ -1,4 +1,4 @@
-rexplorer 1.2.0 follows 1.1.0 in the 1.x line. It replaces Windows Explorer's folder windows; the desktop, the taskbar and Start stay Explorer's. The changes are listed in full in `CHANGELOG.md` under 1.2.0.
+rexplorer 1.2.1 follows 1.2.0 in the 1.x line, with two fixes for screen readers. It replaces Windows Explorer's folder windows; the desktop, the taskbar and Start stay Explorer's. The changes are listed in full in `CHANGELOG.md` under 1.2.1 and 1.2.0.
 
 **If you use 1.0.0, update.** The reasons in 1.1.0's notes still hold: in 1.0.0, text that names a link could start
 the program registered for it, and making rexplorer the default file manager could change the setting of another
@@ -28,10 +28,17 @@ first. The zip's `install.ps1`, `master-install.ps1` and `restore-explorer.ps1` 
 - To upgrade from 1.1.0 or older, run the new `rexplorer.exe --install` (or `install.ps1`) as before. The update
   notice of 1.1.0 and older only opens the release page.
 - From 1.2.0 on, the notice in the installed copy can install a newer release itself (Update now, below). That works
-  only toward a release that also publishes the bare exe, which 1.2.0 is the first to do, so the first update it can
-  install is the one after 1.2.0.
+  only toward a release that also publishes the bare exe, which 1.2.0 was the first to do, so 1.2.1 is the first
+  release that 1.2.0's Update now can install.
 
-**New since 1.1.0.**
+**New since 1.2.0.**
+- A command bar menu (New, Sort, View, Search options, More) opened with Enter, Space or Down, or by a screen reader,
+  opens with its first entry selected, as in Explorer, so the screen reader names it. Down on Back or Forward does
+  the same for their history menu. Opened with the mouse, a menu still has nothing selected.
+- Alt+P and Alt+Shift+P tell a screen reader which pane is now shown or hidden ("Preview pane shown", "Details pane
+  hidden"), wherever the focus is. The Spanish and Arabic sentences were not read by a person.
+
+**New in 1.2.0, since 1.1.0.**
 - Arabic (`language=ar`, or `system` on an Arabic Windows), laid out right to left. A text that starts with a number
   reads from the right ("6 من العناصر" in the status bar), Latin names such as "Windows (C:)" still read left to
   right, and `--help` keeps each option whole. Its wording was reviewed by a second model (GPT Astra) and corrected;
@@ -82,10 +89,12 @@ more on a scratch install base, 6 built but not proven (UNVERIFIED), 11 PARTIAL.
   registered install.
 - `ftp://` is for browsing: copying to or from an FTP folder in rexplorer's window was not proven.
 - The desktop icons view (`--desktop-icons`, opt-in) shows the desktop and follows it; of its menu only Send to >
-  Compressed (zipped) folder was run, on a hosted runner, and its rename, delete and drops were never run. Run as
+  Compressed (zipped) folder was run, on a hosted runner, and its rename, delete and drops were never run. It looks
+  up every icon in one go: about 1 s at its start and 0.2 s after each change for the 36 items of the one desktop
+  measured. Run as
   administrator and Empty Recycle Bin were never invoked in testing.
-- Update now was tested end to end without the network, never against a real release; the first release it can
-  install is the one after 1.2.0.
+- Update now was tested end to end without the network, never against a real release; 1.2.1 is the first release
+  it can install.
 - Still not fully proven from 1.1.0: the reopen after a restart for an update was not run through a real update;
   Continue in the "You don't currently have permission" question and a share's sign-in box need a person; Restore all
   items was not run on a real Recycle Bin; the sidebar's touch panning was not run on a touch screen.
@@ -96,10 +105,9 @@ more on a scratch install base, 6 built but not proven (UNVERIFIED), 11 PARTIAL.
   on a physical display. At Text size 225 % the wider sidebar takes width from the list, and the arrow of the "Open
   rexplorer to" box in Folder options stays small. Fixed or user-set widths do not grow with the text.
 - Screen readers: NVDA was heard only through its speech log on a hosted runner; nobody has listened, and Narrator
-  was never run. Three smaller things from that log are not fixed: the preview pane's caption is not
-  read on its own (selecting a file reads the same name, type and size in the list); a sidebar row was read twice in
-  one place; and a toolbar menu opened from the keyboard is announced as "Context menu" with no item selected until
-  the first Down, while Alt+P says nothing. A screen reader that does not
+  was never run. In that log the first row of the file list is queued twice, 5 ms apart, each time the focus enters
+  the list. The preview pane's caption is not spoken on its own: selecting a file reads the same name, type and size
+  in the list. A screen reader that does not
   bring its own IAccessible2 support into rexplorer's process gets no position from it.
 - Arabic: no person who reads Arabic has checked it; its layout was seen only on screenshots from a hosted runner.
 - Not yet tried by a person: Windows 10 (22H2 was never run; Windows Server 2022 stands in for it, #114), OneDrive
@@ -107,7 +115,9 @@ more on a scratch install base, 6 built but not proven (UNVERIFIED), 11 PARTIAL.
   Install, register and uninstall on a clean machine ran on hosted VMs only. An upgrade was run over a real
   1.0.0-rc.2 install, not from one published release to the next and not while rexplorer was the default file
   manager. ARM64 hardware ran only the smoke test's hosted checks, on a GitHub runner.
-- The exe is not code-signed, so SmartScreen may warn (#59). The winget submission is pending (#63).
+- The exe is not code-signed, so SmartScreen may warn (#59). The winget package is submitted and not published
+  (#63); on a hosted runner SmartScreen stopped a `winget install` of the unsigned exe with "Windows protected your
+  PC", and an unattended install waits for that answer.
 
 **Reporting problems.** Open an issue at https://github.com/CodingDiego/rexplorer/issues with the steps, what you
 expected and what happened, your Windows version, and `rexplorer.log` from `%APPDATA%\rexplorer` if it has lines

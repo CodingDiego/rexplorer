@@ -13,7 +13,7 @@ every release on GitHub's hosted images before it publishes: Windows Server 2025
 Windows 10 22H2 itself is not among the hosted images and has not been run. The numbers below come from Windows 11
 only.
 
-Every release is listed in [CHANGELOG.md](CHANGELOG.md). The newest is 1.2.0 (2026-12-19); 1.0.0
+Every release is listed in [CHANGELOG.md](CHANGELOG.md). The newest is 1.2.1 (2026-12-19); 1.0.0
 (2026-11-14) was the first stable release of the 1.x line. If you still use 0.2.0, update: it can rename the wrong file (fixed since
 1.0.0-rc.1, see the changelog). Dependency upkeep and translations are described in
 [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -776,7 +776,7 @@ OneDrive files, Run as administrator and the elevation dialogs, Empty Recycle Bi
 Extract All, Eject and Map network drive, and the default folder handler on a real install of this build. Narrator
 was never tried; NVDA only through its speech log on a hosted runner.
 
-Open in 1.2.0:
+Open in 1.2.1:
 
 - Ctrl+Z after a cancelled folder copy leaves the partial folder: undo never deletes what it cannot prove it made.
 - Tearing out a Home tab once landed in the other rexplorer window instead of a new one (1 of 2 tries). A release
@@ -789,7 +789,7 @@ Open in 1.2.0:
   200 % and 250 % scale, drags between monitors of different scales and Text size 225 % were shown with a virtual 4K
   display (#121), and NVDA's speech log was read (nobody has listened; Narrator was never run).
 - Update now was tested end to end without the network, never against a real release: 1.2.0 is the first release
-  that publishes the bare exe it downloads, so the first update it can install is the one after 1.2.0.
+  that publishes the bare exe it downloads, so 1.2.1 is the first update it can install.
 
 The list below holds the gaps of rexplorer's own features.
 
