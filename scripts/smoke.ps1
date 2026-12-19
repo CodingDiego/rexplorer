@@ -2136,6 +2136,17 @@ public static class Msaa {
     }
     return rows;
   }
+  // How many children of the window's own object are objects of their own (IAccessible), not child ids: NVDA reads a
+  // position ("3 of 12") only from an object's IAccessible2, which a child id cannot have.
+  public static int Objects(IntPtr h) {
+    Guid g = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71"); object o;
+    if (AccessibleObjectFromWindow(h, 0xFFFFFFFC, ref g, out o) != 0 || o == null) return -1;
+    var a = (IAccessible)o;
+    int n = 0; try { n = a.accChildCount; } catch {}
+    var kids = new object[Math.Min(n, 500)]; int got; AccessibleChildren(a, 0, kids.Length, kids, out got);
+    int objects = 0; for (int i = 0; i < got; i++) if (kids[i] is IAccessible) objects++;
+    return objects;
+  }
   // "<what> role=<n>" for the window's own object and each visible child that is focusable or interactive and has no name.
   public static List<string> Unnamed(IntPtr h) {
     var bad = new List<string>();
@@ -2380,8 +2391,9 @@ Run-Check 'accessibility-uia' {
     # UIA ControlType ids: ListItem 50007, TabItem 50019, List 50008.
     $rows = @(Get-UiaKids $sb | Where-Object Type -eq 50007)
     $off = @(for ($i = 0; $i -lt $rows.Count; $i++) { if ($rows[$i].Pos -ne $i + 1 -or $rows[$i].Size -ne $rows.Count) { "$($rows[$i].Pos)/$($rows[$i].Size)" } })
-    if ($rows.Count -lt 2 -or $off) { $bad += "sidebar: $($rows.Count) rows, out of place: $($off -join ' ')" }
-    $d += "sidebar: $($rows.Count) rows read 1..$($rows.Count) of $($rows.Count)"
+    $objs = [Msaa]::Objects($sb)
+    if ($rows.Count -lt 2 -or $off -or $objs -ne $rows.Count) { $bad += "sidebar: $($rows.Count) rows, $objs MSAA objects, out of place: $($off -join ' ')" }
+    $d += "sidebar: $($rows.Count) rows read 1..$($rows.Count) of $($rows.Count), each its own MSAA object"
     $hp = Get-HomePage
     $items = @(Get-UiaKids $hp | Where-Object { $_.Type -in 50007, 50019 })
     $pills = @($items | Where-Object Type -eq 50019)

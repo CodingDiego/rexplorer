@@ -218,6 +218,11 @@ pub fn open(parent: HWND, id: usize, candidates: Vec<Candidate>, t: &Theme, font
         theme::round_corners(hwnd, sc(RADIUS, dpi));
         let _ = ShowWindow(hwnd, SW_SHOWNA);
         let _ = SetFocus(Some((*st).edit));
+        // The top result, read as it is when typing changes it: NVDA no longer finds it through the list's accFocus.
+        (*st).heard = (*st).model.results().get((*st).model.selected()).copied();
+        if (*st).heard.is_some() {
+            access::say(hwnd, Some((*st).model.selected()));
+        }
         Ok(hwnd)
     }
 }

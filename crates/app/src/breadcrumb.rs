@@ -252,7 +252,7 @@ pub fn set_crumbs(hwnd: HWND, crumbs: &[String]) -> bool {
 pub fn read_focus(hwnd: HWND) {
     let focus = unsafe { state(hwnd) }.filter(|s| s.focused && !s.crumbs.is_empty()).map(|s| s.focus);
     if focus.is_some() {
-        access::event(EVENT_OBJECT_FOCUS, hwnd, focus);
+        access::reread(hwnd, focus);
     }
 }
 

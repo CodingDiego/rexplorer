@@ -714,7 +714,8 @@ list and file classes, so they SKIP unless `-UserState` is given. The `accessibi
 every visible child window on Home and in a folder with the preview pane on, and fails on any unnamed focusable or
 interactive object (scroll bars and the embedded Explorer view are excluded, each with its reason; a build with one
 name blanked on purpose fails it with 12 objects listed). `accessibility-uia` reads positions ("3 of 12"), the
-command palette's rows and a Home tile's second line through UI Automation. `network-places` runs on CI only (it
+command palette's rows and a Home tile's second line through UI Automation, and checks that each sidebar row is an
+MSAA object of its own (where NVDA reads its position, through IAccessible2). `network-places` runs on CI only (it
 looks up a host that does not exist and maps a drive letter). The script exits 1
 on any FAIL, and with `-NoSkip` also on any SKIP (the release run: `-NoSkip -UserState` on an interactive desktop).
 
@@ -760,8 +761,8 @@ says how), 3 more on a scratch install base, 6 UNVERIFIED and 11 PARTIAL. Draggi
 and into WhatsApp on 2026-11-14 ([#75](https://github.com/CodingDiego/rexplorer/issues/75)). High contrast, the light / dark
 live switch and FTP browsing (not copying or uploading from rexplorer's window) were proven on 2026-11-13. PARTIAL: Text size and per-monitor DPI (fixed after the live
 test found Folder options off the screen at 225 % and list icons that kept their size after a scale change; the
-fixes are proven by tests, not seen again under the real Windows settings), screen readers (the data is there;
-nobody has listened), MTP phones, OneDrive placeholders and the desktop icons view (`--desktop-icons` shows the
+fixes are proven by tests, not seen again under the real Windows settings), screen readers (the data is there and
+NVDA's speech log on a hosted runner has it; nobody has listened), MTP phones, OneDrive placeholders and the desktop icons view (`--desktop-icons` shows the
 desktop and follows it; its menu, rename, delete and drops were never run), and five more that are only partly proven: the reopen
 after a restart for an update (not run through a real update), Continue in the "You don't currently have
 permission" question and a share's sign-in box, Restore all items on a real Recycle Bin, the sidebar's touch
@@ -769,7 +770,7 @@ panning, and the address bar's and search box's drop-down (it stays light in a d
 225 %, and it is not mirrored right to left). Still UNVERIFIED (built, not proven on the exe): icon overlays on
 OneDrive files, Run as administrator and the elevation dialogs, Empty Recycle Bin, the shell's own entries such as
 Extract All, Eject and Map network drive, and the default folder handler on a real install of this build. Narrator
-and NVDA were never tried.
+was never tried; NVDA only through its speech log on a hosted runner.
 
 Open in 1.1.0:
 

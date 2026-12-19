@@ -303,7 +303,7 @@ pub fn select(hwnd: HWND, current: &str) {
                 if let Some(i) = s.selected {
                     // Enter on the row went there and the keyboard stayed: read the row, not only "selected".
                     if s.focus == Some(i) && GetFocus() == hwnd {
-                        access::event(EVENT_OBJECT_FOCUS, hwnd, Some(i));
+                        access::reread(hwnd, Some(i));
                     }
                     access::event(EVENT_OBJECT_SELECTION, hwnd, Some(i));
                 }
