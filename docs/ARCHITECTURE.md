@@ -25,7 +25,9 @@ Two crates in one Cargo workspace (`Cargo.toml`).
   - `notify.rs` registers an app window for shell change notifications (`ChangeWatch::register`,
     `SHChangeNotifyRegister`).
   - `access.rs` answers `WM_GETOBJECT` for a control (`Server::answer`), sends the control `WM_ACC_ITEMS`
-    through `send_own`, and posts it `WM_ACC_INVOKE`.
+    through `send_own`, and posts it `WM_ACC_INVOKE`. Each item a client asks for is an object of its own
+    (`get_accChild`) that answers IAccessible2's `groupPosition` through `QueryService`: NVDA reads a position
+    there and not from the UI Automation annotation (`annotate`) that other clients read.
 - `crates/app` (`rexplorer`): the Win32 program. `main.rs` (entry, window class `RexplorerMain`, main window
   procedure, timers), `nav.rs` (tabs, navigation, history, session saving), `list.rs` and `views.rs` (the file
   list and its views), `thumbs.rs` (the thumbnail worker), `mailbox.rs` (worker results), `watchdog.rs` (hang
@@ -86,7 +88,7 @@ Other helper windows run on the UI thread, for example the in-place name editor 
 separate threads. `notify.rs` has no thread of its own. The shell delivers change notifications to the window
 registered by `ChangeWatch::register` (`notify.rs:20`) as a window message on the UI thread. The accessibility
 server in `access.rs` is called by screen readers from other threads. COM proxies those calls onto the UI thread
-(see the test at `access.rs:672`), and the server only reads the control by sending it a message.
+(see the test at `access.rs:1033`), and the server only reads the control by sending it a message.
 
 Workers named "background priority" call `ui::background_priority` (`ui.rs:51`) so they do not compete with typing.
 
@@ -171,12 +173,12 @@ Others, owned by one control: `PV_READY` `WM_APP+0x51` and `PV_DIMS` `WM_APP+0x5
 `home.rs:63-65`); `WM_DESKTOP_MENU`, `WM_REPLAY`, `WM_DESKTOP_KEYMENU`, `WM_DESKTOP_WIN_E` `WM_APP+0x60..0x63`
 (`desktop.rs:43-49`); `WM_DESK_CHANGE` `WM_APP+0x70` (`desktop_icons.rs:46`); and the accessibility pair
 `WM_ACC_ITEMS` `WM_APP+0x3F00` (sent; `lParam` points to a `Tree` on the sender's stack that the control fills) and
-`WM_ACC_INVOKE` `WM_APP+0x3F01` (posted; `wParam` is the item index) in `access.rs:24-26`.
+`WM_ACC_INVOKE` `WM_APP+0x3F01` (posted; `wParam` is the item index) in `access.rs:29-31`.
 
 Two kinds of private message still carry a pointer in `lParam`. They are `WM_ACC_ITEMS` and the `WM_NOTIFY` a
-rexplorer control sends its parent. Both are sent with `access::send_own` (`access.rs:80`), which records the
+rexplorer control sends its parent. Both are sent with `access::send_own` (`access.rs:93`), which records the
 window, message id and `lParam` in a thread-local while its `SendMessageW` runs. A handler reads the pointer only when
-`access::own_send(hwnd, msg, lparam)` (`access.rs:93`) matches all three. A send to a window of the same thread is a
+`access::own_send(hwnd, msg, lparam)` (`access.rs:106`) matches all three. A send to a window of the same thread is a
 direct call, so the mark is still set there; a message posted or sent by another thread or program is not marked.
 Every control's `WM_ACC_ITEMS` handler is guarded this way, and the main window's `on_notify` (`main.rs:1002`) reads
 a control's structure (`NmTab`, `NmSidebar`, `NmHome` and so on) only after `own_send`. A `WM_NOTIFY` that fails the
@@ -380,6 +382,6 @@ dialog) and `RexOptList` inside `RexFolderOptions` (`folder_options.rs`). The fi
 8. The UI thread's first use of the system image list happens before the workers start (`main.rs:428`), because
    a worker's first call racing the UI thread's own comes back empty.
 9. Modal loops and long calls in a message handler are avoided: accessibility invoke is posted, not sent
-   (`access.rs:393`), so a menu or dialog cannot block a screen reader's call.
+   (`access.rs:581`), so a menu or dialog cannot block a screen reader's call.
 10. A handler that calls into the shell assumes the calls pump messages. It works from copies and finds its row
     again afterwards (see The `App` state and re-entrancy).

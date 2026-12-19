@@ -40,7 +40,11 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 - Screen readers, heard with NVDA: a Home tile's second line is read once, not twice; Enter on a breadcrumb or
   on a sidebar row says where you are; switching tabs names the tab; the command palette speaks the top result
   as you type and keeps echoing typed letters after an arrow key; after switching to Home the first arrow key
-  moves. NVDA still does not say "3 of 12" on these controls.
+  moves.
+- NVDA says where an item stands ("3 of 15") on sidebar rows, Home tiles and recent files, tabs, address crumbs,
+  toolbar buttons and command palette results. Each item is now an MSAA object of its own that answers
+  IAccessible2's group position, where NVDA reads a position by default in a program without UI Automation.
+  Heard in NVDA 2026.3.2's speech log on a hosted runner; nobody has listened yet.
 - The command palette names Quick access on Windows Server 2022 (it showed a raw shell path).
 
 ## 1.1.0 - 2026-12-18
