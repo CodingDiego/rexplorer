@@ -216,6 +216,15 @@ pub(crate) unsafe fn toggle_right(app: *mut App, which: RightPane) {
     }
     commands::update(app);
     nav::session_changed(app);
+    // The keys move no focus, so a screen reader hears the change through the pane, shown or hidden.
+    let shown = if which == RightPane::Preview { (*app).session.show_preview } else { (*app).session.show_details };
+    preview_pane::note((*app).panes.preview, &toggled_note(which, shown));
+}
+
+/// What a screen reader hears once `which` was toggled: the pane, and whether it shows now.
+fn toggled_note(which: RightPane, shown: bool) -> String {
+    let pane = tr(if which == RightPane::Preview { "menu.view.preview_pane" } else { "menu.view.details_pane" });
+    trf(if shown { "preview.pane_shown" } else { "preview.pane_hidden" }, &[("pane", &pane)])
 }
 
 /// Places the left pane, the list card and the preview card in the band `top..bottom` of a client `w` wide.
@@ -1226,6 +1235,15 @@ mod tests {
         assert!(is_under(r"C:\Users\v\Desktop", r"C:\Users\v\Desktop\"));
         assert!(!is_under(r"C:\Users\v\Desktop2", r"C:\Users\v\Desktop"));
         assert!(!is_under("::{B2B4A4D1-2754-4140-A2EB-9A76D9D7CDC6}", r"C:\Users\v\Desktop"));
+    }
+
+    #[test]
+    fn toggling_a_right_pane_says_which_and_whether_it_shows() {
+        use RightPane::*;
+        assert_eq!(toggled_note(Preview, true), "Preview pane shown");
+        assert_eq!(toggled_note(Preview, false), "Preview pane hidden");
+        assert_eq!(toggled_note(Details, true), "Details pane shown");
+        assert_eq!(toggled_note(Details, false), "Details pane hidden");
     }
 
     #[test]

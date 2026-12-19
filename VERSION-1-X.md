@@ -718,6 +718,13 @@ The whole project was reviewed on 2026-10-10 and every finding was fixed. These 
   *Status 2026-12-15:* the manifests are now 1.0.0 (the 0.2.0 ones named a version that can rename the wrong file): the
   hashes match `SHA256SUMS.txt` and the downloaded zips, both zips hold the `RelativeFilePath`, and `winget validate` passes.
   Left: the VM install, the pull request and the checks after the merge, as above.
+  *Status 2026-12-19:* the 1.2.0 manifest (schema 1.28.0, the release's zips and their SHA-256) was submitted as
+  microsoft/winget-pkgs pull request 511118; it waits for the maintainer's signature of Microsoft's Contributor
+  License Agreement. `winget install --manifest` was run on a hosted Windows Server 2025 runner and does not
+  complete: Microsoft Defender SmartScreen stops the unsigned exe with "Windows protected your PC" and winget waits
+  for the answer. The exe itself, run directly as `--install --quiet` there, installed in 0.6 s and uninstalled, and
+  a manifest pointing at the bare exe is stopped the same way, so the remedy is #59 (a signature with reputation)
+  or the maintainer submitting the exe to Microsoft, not the manifest.
 - [ ] **[blocker] Upgrade path.** ([#64](https://github.com/CodingDiego/rexplorer/issues/64)) *Done when:* installing a new version over a running one is tested: the old copy is
   moved aside, the next launch runs the new one, settings carry over, and nothing is left elevated.
   *Status 2026-11-10:* `install.rs:630` installs, updates over a mapped exe and uninstalls under a scratch base

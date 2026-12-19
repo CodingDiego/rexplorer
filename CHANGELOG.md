@@ -6,6 +6,12 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 
 ## Unreleased
 
+- A command bar menu (New, Sort, View, Search options, More) opened with Enter, Space or Down, or by a screen reader,
+  opens with its first entry selected, as in Explorer, so the screen reader names it. Down on Back or Forward does
+  the same for their history menu. Opened with the mouse, a menu still has nothing selected.
+- Alt+P and Alt+Shift+P tell a screen reader which pane is now shown or hidden ("Preview pane shown", "Details pane
+  hidden"), wherever the focus is.
+
 ## 1.2.0 - 2026-12-19
 
 Changes since 1.1.0. `docs/EXPLORER-PARITY.md` says which behaviours were proven on the exe and how.
