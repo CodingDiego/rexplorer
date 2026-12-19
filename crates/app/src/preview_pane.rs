@@ -35,12 +35,12 @@ static READY: crate::mailbox::Mailbox<PathBuf> = crate::mailbox::Mailbox::new();
 const PV_DIMS: u32 = WM_APP + 0x52;
 static DIMS: crate::mailbox::Mailbox<(PathBuf, String)> = crate::mailbox::Mailbox::new();
 
-// The Edit word-wraps all of its text on every set and resize, so keep what goes in small.
 /// Ends a `note`.
 const NOTE_TIMER: usize = 1;
 /// Long enough for a screen reader to read the name after the event, even on a busy machine.
 const NOTE_MS: u32 = 3000;
 
+// The Edit word-wraps all of its text on every set and resize, so keep what goes in small.
 const MAX_TEXT: u64 = 64 * 1024;
 
 /// An owned GDI bitmap, shared between the cache and the pane; the last holder deletes it.

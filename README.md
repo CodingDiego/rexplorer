@@ -395,8 +395,8 @@ provenance of each of these files is attested (`gh attestation verify <file> --r
 code-signed. A winget package
 (`CodingDiego.rexplorer`) is submitted to microsoft/winget-pkgs (pull request 511118) and not published yet. Until
 the exe is signed, Microsoft Defender SmartScreen stops a `winget install` of it with "Windows protected your PC"
-(seen on a hosted Windows Server 2025 runner on 2026-12-19): More info > Run anyway lets it through, and an
-unattended install waits for that answer ([#63](https://github.com/CodingDiego/rexplorer/issues/63)).
+(seen on a hosted Windows Server 2025 runner on 2026-12-19): the prompt has to be answered (More info, then Run
+anyway; not tried there), and an unattended install waits for that answer ([#63](https://github.com/CodingDiego/rexplorer/issues/63)).
 
 Installing and making rexplorer the default file manager are two separate steps. Three scripts in `scripts\`
 (Windows PowerShell 5.1; no administrator prompt: rexplorer installs per user, under `HKCU` and `%LOCALAPPDATA%`, and
