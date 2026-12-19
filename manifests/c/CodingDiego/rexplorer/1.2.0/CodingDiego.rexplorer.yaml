@@ -1,0 +1,8 @@
+# Submitted to microsoft/winget-pkgs on 2026-12-19 (https://github.com/microsoft/winget-pkgs/pull/511118).
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.version.1.28.0.schema.json
+
+PackageIdentifier: CodingDiego.rexplorer
+PackageVersion: 1.2.0
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.28.0
