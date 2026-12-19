@@ -1,6 +1,6 @@
 # rexplorer 1.x: requirements for a stable release
 
-rexplorer's newest release is 1.1.0 (2026-12-18). 1.0.0 (2026-11-14) was the first stable release of the 1.x line;
+rexplorer's newest release is 1.2.0 (2026-12-19). 1.0.0 (2026-11-14) was the first stable release of the 1.x line;
 the owner cut it with blockers of this file still open: the table below names them, the release notes list each as
 a known gap, and they stay open for the 1.x line. It is fast, and in daily use as the default file manager, but
 tested on one Windows 11 machine.
@@ -27,6 +27,9 @@ build on 2026-11-12 (it reported nine problems, the rename data-loss bug among t
 proven the same night (the ninth was not reproduced), and this round's features on 2026-11-13. The full release gate (release build, tests, clippy with
 `-D warnings`) passed after each batch's last code change. `HANDOFF.md` (the maintainer's local hand-over notes,
 kept out of git) lists what is left; the parity checklist's notes say what each row rests on.
+*Status 2026-12-18* lines record the rounds of that day, around 1.1.0 and toward 1.2.0: what hosted runners showed,
+with their run ids, and the maintainer's decisions to close an item on that evidence. A box ticked on such a
+decision says so in its status line, with what a person has still not seen; a report reopens it.
 
 ### Blockers at 1.0.0 (2026-11-14)
 
@@ -75,7 +78,8 @@ profile.
 ## 2. Accessibility
 
 The custom-drawn controls answer `WM_GETOBJECT` with an MSAA tree (`crates/core/src/access.rs`), which UI
-Automation clients read through Windows' bridge. None of it has been tried with Narrator or NVDA.
+Automation clients read through Windows' bridge. Narrator was never run on it; NVDA was heard only through its
+speech log on a hosted runner, and nobody has listened.
 
 - [x] **[blocker] UI Automation for every custom control.** ([#21](https://github.com/CodingDiego/rexplorer/issues/21)) *Done when:* each one exposes name, role, state and
   invoke/selection patterns, and Narrator can read and operate tabs, crumbs, every toolbar button, every sidebar row,
@@ -91,7 +95,11 @@ Automation clients read through Windows' bridge. None of it has been tried with 
   not run. Left: the user runs Narrator (and NVDA) through every pane; the preview's child windows (code).
   *Status 2026-12-18:* the code gaps are closed: position and set size for every custom item, palette rows that
   take the accessibility focus, a Home tile's second line in its name; a native UI Automation client reads them
-  (smoke `accessibility-uia`). A person listening to Narrator is #116; the managed client's empty tree is #118.
+  (smoke `accessibility-uia`). The managed client's empty tree came from how the smoke test called it, not from
+  rexplorer (#118, closed). For NVDA (#116), each item is an MSAA object of its own that answers IAccessible2's group
+  position (`crates/core/src/access.rs`), and NVDA 2026.3.2's speech log on a hosted runner has the position ("3 of 15") on
+  sidebar rows, Home tiles and recent files, tabs, crumbs, command bar buttons and palette results. Nobody has
+  listened, and Narrator was never run (#116 was closed on NVDA's log by the maintainer's decision of 2026-12-18).
 - [ ] **[blocker] Full keyboard reach.** ([#22](https://github.com/CodingDiego/rexplorer/issues/22)) *Done when:* every control is reachable with Tab/F6 and operable without a
   mouse, the sidebar included. The focus is always visible, and the README's keyboard section covers each control.
   *Status 2026-11-10:* F6 and Tab now also reach the navigation toolbar, the tools bar and the command bar
@@ -118,18 +126,19 @@ Automation clients read through Windows' bridge. None of it has been tried with 
   *Status 2026-11-10:* built (`theme.rs` `effective_theme`); never seen under a real contrast theme.
   *Status 2026-11-11:* unchanged. Only a person can switch Windows to a contrast theme.
   *Left 2026-11-13:* the user turns on a contrast theme and checks every surface.
-- [ ] **[should] Text scaling.** ([#24](https://github.com/CodingDiego/rexplorer/issues/24)) *Done when:* Windows "Text size" (Accessibility > Text size) up to 225% gives no clipped or
+- [x] **[should] Text scaling.** ([#24](https://github.com/CodingDiego/rexplorer/issues/24)) *Done when:* Windows "Text size" (Accessibility > Text size) up to 225% gives no clipped or
   overlapping text.
   *Status 2026-11-10:* fonts and text-holding metrics follow `TextScaleFactor` (`theme.rs:275-308`), live on
   `WM_SETTINGCHANGE`. Left: the visual check at 150/200/225%; fixed or user-set widths do not grow (ellipsis).
   *Status 2026-11-11:* not checked by eye: Windows' Text size is the user's setting. Folder options and Connect keep a live font
   of their own while the main window replaces its font (checked by WM_GETFONT).
   *Left 2026-11-13:* the user sets Text size to 150, 200 and 225% and looks for clipped text.
-  *Status 2026-12-18:* not closed. With `TextScaleFactor` set in the registry, as Windows stores it, the list's rows were
-  28, 42 and 63 pixels at 100, 150 and 225 % on Windows Server 2025 and 2022 (run 50256376305). Before every release,
-  at a forced 225 %, `look-text-size` checks the list's layout (it reports the same 28 and 63 pixels there) and `fit`
-  checks that the dialogs stay inside the work area with OK in reach. Left (the checklist is #121): one look at every
-  surface with the size applied by Windows on a real PC, and a menu's check mark, which does not grow with the text.
+  *Status 2026-12-18:* closed on the maintainer's decision of 2026-12-18 on the evidence in #121: Text size 225 %
+  applied by Windows' own Settings app, on hosted runners with a virtual 4K display, after the fixes in #130 (group
+  headers, the tab strip, the address bar and the status bar take a live change at once, the sidebar grows with the
+  text, a menu's check mark grows). Before every release `look-text-size` and `fit` check the layout at a forced
+  225 %. Not seen by a person on a physical display; a report from one reopens it. Known and not changed: at 225 %
+  the wider sidebar takes width from the list, and the arrow of Folder options' "Open rexplorer to" box stays small.
 - [x] **[should] An accessibility check in the smoke test.** ([#25](https://github.com/CodingDiego/rexplorer/issues/25)) *Done when:* an automated pass walks the UIA tree and fails on unnamed
   interactive elements.
   *Status 2026-11-10:* `scripts/smoke.ps1` check `accessibility` (`:1172`), with a commented exclusion list. Never
@@ -277,15 +286,18 @@ Automation clients read through Windows' bridge. None of it has been tried with 
   rexplorer was right to start at This PC and list the user folders. The script now reads which layout the machine
   has: 3 runs of the hosted subset and 3 runs with real mouse input passed there (run 50222587680). GitHub hosts no
   Windows 10 22H2 image, so 22H2 itself was not run: Server 2022 stands in for it.
-- [ ] **[blocker] Display scaling and multi-monitor.** ([#33](https://github.com/CodingDiego/rexplorer/issues/33)) *Done when:* everything is checked at 100/125/150/200/250% and on mixed-DPI multi-monitor
+- [x] **[blocker] Display scaling and multi-monitor.** ([#33](https://github.com/CodingDiego/rexplorer/issues/33)) *Done when:* everything is checked at 100/125/150/200/250% and on mixed-DPI multi-monitor
   setups (drag between monitors), in light and dark mode.
   *Status 2026-11-10:* the main window, Folder options and Connect rebuild their fonts on `WM_DPICHANGED`. Left:
   the whole matrix by hand.
   *Status 2026-11-11:* unchanged; display scale and monitors are the user's settings and hardware.
   *Left 2026-11-13:* the user walks the scale matrix, light and dark, and drags the window between mixed-DPI monitors.
-  *Status 2026-12-18:* not closed. A scale change while rexplorer runs (100 % to 125, 150 and 175 % and back) left the
-  rows as tall as a fresh start at each scale, on Windows Server 2025 and 2022 at 1920x1080 (run 50256376305). Left
-  (the checklist is #121): 200 % and 250 %, and a drag between monitors of different scales; both need a real display.
+  *Status 2026-12-18:* closed on the maintainer's decision of 2026-12-18 on the evidence in #121: 200 % and 250 %,
+  at start and changed live, and drags between monitors of different scales in both directions, on hosted runners
+  with a virtual 4K display beside the built-in one, after the fixes in #130 (the list's and the sidebar's icons are
+  drawn for the new scale). Earlier that day a live change from 100 % to 125, 150 and 175 % and back left the rows as
+  tall as a fresh start at each scale (run 50256376305). Not seen by a person on a physical display; a report from
+  one reopens it.
 - [x] **[blocker] Every place Explorer users browse.** ([#34](https://github.com/CodingDiego/rexplorer/issues/34)) *Done when:* each of these is verified:
   - mapped drives and UNC shares, both reachable and unreachable (no hang);
   - OneDrive placeholders (online-only, always-keep, sync errors);

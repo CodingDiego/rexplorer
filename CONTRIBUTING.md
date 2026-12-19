@@ -84,7 +84,7 @@ Before tagging:
 
 1. Run `scripts\smoke.ps1 -NoSkip -UserState` on Windows 10 22H2 and on Windows 11, on a desktop nobody is using
    (a test account for `-UserState`). CI runs it on a hosted Windows Server 2025 image and the release job on
-   Windows Server 2025, Windows Server 2022 and Windows 11 arm64 images only, without the two time budgets, and the permission check SKIPs there (a runner's account is an elevated administrator).
+   Windows Server 2025, Windows Server 2022 and Windows 11 arm64 images only, without the two time budgets. The permission check runs there with a standard user's token, because a runner's account is an elevated administrator.
 2. Run `scripts\soak.ps1 -Minutes 60` on the release build on an idle machine (or the "Fuzz and soak" workflow by
    hand); it must PASS every resource and reach its stated 300 rounds.
 3. Review the Known gaps in the README against `docs/EXPLORER-PARITY.md` and copy the current list into

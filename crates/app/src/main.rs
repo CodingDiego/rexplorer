@@ -1006,7 +1006,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 use rexplorer_core::update::Failure;
                 set_notice(match r {
                     Ok(()) => Notice::Installed,
-                    // A release without a bare exe (up to 1.0.1): its page, as the notice did before Update now.
+                    // A release without a bare exe (up to 1.1.0): its page, as the notice did before Update now.
                     Err(Failure::NotPublished) => {
                         open_release_page(hwnd);
                         Notice::Page

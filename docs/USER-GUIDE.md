@@ -118,7 +118,7 @@ Windows. To run one:
 The line then looks like this, with your own folder in it:
 
 ```
-powershell -ExecutionPolicy Bypass -File "C:\Users\you\Downloads\rexplorer-1.1.0-x64\restore-explorer.ps1"
+powershell -ExecutionPolicy Bypass -File "C:\Users\you\Downloads\rexplorer-1.2.0-x64\restore-explorer.ps1"
 ```
 
 The script runs and prints what it did in the same window. Close the window when you are done. To add an option such
