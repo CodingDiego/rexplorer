@@ -13,7 +13,7 @@ every release on GitHub's hosted images before it publishes: Windows Server 2025
 Windows 10 22H2 itself is not among the hosted images and has not been run. The numbers below come from Windows 11
 only.
 
-Every release is listed in [CHANGELOG.md](CHANGELOG.md). The newest is 1.1.0 (2026-12-18); 1.0.0
+Every release is listed in [CHANGELOG.md](CHANGELOG.md). The newest is 1.2.0 (2026-12-19); 1.0.0
 (2026-11-14) was the first stable release of the 1.x line. If you still use 0.2.0, update: it can rename the wrong file (fixed since
 1.0.0-rc.1, see the changelog). Dependency upkeep and translations are described in
 [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -387,7 +387,7 @@ means. `icons\<name>\` has no version: its PNG file layout is the format.
 ### Install
 
 Releases ship two zips, `rexplorer-<version>-x64.zip` and `rexplorer-<version>-arm64.zip` (arm64 is cross-compiled;
-the release job smoke-tests it on a Windows 11 arm64 runner before publishing). Releases after 1.0.1 also ship the two
+the release job smoke-tests it on a Windows 11 arm64 runner before publishing). From 1.2.0 on, releases also ship the two
 exes on their own, `rexplorer-<version>-x64.exe` and `rexplorer-<version>-arm64.exe` (the same bytes as in the zips),
 for the update notice's Update now. `SHA256SUMS.txt` lists the zips and the exes, the zipped exes with their folder
 (`rexplorer-<version>-x64/rexplorer.exe`); check a download with `Get-FileHash <file>` against it. The build
@@ -649,7 +649,7 @@ roll back; the `check_updates` setting stays). The folder is deleted afterwards 
 mid-update goes at the next start) and the notice says "rexplorer X is installed: restart rexplorer to use it";
 nothing restarts by itself. On a failure it names the reason and a click opens the release page. A failed download
 or check runs nothing; after "the installer reported an error or did not finish" (no end within 5 minutes; it may
-still finish) what it changed is not known, and the release page has the files to install by hand. A release without the bare exe (1.0.1 and earlier) opens the release
+still finish) what it changed is not known, and the release page has the files to install by hand. A release without the bare exe (1.1.0 and earlier) opens the release
 page, as does the notice of a copy run from anywhere else. The files are not code-signed: the check ties the exe to
 the release's own `SHA256SUMS.txt`, both from GitHub over HTTPS, so whoever can publish a release can publish what it
 installs (the build provenance attestation is not checked by the app).
@@ -760,10 +760,11 @@ proven on the exe (2026-11-11 to 2026-12-18, most with a real keyboard and mouse
 says how), 3 more on a scratch install base, 6 UNVERIFIED and 11 PARTIAL. Dragging into Edge and VS Code was proven on 2026-11-12
 and into WhatsApp on 2026-11-14 ([#75](https://github.com/CodingDiego/rexplorer/issues/75)). High contrast, the light / dark
 live switch and FTP browsing (not copying or uploading from rexplorer's window) were proven on 2026-11-13. PARTIAL: Text size and per-monitor DPI (fixed after the live
-test found Folder options off the screen at 225 % and list icons that kept their size after a scale change; the
-fixes are proven by tests, not seen again under the real Windows settings), screen readers (the data is there and
+test found Folder options off the screen at 225 % and list icons that kept their size after a scale change; 200 %
+and 250 %, drags between monitors of different scales and Text size 225 % applied by Windows' Settings were then
+shown on hosted runners with a virtual 4K display, [#121](https://github.com/CodingDiego/rexplorer/issues/121), not seen by a person on a physical display), screen readers (the data is there and
 NVDA's speech log on a hosted runner has it; nobody has listened), MTP phones, OneDrive placeholders and the desktop icons view (`--desktop-icons` shows the
-desktop and follows it; its menu, rename, delete and drops were never run), and five more that are only partly proven: the reopen
+desktop and follows it; of its menu only Send to > Compressed (zipped) folder was run, on a hosted runner, and its rename, delete and drops were never run), and five more that are only partly proven: the reopen
 after a restart for an update (not run through a real update), Continue in the "You don't currently have
 permission" question and a share's sign-in box, Restore all items on a real Recycle Bin, the sidebar's touch
 panning, and the address bar's and search box's drop-down (it stays light in a dark theme, its rows overlap at
@@ -772,16 +773,20 @@ OneDrive files, Run as administrator and the elevation dialogs, Empty Recycle Bi
 Extract All, Eject and Map network drive, and the default folder handler on a real install of this build. Narrator
 was never tried; NVDA only through its speech log on a hosted runner.
 
-Open in 1.1.0:
+Open in 1.2.0:
 
 - Ctrl+Z after a cancelled folder copy leaves the partial folder: undo never deletes what it cannot prove it made.
 - Tearing out a Home tab once landed in the other rexplorer window instead of a new one (1 of 2 tries). A release
   on that window's invisible resize border counted as inside it, which is fixed; the tear was not run again by hand.
 - Only a person can check: MTP devices and OneDrive, Windows settings such as Text size, contrast themes and display
-  scale (including how the address bar trims long names), Narrator or NVDA,
+  scale on a physical display (including how the address bar trims long names), Narrator or NVDA by ear,
   Windows 10, and Libraries in an icon view before their
-  thumbnails are cached. Since 1.0.0, hosted runners have covered two of the list: the arm64 exe passes the smoke
-  test on Windows 11 ARM hardware, and install, register and uninstall on a clean machine leave the registry as it was.
+  thumbnails are cached. Since 1.0.0, hosted runners have covered part of the list: the arm64 exe passes the smoke
+  test on Windows 11 ARM hardware, install, register and uninstall on a clean machine leave the registry as it was,
+  200 % and 250 % scale, drags between monitors of different scales and Text size 225 % were shown with a virtual 4K
+  display (#121), and NVDA's speech log was read (nobody has listened; Narrator was never run).
+- Update now was tested end to end without the network, never against a real release: 1.2.0 is the first release
+  that publishes the bare exe it downloads, so the first update it can install is the one after 1.2.0.
 
 The list below holds the gaps of rexplorer's own features.
 
@@ -816,7 +821,10 @@ does; the hidden crumbs themselves are not keyboard stops, nor are the tab strip
 and Ctrl+W do the same).
 
 - Accessibility: while a text or shell-handler preview shows, the preview pane's accessible object lists no child windows, so a pure-MSAA screen reader may not reach
-  the text or the handler. A focused toolbar starts again at its first button.
+  the text or the handler. A focused toolbar starts again at its first button. Heard in NVDA's speech log and not
+  fixed: the preview pane's caption, a sidebar row read twice in one place, and what the toolbar says for the
+  context-menu key and Alt+P. A screen reader that does not bring its own IAccessible2 support into rexplorer's
+  process gets no position ("3 of 15") from the item objects; UI Automation clients read it from the annotation.
 - Archive members cannot be sorted by column or renamed (unrar only reads archives; F2 says so, the command bar's
   Rename stays disabled). An encrypted .rar asks for its password, which unrar takes in the ANSI code page, so
   characters outside it cannot be used. A multi-volume .rar opens from its first part; a later `.partN.rar` says it
@@ -836,7 +844,8 @@ and Ctrl+W do the same).
   ids, New, rename and shortcuts get no undo; Paste in the `--desktop` helper has no undo. A pasted or dropped folder
   is recognized by its free name of the shell's form only, not by its content (a wrong claim sends it to the Recycle
   Bin, where it can be restored). Undo of a Recycle Bin restore can hold the window up to 2 s if the bin is slow.
-- Text size: fixed or user-set widths do not grow with it.
+- Text size: fixed or user-set widths do not grow with it. At 225 % the wider sidebar takes width from the list, and
+  the arrow of the "Open rexplorer to" box in Folder options stays small (a native control).
 - Paths over 260 characters need Windows' LongPathsEnabled policy.
 - A settings file from a newer rexplorer format loads without a warning.
 - Turning the update check off does not hide a notice already shown until the next start.

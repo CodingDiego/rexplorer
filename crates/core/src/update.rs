@@ -173,7 +173,7 @@ pub fn setup(switch: Option<bool>, quiet: bool, installed: bool) -> Setup {
 /// Why "Update now" did not finish. Before `Install` nothing ran; after it, what the installer did is not known.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Failure {
-    /// The release has no bare exe for this build (404, or not in its SHA256SUMS.txt): releases up to 1.0.1.
+    /// The release has no bare exe for this build (404, or not in its SHA256SUMS.txt): releases up to 1.1.0.
     NotPublished,
     /// No answer, another status, or a body over its cap.
     Download,
@@ -610,7 +610,7 @@ mod tests {
                 if path.ends_with(SUMS) {
                     Ok(sums.clone().into_bytes())
                 } else if exe.is_empty() {
-                    // The exe's own 404, as for releases up to 1.0.1.
+                    // The exe's own 404, as for releases up to 1.1.0.
                     assert!(i == 3, "case {i}: the exe is never asked for when the list lacks it");
                     Err(Failure::NotPublished)
                 } else {
