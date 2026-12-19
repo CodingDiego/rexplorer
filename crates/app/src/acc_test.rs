@@ -134,10 +134,13 @@ pub struct Hook(HWINEVENTHOOK);
 
 /// EVENT_OBJECT_REORDER ..= EVENT_OBJECT_NAMECHANGE (focus, selection, state change are in between).
 pub fn hook() -> Hook {
+    hook_range(0x8004, 0x800C)
+}
+
+/// Events `lo ..= hi` (`access::say`'s live region change lies past `hook`'s range), into the same record.
+pub fn hook_range(lo: u32, hi: u32) -> Hook {
     EVENTS.with(|e| e.borrow_mut().clear());
-    let h = unsafe {
-        SetWinEventHook(0x8004, 0x800C, None, Some(record), std::process::id(), GetCurrentThreadId(), WINEVENT_OUTOFCONTEXT)
-    };
+    let h = unsafe { SetWinEventHook(lo, hi, None, Some(record), std::process::id(), GetCurrentThreadId(), WINEVENT_OUTOFCONTEXT) };
     Hook(h)
 }
 

@@ -36,6 +36,11 @@ const PV_DIMS: u32 = WM_APP + 0x52;
 static DIMS: crate::mailbox::Mailbox<(PathBuf, String)> = crate::mailbox::Mailbox::new();
 
 // The Edit word-wraps all of its text on every set and resize, so keep what goes in small.
+/// Ends a `note`.
+const NOTE_TIMER: usize = 1;
+/// Long enough for a screen reader to read the name after the event, even on a busy machine.
+const NOTE_MS: u32 = 3000;
+
 const MAX_TEXT: u64 = 64 * 1024;
 
 /// An owned GDI bitmap, shared between the cache and the pane; the last holder deletes it.
@@ -207,6 +212,8 @@ struct State {
     acc: Option<access::Server>,
     /// The lines last announced to screen readers (see `announce`).
     said: Vec<String>,
+    /// For a few seconds after Alt+P or Alt+Shift+P: the pane's name, which a screen reader speaks (see `note`).
+    note: String,
 }
 
 /// Formats a byte count like "1.5 MB" (binary units, one decimal above 1 KB).
@@ -299,6 +306,7 @@ pub fn create(parent: HWND, id: usize) -> Result<HWND> {
             details: None,
             acc: None,
             said: Vec::new(),
+            note: String::new(),
         }));
         let r = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -371,6 +379,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_PAINT => {
             paint(hwnd, s);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == NOTE_TIMER => {
+            let _ = KillTimer(Some(hwnd), NOTE_TIMER);
+            (*s).note.clear();
             LRESULT(0)
         }
         PV_READY => {
@@ -663,7 +676,7 @@ unsafe fn announce(hwnd: HWND, s: *mut State) {
 
 unsafe fn acc_tree(hwnd: HWND, s: &State, t: &mut access::Tree) {
     let lines = spoken(s);
-    t.name = lines.first().cloned().unwrap_or_else(|| tr("preview.pane_name").into());
+    t.name = if s.note.is_empty() { lines.first().cloned().unwrap_or_else(|| tr("preview.pane_name").into()) } else { s.note.clone() };
     t.role = ROLE_SYSTEM_PANE;
     // The caption's lines are where they are drawn; the details rows are not laid out anywhere a reader can ask, so
     // each stands for the whole pane.
@@ -806,6 +819,20 @@ unsafe fn present(hwnd: HWND, s: *mut State, sub: &Subject, spawn: bool) {
     (*s).detail = detail_text(sub.size, &sub.type_text);
 }
 
+/// Has a screen reader say `text` (which pane was shown or hidden) wherever the focus is, the pane itself hidden or not:
+/// NVDA speaks a live region's name and reads states of the focus only, so for a few seconds `text` is the pane's name.
+pub fn note(hwnd: HWND, text: &str) {
+    unsafe {
+        let s = state(hwnd);
+        if s.is_null() {
+            return;
+        }
+        (*s).note = text.to_string();
+        SetTimer(Some(hwnd), NOTE_TIMER, NOTE_MS, None);
+    }
+    access::say(hwnd, None);
+}
+
 pub fn set_rect(hwnd: HWND, rect: RECT) {
     unsafe {
         let _ = MoveWindow(hwnd, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, true);
@@ -890,6 +917,16 @@ mod tests {
             show(pane, None);
             assert!(hk.take().contains(&(EVENT_OBJECT_NAMECHANGE, pane, 0)));
             assert_eq!(root(&acc).name, "Preview");
+            // Alt+P: a live region change on the pane, whose name says it for a few seconds, hidden or shown.
+            let _live = hook_range(EVENT_OBJECT_LIVEREGIONCHANGED, EVENT_OBJECT_LIVEREGIONCHANGED);
+            for (shown, text) in [(false, "Preview pane hidden"), (true, "Preview pane shown")] {
+                let _ = ShowWindow(pane, if shown { SW_SHOW } else { SW_HIDE });
+                note(pane, text);
+                assert!(hk.take().contains(&(EVENT_OBJECT_LIVEREGIONCHANGED, pane, 0)));
+                assert_eq!(root(&acc).name, text);
+            }
+            SendMessageW(pane, WM_TIMER, Some(WPARAM(NOTE_TIMER)), None);
+            assert_eq!(root(&acc).name, "Preview", "back to the pane's own name");
             drop(hk);
             let _ = DestroyWindow(parent);
             pump();

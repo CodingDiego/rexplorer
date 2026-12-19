@@ -582,10 +582,28 @@ pub(crate) unsafe fn popup(app: *mut App, entries: &[(usize, String)], checked: 
             }
         }
     }
-    let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | crate::rtl::menu(), x, y, None, (*app).hwnd, None).0 as usize;
+    let picked = track(menu, (*app).hwnd, x, y);
     let _ = DestroyMenu(menu);
     if let Some(b) = check {
         let _ = DeleteObject(b.into());
+    }
+    picked
+}
+
+/// Shows our own popup `menu` and returns the picked id, 0 when dismissed. Opened by a key on a toolbar button
+/// (`toolbar::by_key`), its first entry is selected at once: the menu's own loop reads the Down posted here as a press.
+unsafe fn track(menu: HMENU, owner: HWND, x: i32, y: i32) -> usize {
+    let key = toolbar::take_by_key();
+    if key {
+        let _ = PostMessageW(Some(owner), WM_KEYDOWN, WPARAM(VK_DOWN.0 as usize), LPARAM(0));
+    }
+    let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | crate::rtl::menu(), x, y, None, owner, None).0 as usize;
+    // A menu that did not open (no entries) left the Down queued: it must not reach the window. Ours only (a posted
+    // message is read before typed keys and has no key data), never a key the user typed.
+    let mut m = MSG::default();
+    let ours = |m: &MSG| m.hwnd == owner && m.wParam.0 == VK_DOWN.0 as usize && m.lParam.0 == 0;
+    if key && PeekMessageW(&mut m, Some(owner), WM_KEYDOWN, WM_KEYDOWN, PM_NOREMOVE).as_bool() && ours(&m) {
+        let _ = PeekMessageW(&mut m, Some(owner), WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE);
     }
     picked
 }
@@ -668,7 +686,7 @@ pub(crate) unsafe fn build_menu(owner: HWND, entries: &[Entry], bitmaps: &mut Ve
 pub(crate) unsafe fn pick_entries(app: *mut App, entries: &[Entry], x: i32, y: i32) -> Option<usize> {
     let mut bitmaps = Vec::new();
     let menu = build_menu((*app).hwnd, entries, &mut bitmaps);
-    let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | crate::rtl::menu(), x, y, None, (*app).hwnd, None).0 as usize;
+    let picked = track(menu, (*app).hwnd, x, y);
     let _ = DestroyMenu(menu);
     for b in bitmaps {
         let _ = DeleteObject(b.into());
@@ -1278,6 +1296,67 @@ pub(crate) unsafe fn update_status(app: *mut App) {
 mod tests {
     use super::{crumb_folders, is_bare_menu_key, is_fs_path, next_pane, panes_in_order};
     use windows::Win32::UI::WindowsAndMessaging::{SC_CLOSE, SC_KEYMENU};
+
+    thread_local! {
+        /// The menu `track_owner` looks at, and whether its first entry was lit when the menu's loop went idle.
+        static TRACKED: std::cell::Cell<(isize, Option<bool>)> = const { std::cell::Cell::new((0, None)) };
+    }
+
+    unsafe extern "system" fn track_owner(hwnd: windows::Win32::Foundation::HWND, msg: u32, wparam: windows::Win32::Foundation::WPARAM, lparam: windows::Win32::Foundation::LPARAM) -> windows::Win32::Foundation::LRESULT {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        // Idle: every queued message, the posted Down too, was read. The timer only ends a menu that never idles.
+        if msg == WM_ENTERIDLE || msg == WM_TIMER {
+            let (m, _) = TRACKED.get();
+            if msg == WM_ENTERIDLE {
+                TRACKED.set((m, Some(GetMenuState(HMENU(m as *mut _), 0, MF_BYPOSITION) & MF_HILITE.0 != 0)));
+            }
+            let _ = EndMenu();
+            return windows::Win32::Foundation::LRESULT(0);
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    #[test]
+    fn a_menu_opened_by_a_key_selects_its_first_entry() {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_DOWN;
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::core::{PCWSTR, w};
+        unsafe {
+            let hinst = GetModuleHandleW(None).unwrap().into();
+            let wc = WNDCLASSW { lpfnWndProc: Some(track_owner), hInstance: hinst, lpszClassName: w!("RexTrackTestOwner"), ..Default::default() };
+            RegisterClassW(&wc);
+            let owner: HWND = CreateWindowExW(WINDOW_EX_STYLE(0), w!("RexTrackTestOwner"), PCWSTR::null(), WS_OVERLAPPEDWINDOW, 0, 0, 200, 200, None, None, Some(hinst), None).unwrap();
+            for key in [false, true] {
+                let menu = CreatePopupMenu().unwrap();
+                let _ = AppendMenuW(menu, MF_STRING, 1, w!("first"));
+                let _ = AppendMenuW(menu, MF_STRING, 2, w!("second"));
+                TRACKED.set((menu.0 as isize, None));
+                SetTimer(Some(owner), 9, 5000, None);
+                let mut picked = usize::MAX;
+                if key {
+                    crate::toolbar::by_key(|| picked = super::track(menu, owner, 0, 0));
+                } else {
+                    picked = super::track(menu, owner, 0, 0);
+                }
+                let _ = KillTimer(Some(owner), 9);
+                let _ = DestroyMenu(menu);
+                assert_eq!(picked, 0);
+                assert_eq!(TRACKED.get().1, Some(key), "opened by a key: the first entry lit; by the mouse: none");
+            }
+            // No entries, no menu: the Down posted for it must not stay queued for the window (the list would move).
+            let empty = CreatePopupMenu().unwrap();
+            crate::toolbar::by_key(|| {
+                super::track(empty, owner, 0, 0);
+            });
+            let _ = DestroyMenu(empty);
+            let mut m = MSG::default();
+            let left = PeekMessageW(&mut m, Some(owner), WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE).as_bool();
+            assert!(!left || m.wParam.0 != VK_DOWN.0 as usize, "a Down was left for the window");
+            DestroyWindow(owner).unwrap();
+        }
+    }
 
     #[test]
     fn a_crumbs_drop_down_shows_the_folders_the_list_shows() {

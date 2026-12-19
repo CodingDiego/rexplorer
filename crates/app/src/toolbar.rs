@@ -455,6 +455,24 @@ unsafe fn acc_tree(hwnd: HWND, s: &State, t: &mut access::Tree) {
     }
 }
 
+thread_local! {
+    /// Set while a key or a screen reader's default action runs a button (see `by_key`).
+    static BY_KEY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `press` (a `command` or `hold_menu`) as a key or a screen reader did it: a popup menu it opens selects its first
+/// entry at once, as Explorer's command bar does, so a screen reader names it. A click leaves the menu unselected.
+pub(crate) fn by_key(press: impl FnOnce()) {
+    BY_KEY.set(true);
+    press();
+    BY_KEY.set(false);
+}
+
+/// Whether the popup menu about to open comes from `by_key`; true for the first menu only.
+pub(crate) fn take_by_key() -> bool {
+    BY_KEY.take()
+}
+
 /// What a click on a button does; no state reference may be used after it (the parent may destroy us).
 unsafe fn command(hwnd: HWND, cmd: u16) {
     if let Ok(parent) = GetParent(hwnd) {
@@ -670,7 +688,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         access::WM_ACC_INVOKE => {
             let cmd = nth_button(&s.buttons, wparam.0).map(|i| &s.buttons[i]).filter(|b| b.enabled).map(|b| b.cmd);
             if let Some(cmd) = cmd {
-                command(hwnd, cmd);
+                by_key(|| command(hwnd, cmd));
             }
         }
         WM_PAINT => paint(hwnd, s),
@@ -698,14 +716,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // What a click sends; Down and Alt+Down (a system key) open a dropdown button's menu only.
                 VK_RETURN | VK_SPACE if msg == WM_KEYDOWN => {
                     if let Some(cmd) = cur.map(|b| b.cmd) {
-                        command(hwnd, cmd);
+                        by_key(|| command(hwnd, cmd));
                     }
                 }
                 VK_DOWN => {
                     if let Some(cmd) = cur.filter(|b| b.opens_menu()).map(|b| b.cmd) {
-                        command(hwnd, cmd);
+                        by_key(|| command(hwnd, cmd));
                     } else if cur.is_some_and(|b| b.hold) {
-                        hold_menu(hwnd, s, s.focus);
+                        by_key(|| hold_menu(hwnd, s, s.focus));
                     }
                 }
                 // The main window hands the focus on to the view.
@@ -934,6 +952,7 @@ mod tests {
         }
         if msg == WM_COMMAND {
             LAST_CMD.store(wparam.0, std::sync::atomic::Ordering::SeqCst);
+            KEYED.set(Some(BY_KEY.get()));
             return LRESULT(0);
         }
         DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -957,6 +976,7 @@ mod tests {
             SendMessageW(tb, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(at));
             SendMessageW(tb, WM_LBUTTONUP, Some(WPARAM(0)), Some(at));
             assert_eq!(LAST_CMD.load(std::sync::atomic::Ordering::SeqCst), 12);
+            assert_eq!(KEYED.take(), Some(false), "a click's menu opens with nothing selected");
             set_enabled(tb, 11, false);
             LAST_CMD.store(0, std::sync::atomic::Ordering::SeqCst);
             let first = LPARAM(bw / 2 + (10 << 16));
@@ -985,6 +1005,9 @@ mod tests {
     }
 
     thread_local! {
+        /// Whether the last WM_COMMAND or WM_CONTEXTMENU a test parent got ran as `by_key`: its menu would select its
+        /// first entry.
+        static KEYED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
         /// (message, wparam) of the WM_COMMAND and WM_CONTEXTMENU the hold test's parent got.
         static HOLD_NOTES: std::cell::RefCell<Vec<(u32, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -992,6 +1015,7 @@ mod tests {
     unsafe extern "system" fn hold_parent(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if msg == WM_CONTEXTMENU || msg == WM_COMMAND {
             HOLD_NOTES.with(|n| n.borrow_mut().push((msg, wparam.0)));
+            KEYED.set(Some(BY_KEY.get()));
             return LRESULT(0);
         }
         DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1016,6 +1040,7 @@ mod tests {
             SendMessageW(tb, WM_TIMER, Some(WPARAM(HOLD_TIMER)), None);
             SendMessageW(tb, WM_LBUTTONUP, Some(WPARAM(0)), Some(first));
             assert_eq!(take(), [menu], "held: the menu, no click");
+            assert_eq!(KEYED.take(), Some(false));
             // A button without a hold menu ignores the timer and clicks.
             SendMessageW(tb, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(second));
             SendMessageW(tb, WM_TIMER, Some(WPARAM(HOLD_TIMER)), None);
@@ -1025,6 +1050,8 @@ mod tests {
             SendMessageW(tb, WM_SETFOCUS, None, None);
             SendMessageW(tb, WM_KEYDOWN, Some(WPARAM(VK_DOWN.0 as usize)), None);
             assert_eq!(take(), [menu]);
+            assert_eq!(KEYED.take(), Some(true), "Down: the history menu selects its first entry");
+            assert!(!take_by_key(), "cleared once the press is handled");
             DestroyWindow(parent).unwrap();
         }
     }
@@ -1060,6 +1087,7 @@ mod tests {
     unsafe extern "system" fn acc_parent_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if msg == WM_COMMAND {
             ACC_CMD.store(wparam.0, std::sync::atomic::Ordering::SeqCst);
+            KEYED.set(Some(BY_KEY.get()));
             return LRESULT(0);
         }
         DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1104,6 +1132,7 @@ mod tests {
             ACC_CMD.store(0, SeqCst);
             invoke(&acc, 1).unwrap();
             assert_eq!(ACC_CMD.load(SeqCst), 11, "the same command a click sends");
+            assert_eq!(KEYED.take(), Some(true), "a screen reader's default action opens a menu as a key does");
             ACC_CMD.store(0, SeqCst);
             assert_eq!(invoke(&acc, 2).unwrap_err().code(), DISP_E_MEMBERNOTFOUND);
             assert_eq!(ACC_CMD.load(SeqCst), 0);
@@ -1135,6 +1164,7 @@ mod tests {
     unsafe extern "system" fn key_parent_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if msg == WM_COMMAND {
             KEY_CMD.store(wparam.0, std::sync::atomic::Ordering::SeqCst);
+            KEYED.set(Some(BY_KEY.get()));
             return LRESULT(0);
         }
         DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -1173,17 +1203,22 @@ mod tests {
             assert_eq!(KEY_CMD.load(SeqCst), 0, "Down opens dropdown buttons only");
             key(VK_RETURN, WM_KEYDOWN);
             assert_eq!(KEY_CMD.load(SeqCst), 12);
+            assert_eq!(KEYED.take(), Some(true));
             KEY_CMD.store(0, SeqCst);
             set_menu(tb, 12);
             key(VK_DOWN, WM_KEYDOWN);
             assert_eq!(KEY_CMD.load(SeqCst), 12, "Down opens a menu button without a chevron (More)");
+            assert_eq!(KEYED.take(), Some(true));
             key(VK_END, WM_KEYDOWN);
             KEY_CMD.store(0, SeqCst);
             key(VK_SPACE, WM_KEYDOWN);
             assert_eq!(KEY_CMD.load(SeqCst), 13);
+            assert_eq!(KEYED.take(), Some(true));
             KEY_CMD.store(0, SeqCst);
             key(VK_DOWN, WM_SYSKEYDOWN);
             assert_eq!(KEY_CMD.load(SeqCst), 13, "Alt+Down opens the dropdown");
+            assert_eq!(KEYED.take(), Some(true));
+            assert!(!take_by_key(), "cleared once the press is handled");
             KEY_CMD.store(0, SeqCst);
             key(VK_ESCAPE, WM_KEYDOWN);
             assert_eq!(KEY_CMD.load(SeqCst), 0, "Esc presses nothing");

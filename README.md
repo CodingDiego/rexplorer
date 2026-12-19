@@ -393,7 +393,10 @@ for the update notice's Update now. `SHA256SUMS.txt` lists the zips and the exes
 (`rexplorer-<version>-x64/rexplorer.exe`); check a download with `Get-FileHash <file>` against it. The build
 provenance of each of these files is attested (`gh attestation verify <file> --repo CodingDiego/rexplorer`); none is
 code-signed. A winget package
-(`CodingDiego.rexplorer`) is drafted under `manifests\` but not published yet.
+(`CodingDiego.rexplorer`) is submitted to microsoft/winget-pkgs (pull request 511118) and not published yet. Until
+the exe is signed, Microsoft Defender SmartScreen stops a `winget install` of it with "Windows protected your PC"
+(seen on a hosted Windows Server 2025 runner on 2026-12-19): More info > Run anyway lets it through, and an
+unattended install waits for that answer ([#63](https://github.com/CodingDiego/rexplorer/issues/63)).
 
 Installing and making rexplorer the default file manager are two separate steps. Three scripts in `scripts\`
 (Windows PowerShell 5.1; no administrator prompt: rexplorer installs per user, under `HKCU` and `%LOCALAPPDATA%`, and
@@ -764,7 +767,7 @@ test found Folder options off the screen at 225 % and list icons that kept their
 and 250 %, drags between monitors of different scales and Text size 225 % applied by Windows' Settings were then
 shown on hosted runners with a virtual 4K display, [#121](https://github.com/CodingDiego/rexplorer/issues/121), not seen by a person on a physical display), screen readers (the data is there and
 NVDA's speech log on a hosted runner has it; nobody has listened), MTP phones, OneDrive placeholders and the desktop icons view (`--desktop-icons` shows the
-desktop and follows it; of its menu only Send to > Compressed (zipped) folder was run, on a hosted runner, and its rename, delete and drops were never run), and five more that are only partly proven: the reopen
+desktop and follows it; of its menu only Send to > Compressed (zipped) folder was run, on a hosted runner, and its rename, delete and drops were never run; it looks up every icon in one go, about 1 s at its start and 0.2 s after each change for the 36 items of the one desktop measured), and five more that are only partly proven: the reopen
 after a restart for an update (not run through a real update), Continue in the "You don't currently have
 permission" question and a share's sign-in box, Restore all items on a real Recycle Bin, the sidebar's touch
 panning, and the address bar's and search box's drop-down (it stays light in a dark theme, its rows overlap at
@@ -821,9 +824,10 @@ does; the hidden crumbs themselves are not keyboard stops, nor are the tab strip
 and Ctrl+W do the same).
 
 - Accessibility: while a text or shell-handler preview shows, the preview pane's accessible object lists no child windows, so a pure-MSAA screen reader may not reach
-  the text or the handler. A focused toolbar starts again at its first button. Heard in NVDA's speech log and not
-  fixed: the preview pane's caption, a sidebar row read twice in one place, and what the toolbar says for the
-  context-menu key and Alt+P. A screen reader that does not bring its own IAccessible2 support into rexplorer's
+  the text or the handler. A focused toolbar starts again at its first button. In NVDA's speech log the first row of
+  the file list is queued twice, 5 ms apart, each time the focus enters the list; nobody has listened whether both are
+  heard. The preview pane's caption is not spoken on its own: selecting a file reads the same name, type and size in
+  the list, and the caption's lines are there for a screen reader's object navigation. A screen reader that does not bring its own IAccessible2 support into rexplorer's
   process gets no position ("3 of 15") from the item objects; UI Automation clients read it from the annotation.
 - Archive members cannot be sorted by column or renamed (unrar only reads archives; F2 says so, the command bar's
   Rename stays disabled). An encrypted .rar asks for its password, which unrar takes in the ANSI code page, so
