@@ -1,6 +1,6 @@
 # rexplorer 1.x: requirements for a stable release
 
-rexplorer's newest release is 1.2.0 (2026-12-19). 1.0.0 (2026-11-14) was the first stable release of the 1.x line;
+rexplorer's newest release is 1.2.1 (2026-12-19). 1.0.0 (2026-11-14) was the first stable release of the 1.x line;
 the owner cut it with blockers of this file still open: the table below names them, the release notes list each as
 a known gap, and they stay open for the 1.x line. It is fast, and in daily use as the default file manager, but
 tested on one Windows 11 machine.
