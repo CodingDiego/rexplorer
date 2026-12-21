@@ -51,9 +51,10 @@ jobs:
         shell: pwsh
         run: |
           # No local paths in the exe: source and cargo paths remapped, the PDB path cut to its file name; /Brepro
-          # replaces the linker's timestamp and PDB id with content hashes.
+          # replaces the linker's timestamp and PDB id with content hashes. crt-static: see .cargo/config.toml, which
+          # this variable overrides.
           $env:RUSTFLAGS = "--remap-path-prefix=$env:GITHUB_WORKSPACE=/src --remap-path-prefix=$env:USERPROFILE=/home " +
-            "-C link-arg=/PDBALTPATH:%_PDB% -C link-arg=/Brepro"
+            "-C link-arg=/PDBALTPATH:%_PDB% -C link-arg=/Brepro -C target-feature=+crt-static"
           $targets = 'x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc'
           function Build {
             foreach ($t in $targets) {

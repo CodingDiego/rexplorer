@@ -534,6 +534,13 @@ if (-not (Test-Path $Bench)) {
   for ($i = 0; $i -lt 100000; $i++) { [IO.File]::WriteAllText((Join-Path $Bench ('file{0:D6}.txt' -f $i)), '') }
 }
 
+# Every machine that runs this has the Visual C++ runtime, so only the exe's import names show that it needs it.
+Run-Check 'no-vc-runtime' {
+  $s = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($Exe))
+  $dlls = @([regex]::Matches($s, '(?i)(msvcp|vcruntime|concrt|ucrtbase|api-ms-win-crt)[\w-]*\.dll') | ForEach-Object { $_.Value } | Sort-Object -Unique)
+  if ($dlls) { @('FAIL', "the exe needs $($dlls -join ', ')") } else { @('PASS', 'the exe needs no Visual C++ runtime DLL') }
+}
+
 Run-Check 'startup' {
   if (-not (Launch $null)) { return @('FAIL', 'no main window within 5 s') }
   # A cold first start lists Home after more than 3 s on a hosted arm64 runner (seen once): waited for.
