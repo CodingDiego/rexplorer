@@ -1140,6 +1140,7 @@ const HOME_RECENT: usize = 0x3001;
 const HOME_FREQUENT: usize = 0x3002;
 /// "Open file location", our entry in the shell's menu (an id of `ContextMenu::add_after_open`).
 const OPEN_LOCATION: usize = 0x3003;
+const HOME_CLOUD: usize = 0x3006;
 
 /// The Recycle Bin's own place.
 const RECYCLE_BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
@@ -1239,12 +1240,14 @@ unsafe fn home_menu(app: *mut App, pt: POINT) {
         Entry::sep(),
         Entry { checked: p.show_recent, ..Entry::new(HOME_RECENT, tr("menu.list.show_recent"), 0) },
         Entry { checked: p.show_frequent, ..Entry::new(HOME_FREQUENT, tr("menu.list.show_frequent"), 0) },
+        Entry { checked: p.show_cloud_files, ..Entry::new(HOME_CLOUD, tr("menu.list.show_cloud"), 0) },
         Entry::sep(),
         Entry::new(CMD_FOLDER_OPTIONS as usize, tr("menu.more.folder_options"), 0xE713),
     ];
     match ui::pick_entries(app, &entries, pt.x, pt.y) {
         Some(HOME_RECENT) => folder_options::toggle(app, true),
         Some(HOME_FREQUENT) => folder_options::toggle(app, false),
+        Some(HOME_CLOUD) => folder_options::flip(app, |p| p.show_cloud_files = !p.show_cloud_files),
         Some(id) => on_command(app, id as u16),
         None => {}
     }
@@ -1475,19 +1478,54 @@ unsafe fn selected_paths(app: *mut App, rows: &[usize]) -> Option<Vec<String>> {
     (paths.len() == rows.len() && !paths.is_empty()).then_some(paths)
 }
 
+/// On Home, the keys of the selected rows the shell cannot delete (cloud files: shared with the user, recent on another
+/// device) and the other `rows`; None elsewhere, or when one of them is a tile (only rows can be taken off Home).
+unsafe fn home_cloud(app: *mut App, rows: &[usize]) -> Option<(Vec<String>, Vec<usize>)> {
+    let Some(Source::Shell(l)) = source(app) else { return None };
+    let page = l.home.as_ref().filter(|_| nav::is_home(l))?;
+    let (rest, cloud): (Vec<usize>, Vec<usize>) = rows.iter().partition(|&&i| can_delete(app, &[i]));
+    let keys: Vec<String> = cloud.iter().filter_map(|&i| l.items.get(i)).map(|it| it.parsing_name()).collect();
+    let on_page = |k: &String| page.rows.iter().any(|e| e.key.eq_ignore_ascii_case(k));
+    (keys.len() == cloud.len() && keys.iter().all(on_page)).then_some((keys, rest))
+}
+
+/// Whether Delete acts on `rows`: deletes them, or (Home's cloud files) takes them off Home.
+pub(crate) unsafe fn delete_acts(app: *mut App, rows: &[usize]) -> bool {
+    can_delete(app, rows) || home_cloud(app, rows).is_some()
+}
+
 pub(crate) unsafe fn verb_on_selection(app: *mut App, verb: &str, shift: bool) {
-    let hwnd = (*app).hwnd;
     let rows = selected_indices((*app).list);
     if verb == "delete" && !can_delete(app, &rows) {
-        let _ = MessageBeep(MB_OK);
+        // Home's cloud files cannot be deleted: Delete takes them off Home instead (Ctrl+Z puts them back), and deletes
+        // the rest of the selection.
+        let Some((keys, rest)) = home_cloud(app, &rows) else {
+            let _ = MessageBeep(MB_OK);
+            return;
+        };
+        if !rest.is_empty() {
+            verb_on_rows(app, verb, shift, &rest);
+        }
+        // Not kept selected behind the page by the reload: Copy or Share would act on a row no longer shown.
+        for &i in rows.iter().filter(|i| !rest.contains(i)) {
+            set_item_state((*app).list, i, LIST_VIEW_ITEM_STATE_FLAGS(0), LVIS_SELECTED);
+        }
+        home::set_hidden(&keys, true);
+        (*app).undo.record(Op::Home { keys, hid: true });
+        SetTimer(Some((*app).hwnd), TIMER_REFRESH, 150, None);
         return;
     }
+    verb_on_rows(app, verb, shift, &rows);
+}
+
+unsafe fn verb_on_rows(app: *mut App, verb: &str, shift: bool, rows: &[usize]) {
+    let hwnd = (*app).hwnd;
     // Every delete of the selection (key, menu, command bar, palette) comes here: the reload after it selects the next row.
-    let deleting = (verb == "delete").then(|| nav::delete_starts(app, &rows));
-    let picks = if verb == "delete" { source::search_picks(app, &rows) } else { Vec::new() };
+    let deleting = (verb == "delete").then(|| nav::delete_starts(app, rows));
+    let picks = if verb == "delete" { source::search_picks(app, rows) } else { Vec::new() };
     // To the Recycle Bin through IFileOperation, so Ctrl+Z can restore it; Shift+Delete, Home and virtual items keep the shell's verb.
     if verb == "delete" && !shift
-        && let Some(paths) = selected_paths(app, &rows) {
+        && let Some(paths) = selected_paths(app, rows) {
             let done = undo::recycle(hwnd, &paths, false);
             (*app).undo.record(Op::Recycled(done));
             if let Some(id) = &deleting {
@@ -1496,10 +1534,10 @@ pub(crate) unsafe fn verb_on_selection(app: *mut App, verb: &str, shift: bool) {
             source::prune_search(app, &picks);
             return;
         }
-    if matches!(verb, "copy" | "cut") && to_clipboard(app, &rows, verb == "cut") {
+    if matches!(verb, "copy" | "cut") && to_clipboard(app, rows, verb == "cut") {
         return;
     }
-    if let Some(menu) = selection_menu(app, &rows) {
+    if let Some(menu) = selection_menu(app, rows) {
         let _ = menu.invoke_verb(hwnd, verb, shift);
         // The verb has finished when it returns (invoke_verb runs a delete with CMIC_MASK_NOASYNC); a no-op outside
         // search results.
@@ -1561,6 +1599,12 @@ pub(crate) unsafe fn undo_step(app: *mut App, redo: bool) {
     };
     // The shell's progress UI pumps messages: no borrow of the log is held across it.
     let r = undo::reverse_all((*app).hwnd, entry);
+    // Home's hidden rows are ours to change: the reversal only says which way.
+    for op in &r.done {
+        if let Op::Home { keys, hid } = op {
+            home::set_hidden(keys, *hid);
+        }
+    }
     let any = !r.done.is_empty();
     // What the shell did not reach (it cancels the items after one it refused) stays for the next Ctrl+Z.
     (*app).undo.finish(redo, r);

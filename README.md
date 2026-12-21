@@ -137,7 +137,8 @@ shell's own New submenu: shortcut, text document and so on) | **Cut**, **Copy**,
 Icons, Thumbnails, then Sidebar, Folder tree and Preview pane, all with checks) | **More** (...), and on the right
 a **Preview** toggle. The buttons are enabled from the current state and update on a selection change, a tab
 switch, the end of a load and a clipboard change: Cut and Rename need a shell folder (Rename exactly one item),
-Copy and Delete also work on search results, Paste needs files on the clipboard, New is off on Home,
+Copy and Delete also work on search results (on Home, Delete takes a cloud file the shell cannot delete, such as one
+shared with you, off the page: Ctrl+Z brings it back), Paste needs files on the clipboard, New is off on Home,
 Share needs a selection in a shell folder or on Home. Share opens the Windows share sheet over the window for the
 selected files (through `IDataTransferManagerInterop`; the shell's own "Windows.ModernShare" verb refuses a
 desktop window); folders cannot be shared, as in Explorer, and a selection without files beeps.
@@ -171,8 +172,9 @@ cloud-sync roots.
 
 **Folder options...** (More menu) is a themed tabbed dialog with OK, Cancel and Apply. General: the start folder (Home,
 This PC or the profile's own), single or double click to open with the underline choice (`underline_titles`), Home's
-Privacy switches (`show_recent`, `show_frequent`) and a Clear button for the Ctrl+P recent folders list (rexplorer's own
-`recent.txt`; Windows' Recent folder is never touched), and **Check GitHub daily for a new version**
+Privacy switches (`show_recent`, `show_frequent`, `show_cloud_files`: "Show files from Office.com", the cloud files of
+the Microsoft account) and a Clear button for the Ctrl+P recent folders list (rexplorer's own `recent.txt`; Windows'
+Recent folder is never touched) that also brings back the Home rows Delete hid, and **Check GitHub daily for a new version**
 (`check_updates`, off by default, also asked by `--install`; see "Update check" below). View: hidden files, hide extensions (folder lists and search results alike; ZIP and CAB files count as files, and a
 rename keeps the hidden extension), status bar
 (`show_status`), shell preview handlers in the preview pane (`preview_handlers`), check boxes to select items
@@ -441,7 +443,7 @@ already there changes in place, a new one goes to the top of the profile's secti
 | `Advanced\ShowInfoTip` | `item_tips` |
 | `CabinetState\FullPath` | `full_path_title` |
 | `Advanced\LaunchTo` (1 This PC, 2 Home, 3 Downloads) | `start` |
-| `ShowRecent`, `ShowFrequent` | `show_recent`, `show_frequent` |
+| `ShowRecent`, `ShowFrequent`, `ShowCloudFilesInQuickAccess` | `show_recent`, `show_frequent`, `show_cloud_files` |
 | `ShellState` flag "double-click to open" | `single_click` (when it is off) |
 
 A value Windows has not written (common: LaunchTo, ShowPreviewHandlers, ShowRecent) imports nothing. A key is only
@@ -605,7 +607,7 @@ an icon nor an opener keeps the blank page.
 
 Written by the app: `session.txt` (`tab=` lines, `active=`, `view=`, `tree=` / `sidebar=` / `preview=` as 0 or 1,
 the pane widths; saved within 2 s of each change and on exit; a search tab is saved as its folder), `recent.txt`
-(palette history), `window.txt` (placement), `folders.txt` (each folder's view, sort, group, columns and widths;
+(palette history), `home_hidden.txt` (the Home rows Delete hid), `window.txt` (placement), `folders.txt` (each folder's view, sort, group, columns and widths;
 at most 500 folders). A first run, or `--profile`, takes view and panes from the profile;
 later runs from the session. A session written before the sidebar existed (no `sidebar=`) opens with the sidebar.
 `rexplorer.log`: one timestamped line per drag that applied nothing, per UI-thread hang (`hang: UI thread blocked

@@ -518,6 +518,7 @@ and one `[profile <name>]` section per profile.
 | `underline_titles` | `hover` or `always` | `hover` | With single-click on, when item names are underlined. |
 | `show_recent` | true or false | `true` | Recent files on Home. |
 | `show_frequent` | true or false | `true` | Frequent folders on Home. |
+| `show_cloud_files` | true or false | `true` | Cloud files on Home: files shared with you and recent files from your Microsoft account. Folder options: "Show files from Office.com". |
 | `show_status` | true or false | `true` | Status bar. |
 | `preview_handlers` | true or false | `true` | Use Windows preview handlers in the preview pane. |
 | `item_checkboxes` | true or false | `false` | Check boxes for selecting items. |
@@ -535,7 +536,7 @@ and one `[profile <name>]` section per profile.
 `[keys]` is described in [Change a key](#change-a-key).
 
 The app writes other files in the settings folder: `session.txt` (open tabs and pane state), `recent.txt` (palette
-history), `window.txt` (window position), `folders.txt` (each folder's view, sort and columns), `update-check.txt`
+history), `home_hidden.txt` (the Home rows Delete hid), `window.txt` (window position), `folders.txt` (each folder's view, sort and columns), `update-check.txt`
 (the last update check), and `last-folder.txt` and `crash-count.txt` (crash recovery). To reset that state, close
 rexplorer and delete the file.
 

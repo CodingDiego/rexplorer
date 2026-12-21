@@ -308,6 +308,9 @@ pub struct Profile {
     pub underline_titles: String,
     pub show_recent: bool,
     pub show_frequent: bool,
+    /// Home lists cloud files from the Microsoft account (shared with the user, recent on another device), as
+    /// Explorer's "Show files from Office.com".
+    pub show_cloud_files: bool,
     pub show_status: bool,
     pub preview_handlers: bool,
     pub item_checkboxes: bool,
@@ -355,6 +358,7 @@ impl Profile {
             underline_titles: "hover".into(),
             show_recent: true,
             show_frequent: true,
+            show_cloud_files: true,
             show_status: true,
             preview_handlers: true,
             item_checkboxes: false,
@@ -393,6 +397,7 @@ impl Profile {
             ("underline_titles".to_string(), self.underline_titles.clone()),
             ("show_recent".to_string(), self.show_recent.to_string()),
             ("show_frequent".to_string(), self.show_frequent.to_string()),
+            ("show_cloud_files".to_string(), self.show_cloud_files.to_string()),
             ("show_status".to_string(), self.show_status.to_string()),
             ("preview_handlers".to_string(), self.preview_handlers.to_string()),
             ("item_checkboxes".to_string(), self.item_checkboxes.to_string()),
@@ -434,6 +439,7 @@ impl Profile {
                 "underline_titles" => p.underline_titles = if v.trim().eq_ignore_ascii_case("always") { "always" } else { "hover" }.into(),
                 "show_recent" => p.show_recent = parse_bool(v).unwrap_or(p.show_recent),
                 "show_frequent" => p.show_frequent = parse_bool(v).unwrap_or(p.show_frequent),
+                "show_cloud_files" => p.show_cloud_files = parse_bool(v).unwrap_or(p.show_cloud_files),
                 "show_status" => p.show_status = parse_bool(v).unwrap_or(p.show_status),
                 "preview_handlers" => p.preview_handlers = parse_bool(v).unwrap_or(p.preview_handlers),
                 "item_checkboxes" => p.item_checkboxes = parse_bool(v).unwrap_or(p.item_checkboxes),
@@ -850,6 +856,7 @@ dark=false").contrast, None);
             underline_titles: "always".into(),
             show_recent: false,
             show_frequent: false,
+            show_cloud_files: false,
             show_status: false,
             preview_handlers: false,
             item_checkboxes: true,
@@ -883,7 +890,7 @@ dark=false").contrast, None);
         assert!(p.show_hidden && p.show_extensions && !p.single_click);
         assert_eq!((p.search_delay_ms, p.hover_preview_ms), (250, 2000));
         assert_eq!(p.underline_titles, "hover");
-        assert!(p.show_recent && p.show_frequent && p.show_status && p.preview_handlers && p.search_system);
+        assert!(p.show_recent && p.show_frequent && p.show_cloud_files && p.show_status && p.preview_handlers && p.search_system);
         assert!(!p.item_checkboxes && !p.search_archives && !p.search_contents && !p.restore_tabs && !p.win_e_window);
         assert!(!p.show_protected && !p.compact_view && !p.never_thumbnails && !p.full_path_title && p.item_tips);
         assert!(!p.check_updates, "the update check is opt-in");

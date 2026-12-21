@@ -11,16 +11,17 @@
 //! `rename_text`), HN_DRAG (the selection should be dragged; sent once the pointer moves past the system drag size
 //! with the left button down on a selected entry).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Mutex, Once};
 
 use rexplorer_core::access;
 use rexplorer_core::i18n::tr;
 use rexplorer_core::com::{ComInit, Pidl, strret_to_string};
+use rexplorer_core::fuzzy::Recent;
 use rexplorer_core::settings::Theme;
 use rexplorer_core::{ShellFolder, ShellItem, images};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, PROPERTYKEY, RECT, WPARAM};
@@ -200,9 +201,56 @@ fn columns_by_key(folder: &IShellFolder) -> Vec<(PROPERTYKEY, u32, String)> {
     out
 }
 
-/// The profile's Privacy keys: whether `build` lists frequent folders and recent files.
+/// The profile's Privacy keys: whether `build` lists frequent folders, recent files and cloud files.
 pub(crate) static SHOW_FREQUENT: AtomicBool = AtomicBool::new(true);
 pub(crate) static SHOW_RECENT: AtomicBool = AtomicBool::new(true);
+pub(crate) static SHOW_CLOUD: AtomicBool = AtomicBool::new(true);
+
+/// The rows the user took off Home with Delete (cloud files, which the shell cannot delete), by parsing name. The file
+/// is shared by every window: it is read again before each use.
+static HIDDEN: Mutex<Option<Recent>> = Mutex::new(None);
+const HIDDEN_CAP: usize = 1000;
+
+/// Startup: the file that keeps the hidden rows.
+pub(crate) fn load_hidden(path: PathBuf) {
+    *HIDDEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Recent::load_capped(path, HIDDEN_CAP));
+}
+
+/// Hides `keys` from Home (`hide` false: shows them again) and saves the list.
+pub(crate) fn set_hidden(keys: &[String], hide: bool) {
+    if let Some(r) = HIDDEN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        edit_hidden(r, keys, hide);
+    }
+}
+
+/// Folder Options' Clear: every hidden row shows again.
+pub(crate) fn clear_hidden() {
+    if let Some(r) = HIDDEN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        r.clear();
+        r.save();
+    }
+}
+
+fn edit_hidden(r: &mut Recent, keys: &[String], hide: bool) {
+    // Another window may have written it since.
+    r.reload();
+    for k in keys {
+        if hide { r.push(k) } else { r.remove(k) }
+    }
+    r.save();
+}
+
+/// The hidden rows' keys as the file holds them now, lowercase.
+fn hidden_keys(r: &mut Recent) -> HashSet<String> {
+    r.reload();
+    r.items().iter().map(|k| k.to_lowercase()).collect()
+}
+
+/// Whether `build` lists a row (tiles are not asked): never one the user hid, and a cloud file (shared with the user,
+/// or not on a local or network path) only with "Show files from Office.com" on.
+fn shown(key: &str, shared: bool, show_cloud: bool, hidden: &HashSet<String>) -> bool {
+    !hidden.contains(&key.to_lowercase()) && (show_cloud || (!shared && is_fs_path(key)))
+}
 
 /// A tile's subtitle for the profile's own folders, as Explorer labels them.
 const STORED_LOCALLY: &str = "home.stored_locally";
@@ -245,6 +293,8 @@ pub fn build(folder: &ShellFolder, items: &[ShellItem]) -> Content {
     let mut rows: Vec<(String, Entry)> = Vec::new();
     // The columns of each local file's folder, mapped once per folder rather than once per row.
     let mut by_dir: HashMap<String, Vec<(PROPERTYKEY, u32, String)>> = HashMap::new();
+    let show_cloud = SHOW_CLOUD.load(Ordering::Relaxed);
+    let hidden = HIDDEN.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(hidden_keys).unwrap_or_default();
     for item in items {
         let key = item.parsing_name();
         let attrs = item.attributes(SFGAO_FOLDER | SFGAO_STREAM);
@@ -272,7 +322,7 @@ pub fn build(folder: &ShellFolder, items: &[ShellItem]) -> Content {
         e.pinned = pinned == Some(true);
         e.shared = is_shared(item.property_text(&GROUPING).as_deref());
         e.recent = !e.pinned && !e.shared;
-        if e.recent && !SHOW_RECENT.load(Ordering::Relaxed) {
+        if (e.recent && !SHOW_RECENT.load(Ordering::Relaxed)) || !shown(&e.key, e.shared, show_cloud, &hidden) {
             continue;
         }
         // Home lists a file once per group it is in (a favorite that is also recent, a shared file opened lately).
@@ -1808,6 +1858,41 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shown_rows_follow_the_cloud_switch_and_the_hidden_list() {
+        let none = HashSet::new();
+        let (local, unc, cloud) = (r"C:\Users\x\a.txt", r"\\srv\share\b.txt", "C7827.mp4");
+        for show_cloud in [true, false] {
+            assert!(shown(local, false, show_cloud, &none), "a local file always shows");
+            assert!(shown(unc, false, show_cloud, &none), "so does a network file");
+            assert_eq!(shown(cloud, false, show_cloud, &none), show_cloud, "a cloud recent file follows the switch");
+            assert_eq!(shown(r"C:\Users\x\s.docx", true, show_cloud, &none), show_cloud, "so does a file shared with the user");
+        }
+        let hidden: HashSet<String> = ["c7827.mp4".to_string(), r"c:\users\x\a.txt".to_string()].into();
+        assert!(!shown(cloud, false, true, &hidden), "a hidden row never shows");
+        assert!(!shown(r"C:\USERS\X\A.TXT", false, true, &hidden), "matched ignoring case");
+        assert!(shown(unc, false, true, &hidden));
+    }
+
+    #[test]
+    fn hidden_list_round_trips_ignoring_case() {
+        let dir = std::env::temp_dir().join(format!("rexplorer-home-hidden-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("home_hidden.txt");
+        let _ = std::fs::remove_file(&path);
+        let mut r = Recent::load_capped(path.clone(), HIDDEN_CAP);
+        assert!(hidden_keys(&mut r).is_empty(), "no file: nothing hidden");
+        edit_hidden(&mut r, &["C7827.mp4".into(), r"C:\a\B.txt".into()], true);
+        // Another window's view of the file.
+        let mut other = Recent::load_capped(path.clone(), HIDDEN_CAP);
+        assert_eq!(hidden_keys(&mut other), HashSet::from(["c7827.mp4".to_string(), r"c:\a\b.txt".to_string()]));
+        edit_hidden(&mut other, &["c7827.MP4".into()], false);
+        assert_eq!(hidden_keys(&mut r), HashSet::from([r"c:\a\b.txt".to_string()]), "shown again ignoring case, seen by the first");
+        edit_hidden(&mut r, &[r"c:\A\b.txt".into()], true);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 1, "hiding again does not repeat it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn tile_key_at_screen_tiles_only() {

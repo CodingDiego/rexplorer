@@ -3,7 +3,8 @@
 //!
 //! Sources: `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced` (Hidden, HideFileExt,
 //! ShowStatusBar, ShowPreviewHandlers, AutoCheckSelect, ShowSuperHidden, UseCompactMode, IconsOnly, ShowInfoTip, LaunchTo),
-//! `...\Explorer\CabinetState` (FullPath), `...\Explorer` (ShowRecent, ShowFrequent) and
+//! `...\Explorer\CabinetState` (FullPath), `...\Explorer` (ShowRecent, ShowFrequent,
+//! ShowCloudFilesInQuickAccess) and
 //! the `ShellState` binary there (double-click vs single-click). A value Windows has not written is absent: it
 //! maps to no change.
 
@@ -33,6 +34,7 @@ pub struct Raw {
     pub launch_to: Option<u32>,
     pub show_recent: Option<u32>,
     pub show_frequent: Option<u32>,
+    pub show_cloud_files: Option<u32>,
     pub shell_state: Option<Vec<u8>>,
 }
 
@@ -83,6 +85,7 @@ pub fn read() -> Raw {
         launch_to: dword(ADVANCED, "LaunchTo"),
         show_recent: dword(EXPLORER, "ShowRecent"),
         show_frequent: dword(EXPLORER, "ShowFrequent"),
+        show_cloud_files: dword(EXPLORER, "ShowCloudFilesInQuickAccess"),
         shell_state: binary(EXPLORER, "ShellState"),
     }
 }
@@ -128,6 +131,7 @@ pub fn map(r: &Raw) -> Vec<(&'static str, String)> {
     );
     put("show_recent", flag(r.show_recent, false));
     put("show_frequent", flag(r.show_frequent, false));
+    put("show_cloud_files", flag(r.show_cloud_files, false));
     put("single_click", r.shell_state.as_deref().and_then(single_click).map(|b| b.to_string()));
     out
 }
@@ -147,6 +151,7 @@ fn current(p: &Profile, key: &str) -> String {
         "start" => p.start.clone(),
         "show_recent" => p.show_recent.to_string(),
         "show_frequent" => p.show_frequent.to_string(),
+        "show_cloud_files" => p.show_cloud_files.to_string(),
         "single_click" => p.single_click.to_string(),
         _ => String::new(),
     }
@@ -200,11 +205,13 @@ mod tests {
     #[test]
     fn toggles_and_missing() {
         assert_eq!(map(&Raw::default()), []);
-        let m = map(&Raw { show_status_bar: Some(0), show_preview_handlers: Some(1), auto_check_select: Some(1), show_recent: Some(0), show_frequent: Some(1), ..Default::default() });
+        let m = map(&Raw { show_status_bar: Some(0), show_preview_handlers: Some(1), auto_check_select: Some(1), show_recent: Some(0), show_frequent: Some(1), show_cloud_files: Some(0), ..Default::default() });
         assert_eq!(get(&m, "show_status"), Some("false"));
         assert_eq!(get(&m, "preview_handlers"), Some("true"));
         assert_eq!(get(&m, "item_checkboxes"), Some("true"));
         assert_eq!((get(&m, "show_recent"), get(&m, "show_frequent")), (Some("false"), Some("true")));
+        assert_eq!(get(&m, "show_cloud_files"), Some("false"));
+        assert_eq!(get(&map(&Raw { show_cloud_files: Some(1), ..Default::default() }), "show_cloud_files"), Some("true"));
     }
 
     #[test]

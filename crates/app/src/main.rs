@@ -534,6 +534,7 @@ fn main() -> Result<()> {
         }
         let profile = settings.active_profile().clone();
         folder_options::sync(&profile);
+        home::load_hidden(dir.join("home_hidden.txt"));
         let base = settings.theme(settings::resolve_theme_name(&profile.theme, rexplorer_core::import_explorer::apps_use_dark())).clone();
         // The starter PNGs never take contrast colors.
         views::ensure_starter_theme(&base);
