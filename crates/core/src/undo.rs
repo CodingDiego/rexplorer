@@ -44,6 +44,9 @@ pub enum Op {
     /// A paste or drop, read before it ran: it may be cancelled, skipped or still running. Undo works out from the
     /// destination then what it made and, from its id and the source path, whether it copied or moved.
     Transfer(Vec<Sent>),
+    /// Home rows (parsing names) taken off Home with Delete (`hid`), or shown again. Nothing on disk changes: the
+    /// reversal only flips `hid`, and the app applies the op the reversal returns to its hidden list.
+    Home { keys: Vec<String>, hid: bool },
 }
 
 /// One item of a paste or drop, read before the shell ran it.
@@ -131,6 +134,7 @@ impl Op {
             Op::Recycled(v) => !v.is_empty() && v.iter().all(|(p, _)| abs(p)),
             Op::Moved(v) => !v.is_empty() && v.iter().all(|(a, b, _)| abs(a) && abs(b)),
             Op::Transfer(v) => !v.is_empty() && v.iter().all(|s| abs(&s.from) && abs(&s.dest)),
+            Op::Home { keys, .. } => !keys.is_empty(),
         }
     }
 }
@@ -893,6 +897,7 @@ fn reverse_op(hwnd: HWND, op: Op, quiet: bool) -> (Vec<Op>, Vec<Op>) {
             left.extend(moves_left);
             (v, left)
         }
+        Op::Home { keys, hid } => (vec![Op::Home { keys, hid: !hid }], Vec::new()),
     };
     // A reversal that did nothing is no entry.
     (out.into_iter().filter(Op::recordable).collect(), left.into_iter().filter(Op::recordable).collect())
@@ -1155,6 +1160,20 @@ mod tests {
         assert_eq!(l.take(true), None);
         l.record(made("C:\\a\\m"));
         assert_eq!(l.take(true), None);
+    }
+
+    #[test]
+    fn home_hide_reverses_by_flipping_and_redoes() {
+        let mut l = Log::default();
+        l.record(Op::Home { keys: vec![], hid: true });
+        assert_eq!(l.take(false), None, "nothing hidden is no entry");
+        let hid = Op::Home { keys: vec![s("C7827.mp4")], hid: true };
+        l.record(hid.clone());
+        let r = reverse_all(HWND::default(), l.take(false).unwrap());
+        assert_eq!(r, Reversed { done: vec![Op::Home { keys: vec![s("C7827.mp4")], hid: false }], left: vec![] });
+        l.finish(false, r);
+        let again = reverse_all(HWND::default(), l.take(true).unwrap());
+        assert_eq!(again.done, [hid], "redo hides it again");
     }
 
     #[test]

@@ -59,6 +59,7 @@ const ID_NO_THUMBS: i32 = 138;
 const ID_FULL_PATH: i32 = 139;
 const ID_TIPS: i32 = 140;
 const ID_WIN_E_WINDOW: i32 = 141;
+const ID_CLOUD: i32 = 142;
 
 const PAGES: [&str; 3] = ["fo.page_general", "fo.page_view", "fo.page_search"];
 const TAB: (i32, i32, i32, i32) = (12, 12, 72, 28);
@@ -99,7 +100,7 @@ const fn c(page: usize, kind: Kind, id: i32, text: &'static str, x: i32, y: i32,
 
 const RESTORE: (i32, i32, i32, i32) = (364, 352, 120, 26);
 
-const CTLS: [Ctl; 37] = [
+const CTLS: [Ctl; 38] = [
     c(0, Kind::Label, -1, "fo.open_to", 12, 12, 180, 26),
     c(0, Kind::Combo, ID_START, "", 200, 12, 232, 26),
     c(0, Kind::Header, -1, "fo.click_items", 12, 52, 472, 20),
@@ -110,12 +111,13 @@ const CTLS: [Ctl; 37] = [
     c(0, Kind::Header, -1, "fo.privacy", 12, 188, 472, 20),
     c(0, Kind::Check, ID_RECENT, "fo.show_recent", 24, 212, 448, ROW),
     c(0, Kind::Check, ID_FREQ, "fo.show_frequent", 24, 236, 448, ROW),
-    c(0, Kind::Label, -1, "fo.clear_recent", 24, 268, 300, 26),
-    c(0, Kind::Push, ID_CLEAR, "fo.clear", 384, 268, 88, 26),
-    c(0, Kind::Header, -1, "fo.startup", 12, 304, 472, 20),
-    c(0, Kind::Check, ID_RESTORE_TABS, "fo.restore_tabs", 24, 328, 296, ROW),
-    c(0, Kind::Check, ID_WIN_E_WINDOW, "fo.win_e_window", 24, 352, 296, ROW),
-    c(0, Kind::Check, ID_UPDATES, "fo.check_updates", 24, 376, 296, ROW),
+    c(0, Kind::Check, ID_CLOUD, "fo.show_cloud", 24, 260, 448, ROW),
+    c(0, Kind::Label, -1, "fo.clear_recent", 24, 292, 300, 26),
+    c(0, Kind::Push, ID_CLEAR, "fo.clear", 384, 292, 88, 26),
+    c(0, Kind::Header, -1, "fo.startup", 12, 328, 472, 20),
+    c(0, Kind::Check, ID_RESTORE_TABS, "fo.restore_tabs", 24, 352, 296, ROW),
+    c(0, Kind::Check, ID_WIN_E_WINDOW, "fo.win_e_window", 24, 376, 296, ROW),
+    c(0, Kind::Check, ID_UPDATES, "fo.check_updates", 24, 400, 296, ROW),
     c(0, Kind::Push, ID_RESTORE, "fo.restore_defaults", RESTORE.0, RESTORE.1, RESTORE.2, RESTORE.3),
     c(1, Kind::Header, -1, "fo.folder_views", 12, 12, 472, 20),
     c(1, Kind::Hint, -1, "fo.folder_views_hint", 24, 36, 448, 40),
@@ -711,6 +713,7 @@ unsafe fn load(st: &mut State, p: &Profile, page: Option<usize>) {
             (ID_UL_HOVER, !always),
             (ID_RECENT, p.show_recent),
             (ID_FREQ, p.show_frequent),
+            (ID_CLOUD, p.show_cloud_files),
             (ID_RESTORE_TABS, p.restore_tabs),
             (ID_WIN_E_WINDOW, p.win_e_window),
             (ID_UPDATES, p.check_updates),
@@ -768,6 +771,7 @@ unsafe fn profile_of(st: &State, base: &Profile) -> Profile {
         underline_titles: if get_on(st, ID_UL_ALWAYS) { "always" } else { "hover" }.into(),
         show_recent: get_on(st, ID_RECENT),
         show_frequent: get_on(st, ID_FREQ),
+        show_cloud_files: get_on(st, ID_CLOUD),
         restore_tabs: get_on(st, ID_RESTORE_TABS),
         win_e_window: get_on(st, ID_WIN_E_WINDOW),
         check_updates: get_on(st, ID_UPDATES),
@@ -1069,6 +1073,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     (*st.app).recent.save();
                     (*st.app).searches.clear();
                     (*st.app).searches.save();
+                    home::clear_hidden();
+                    // The rows Delete took off Home come back now.
+                    if nav::listing(st.app).is_some_and(nav::is_home) {
+                        nav::refresh(st.app);
+                    }
                     source::share_searches(st.app);
                     // A disabled window cannot keep the focus: hand it on first or the dialog loses its keyboard.
                     // WM_NEXTDLGCTL would do nothing: this is a plain window, not DefDlgProc's.
@@ -1295,6 +1304,7 @@ pub(crate) fn sync(p: &Profile) {
     source::SHOW_EXT.store(p.show_extensions, Ordering::Relaxed);
     home::SHOW_RECENT.store(p.show_recent, Ordering::Relaxed);
     home::SHOW_FREQUENT.store(p.show_frequent, Ordering::Relaxed);
+    home::SHOW_CLOUD.store(p.show_cloud_files, Ordering::Relaxed);
     preview_pane::HANDLERS.store(p.preview_handlers, Ordering::Relaxed);
     views::COMPACT.store(p.compact_view, Ordering::Relaxed);
 }
@@ -1311,6 +1321,7 @@ unsafe fn apply_profile(app: *mut App, new: Profile) {
         ("underline_titles", old.underline_titles.clone(), new.underline_titles.clone()),
         ("show_recent", b(old.show_recent), b(new.show_recent)),
         ("show_frequent", b(old.show_frequent), b(new.show_frequent)),
+        ("show_cloud_files", b(old.show_cloud_files), b(new.show_cloud_files)),
         ("restore_tabs", b(old.restore_tabs), b(new.restore_tabs)),
         ("win_e_window", b(old.win_e_window), b(new.win_e_window)),
         ("check_updates", b(old.check_updates), b(new.check_updates)),
