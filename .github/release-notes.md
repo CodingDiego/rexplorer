@@ -1,4 +1,8 @@
-rexplorer 1.2.1 follows 1.2.0 in the 1.x line, with two fixes for screen readers. It replaces Windows Explorer's folder windows; the desktop, the taskbar and Start stay Explorer's. The changes are listed in full in `CHANGELOG.md` under 1.2.1 and 1.2.0.
+rexplorer 1.3.0 follows 1.2.1 in the 1.x line. It now starts on a Windows without the Visual C++ Redistributable, and Home can hide cloud files. It replaces Windows Explorer's folder windows; the desktop, the taskbar and Start stay Explorer's. The changes are listed in full in `CHANGELOG.md` under 1.3.0.
+
+**If an earlier version did not start, use this one.** Every release up to 1.2.1 needed the Visual C++ Redistributable.
+Without it Windows showed "MSVCP140.dll was not found" and rexplorer never opened. The runtime is now inside the exe,
+so nothing else has to be installed.
 
 **If you use 1.0.0, update.** The reasons in 1.1.0's notes still hold: in 1.0.0, text that names a link could start
 the program registered for it, and making rexplorer the default file manager could change the setting of another
@@ -9,7 +13,7 @@ in the rename box sends the window Back, and Enter then renames whatever item si
 folder now shown. This is fixed since 1.0.0-rc.1: typing no longer navigates, and a rename always applies to the
 item it was opened on (22 of 22 live renames after the fix).
 
-**Download.** Two zips, `rexplorer-<version>-x64.zip` and `rexplorer-<version>-arm64.zip`, and, new in this release,
+**Download.** Two zips, `rexplorer-<version>-x64.zip` and `rexplorer-<version>-arm64.zip`, and
 the exe of each on its own: `rexplorer-<version>-x64.exe` and `rexplorer-<version>-arm64.exe`, the same bytes as in
 the zips. The arm64 build is cross-compiled. Before it publishes, the release job runs the smoke test on Windows
 Server 2025 and Windows Server 2022 (x64; 2022 has the Windows 10 generation of the shell) and on Windows 11 on arm64
@@ -31,7 +35,20 @@ first. The zip's `install.ps1`, `master-install.ps1` and `restore-explorer.ps1` 
   only toward a release that also publishes the bare exe, which 1.2.0 was the first to do, so 1.2.1 is the first
   release that 1.2.0's Update now can install.
 
-**New since 1.2.0.**
+**New since 1.2.1.**
+- "Show files from Office.com" (Folder options, and Home's right-click menu; `show_cloud_files`, on by default). Off, Home
+  hides the cloud files of your Microsoft account, including files other people shared with you. Importing Explorer's
+  settings takes over Explorer's own choice.
+- Delete on a Home row the shell cannot delete, such as a file shared with you, takes the row off Home; it only
+  beeped before. Ctrl+Z brings it back, and Clear in Folder options brings back every hidden row. The file itself is
+  not touched.
+
+**Fixes since 1.2.1.**
+- rexplorer starts on a Windows without the Visual C++ Redistributable. Every earlier release needed it and showed
+  "MSVCP140.dll was not found" instead of starting. The runtime is now inside the exe.
+  Shown on hosted runners with those DLLs taken away, x64 and arm64: 1.2.1 hung there, this build installed and opened.
+
+**New in 1.2.1, since 1.2.0.**
 - A command bar menu (New, Sort, View, Search options, More) opened with Enter, Space or Down, or by a screen reader,
   opens with its first entry selected, as in Explorer, so the screen reader names it. Down on Back or Forward does
   the same for their history menu. Opened with the mouse, a menu still has nothing selected.
@@ -55,7 +72,7 @@ first. The zip's `install.ps1`, `master-install.ps1` and `restore-explorer.ps1` 
 - The desktop views (`--desktop`, `--desktop-icons`): after Send to > Compressed (zipped) folder the new zip is
   selected and its name opens for editing, as in a folder window.
 
-**Fixes.**
+**Fixes in 1.2.0.**
 - A folder appears without waiting for its icons: each file's own icon arrives when it is found, so a file whose
   icon is slow to read (a large `.exe`, a slow drive) no longer holds the folder back or freezes scrolling. 1.1.0 read
   the first screen of icons before showing anything.
@@ -69,7 +86,7 @@ first. The zip's `install.ps1`, `master-install.ps1` and `restore-explorer.ps1` 
   echoing typed letters after an arrow key; after switching to Home the first arrow key moves.
 - The command palette names Quick access on Windows Server 2022 (it showed a raw shell path).
 
-**Security.** Update now is the first time rexplorer downloads and runs a program. It does so only after your click
+**Security.** Update now (since 1.2.0) is the one place where rexplorer downloads and runs a program. It does so only after your click
 and a Yes, only in the installed copy and never in a window running as administrator. The exe must be listed once in
 the release's own `SHA256SUMS.txt` with a matching SHA-256 and be an exe for this PC; it runs from a new folder inside
 your per-user install folder, not from a shared temp folder. The files are not code-signed and the app does not check
@@ -87,6 +104,7 @@ more on a scratch install base, 6 built but not proven (UNVERIFIED), 11 PARTIAL.
   line in `rexplorer.log`.
 - With rexplorer as the file manager, Win+E through the desktop helper was proven on a test profile, not yet on a
   registered install.
+- Delete on Home, now that it can hide a row, was not run on a local file nor on a mix of cloud and local files.
 - `ftp://` is for browsing: copying to or from an FTP folder in rexplorer's window was not proven.
 - The desktop icons view (`--desktop-icons`, opt-in) shows the desktop and follows it; of its menu only Send to >
   Compressed (zipped) folder was run, on a hosted runner, and its rename, delete and drops were never run. It looks
@@ -116,7 +134,8 @@ more on a scratch install base, 6 built but not proven (UNVERIFIED), 11 PARTIAL.
   1.0.0-rc.2 install, not from one published release to the next and not while rexplorer was the default file
   manager. ARM64 hardware ran only the smoke test's hosted checks, on a GitHub runner.
 - The exe is not code-signed, so SmartScreen may warn (#59). The winget package is submitted and not published
-  (#63); on a hosted runner SmartScreen stopped a `winget install` of the unsigned exe with "Windows protected your
+  (#63): Microsoft's validation of 1.2.0 stopped on the missing Visual C++ runtime, fixed here.
+  On a hosted runner SmartScreen also stopped a `winget install` of the unsigned exe with "Windows protected your
   PC", and an unattended install waits for that answer.
 
 **Reporting problems.** Open an issue at https://github.com/CodingDiego/rexplorer/issues with the steps, what you
