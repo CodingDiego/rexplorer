@@ -23,7 +23,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo build --release --locked
         env:
-          RUSTFLAGS: -D warnings
+          RUSTFLAGS: -D warnings -C target-feature=+crt-static
       # A test process that dies leaves its stack: Windows keeps a full dump of it, uploaded below (#94: one run in 60
       # died inside a Windows DLL and left nothing to read).
       - name: Keep a dump of any crash

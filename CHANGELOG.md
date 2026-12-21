@@ -6,6 +6,9 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 
 ## Unreleased
 
+- rexplorer starts on a Windows without the Visual C++ Redistributable. Every earlier release needed it and showed
+  "MSVCP140.dll was not found" instead of starting. The runtime is now inside the exe.
+
 ## 1.2.1 - 2026-12-19
 
 Changes since 1.2.0.

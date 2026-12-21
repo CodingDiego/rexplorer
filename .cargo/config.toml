@@ -1,0 +1,4 @@
+# The Visual C++ runtime goes inside the exe: a clean Windows does not have MSVCP140.dll, and without it rexplorer.exe
+# does not start. A RUSTFLAGS variable replaces these flags, so whatever sets one (ci.yml, release.yml) repeats this.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
