@@ -6,9 +6,10 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 
 ## Unreleased
 
-## 1.4.0 - 2026-12-22
+## 1.4.1 - 2026-12-22
 
-Changes since 1.3.0.
+Changes since 1.3.0. 1.4.0 was tagged but never published: a check of the release job failed on a machine without
+Docker. The program is the same.
 
 - Menus and submenus no longer open blank white until the pointer passes over them: Windows sometimes left a menu
   unpainted after its fade-in. The desktop menu's first icons are drawn for the dark theme too.
