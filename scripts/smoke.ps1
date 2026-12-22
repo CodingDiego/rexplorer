@@ -3264,25 +3264,7 @@ Run-Check 'search-kept-by-user' {
 # say what an older exe does. REXPLORER_SMOKE_SHOTS, when set, names a folder for their PrintWindow captures.
 Add-Type -ReferencedAssemblies Accessibility @'
 using System; using System.Runtime.InteropServices; using System.Collections.Generic; using Accessibility;
-[ComImport, Guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-public interface ISuggestUia { void A1(); void A2(); void A3(); ISuggestUiaEl ElementFromHandle(IntPtr h); void A5(); void A6(); void A7(); void A8(); void A9(); void A10(); void A11(); void A12(); void A13(); ISuggestUiaWalk RawViewWalker(); }
-[ComImport, Guid("d22108aa-8ac5-49a5-837b-37bbb3d7591e"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-public interface ISuggestUiaEl { void B1(); void B2(); void B3(); void B4(); void B5(); void B6(); void B7(); [return: MarshalAs(UnmanagedType.Struct)] object GetCurrentPropertyValue(int id); }
-[ComImport, Guid("4042c624-389c-4afc-a630-9df854a541fc"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-public interface ISuggestUiaWalk { void C1(); ISuggestUiaEl First(ISuggestUiaEl e); void C3(); ISuggestUiaEl Next(ISuggestUiaEl e); }
 public static class SuggestAcc {
-  // "PositionInSet/SizeOfSet" of each UI Automation child of `h`, read in this process through the raw COM client
-  // (CUIAutomation), not the managed one (#118).
-  public static List<string> Positions(IntPtr h) {
-    var r = new List<string>();
-    var u = (ISuggestUia)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("ff48dba4-60ef-4201-aa87-54103eef594e")));
-    ISuggestUiaWalk w = u.RawViewWalker(); ISuggestUiaEl root = null, k = null;
-    try { root = u.ElementFromHandle(h); k = w.First(root); } catch (Exception e) { r.Add("error " + e.GetType().Name + " 0x" + e.HResult.ToString("X8")); }
-    // A list that reads as empty says which providers answered for it (UIA_ProviderDescriptionPropertyId).
-    if (k == null && root != null) { try { r.Add("no rows; providers " + root.GetCurrentPropertyValue(30107)); } catch (Exception e) { r.Add("no rows; 0x" + e.HResult.ToString("X8")); } }
-    while (k != null) { r.Add(k.GetCurrentPropertyValue(30152) + "/" + k.GetCurrentPropertyValue(30153)); try { k = w.Next(k); } catch { k = null; } }
-    return r;
-  }
   [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr h, uint id, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out object o);
   [DllImport("oleacc.dll")] static extern int AccessibleChildren(IAccessible p, int start, int n, [Out] object[] kids, out int got);
   [StructLayout(LayoutKind.Sequential)] struct GUITHREADINFO { public int cb, flags; public IntPtr active, focus, capture, menuOwner, moveSize, caret; public int l, t, r, b; }
@@ -3444,7 +3426,8 @@ Run-Check 'suggest-scroll' {
     $pop = Type-Address "$root\" 'f'
     if ($pop -eq [IntPtr]::Zero) { return @('FAIL', 'no drop-down after typing in the address bar') }
     $shown = { @(Get-SuggestRows $pop | Where-Object { $_.Height -gt 0 } | ForEach-Object { ($_.Name -split '\\')[-1] }) }
-    $null = Wait-Until { $script:pos = @([SuggestAcc]::Positions($pop)); $script:pos[0] -match '^\d+/\d+$' } 3000; $pos = $script:pos
+    # Through Get-UiaKids (a child process): views-tip's managed client has replaced Windows' proxies in this one (#118).
+    $null = Wait-Until { $script:pos = @(Get-UiaKids $pop | ForEach-Object { "$($_.Pos)/$($_.Size)" }); $script:pos.Count -gt 0 } 3000; $pos = $script:pos
     $out.open = "in view $((& $shown).Count) from $((& $shown)[0]), accessible rows $($pos.Count), last $($pos[-1])"
     $null = [W]::PostMessage($script:addr, 0x20A, [IntPtr]([int64]0xFF88 -shl 16), [IntPtr]::Zero); Start-Sleep -Milliseconds 300
     $out.wheel = "from $((& $shown)[0])"
@@ -3481,7 +3464,7 @@ Run-Check 'suggest-searches' {
     $pop = Get-SuggestPopup
     $out.order = if ($pop -ne [IntPtr]::Zero) { (@(Get-SuggestRows $pop | ForEach-Object { $_.Name }) -join ',') } else { '<no list>' }
     $out.list = if ($pop -ne [IntPtr]::Zero) { [SuggestAcc]::Self($pop) } else { '' }
-    $script:pos = @(); if ($pop -ne [IntPtr]::Zero) { $null = Wait-Until { $script:pos = @([SuggestAcc]::Positions($pop)); $script:pos[0] -match '^\d+/\d+$' } 3000 }
+    $script:pos = @(); if ($pop -ne [IntPtr]::Zero) { $null = Wait-Until { $script:pos = @(Get-UiaKids $pop | ForEach-Object { "$($_.Pos)/$($_.Size)" }); $script:pos.Count -gt 0 } 3000 }
     $out.pos = $script:pos -join ','
     & $key 0x28; & $key 0x09
     $out.tab = "box '$([SuggestAcc]::Text($box))' open=$(& $open) focus in box=$([SuggestAcc]::Focus($script:main) -eq $box)"
