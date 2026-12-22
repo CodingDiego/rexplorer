@@ -16,6 +16,7 @@ mod choose_details;
 mod commands;
 mod compare_view;
 mod connect;
+mod delete;
 mod desktop;
 mod desktop_icons;
 mod dual;
@@ -1165,6 +1166,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 message(hwnd, &e);
             }
         }
+        delete::WM_DELETED => {
+            if let Some(d) = delete::DELETED.take(hwnd) {
+                delete::on_deleted(app, d);
+            }
+        }
         dual::WM_SYNC_DONE => {
             if let Some(d) = dual::SYNC_DONE.take(hwnd) {
                 dual::on_sync_done(app, d);
@@ -1361,6 +1367,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             source::SEARCH_BATCH.forget(hwnd);
             source::BROWSER_NAV.forget(hwnd);
             source::WORKER_ERROR.forget(hwnd);
+            delete::DELETED.forget(hwnd);
             sftp_view::COPIED.forget(hwnd);
             sftp_view::CHANGED.forget(hwnd);
             source::ARCHIVE_PASSWORD.forget(hwnd);

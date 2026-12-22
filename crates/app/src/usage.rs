@@ -7,6 +7,7 @@
 //! tree lives in the tab's `Source::Usage`, so a tab switch keeps it and closing the tab stops the walk.
 
 use super::*;
+use crate::delete::{self, After, What};
 use crate::mailbox::Mailbox;
 use crate::nav::{Crumb, Show, Target};
 use rexplorer_core::access;
@@ -423,15 +424,19 @@ unsafe fn delete_focus(app: *mut App, shift: bool) {
 }
 
 unsafe fn delete_path(app: *mut App, generation: u64, path: &Path, shift: bool) {
-    // The shell's confirmation and progress pump messages: the view is found again by its generation afterwards.
-    if let Some(menu) = item_shell_menu(app, path) {
-        let _ = menu.invoke_verb((*app).hwnd, "delete", shift);
+    let started = source::hit_for_path(path).is_some_and(|h| {
+        let what = What::Items { by_folder: vec![(h.pidl, vec![h.item.pidl])], shift };
+        delete::start((*app).hwnd, vec![path.display().to_string()], what, After::Map { generation, path: path.to_path_buf() })
+    });
+    if !started {
+        beep();
+        // Gone already, by another program.
+        forget_if_gone(app, generation, path);
     }
-    forget_if_gone(app, generation, path);
 }
 
 /// After a shell command on `path`: when it is gone from the disk, it leaves the tree of the view `generation` too.
-unsafe fn forget_if_gone(app: *mut App, generation: u64, path: &Path) {
+pub(crate) unsafe fn forget_if_gone(app: *mut App, generation: u64, path: &Path) {
     if std::fs::symlink_metadata(path).is_ok() {
         return;
     }

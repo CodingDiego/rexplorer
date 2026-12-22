@@ -6,6 +6,10 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 
 ## Unreleased
 
+- Delete no longer takes the window over: its confirmation and progress are windows of their own, as in Explorer, so
+  you can go on using, minimize or restore rexplorer while files are deleted or the question waits. The same goes for
+  Shift+Delete, Home, Disk usage and the desktop's icons.
+
 ## 1.4.1 - 2026-12-22
 
 Changes since 1.3.0. 1.4.0 was tagged but never published: a check of the release job failed on a machine without

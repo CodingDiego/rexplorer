@@ -6,6 +6,7 @@ use windows::Win32::Graphics::Gdi::{
     CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DrawTextW, FillRect, SelectObject, SetBkMode,
     SetTextColor, TRANSPARENT,
 };
+use crate::delete::{self, After, What};
 use crate::nav::{self, cur, listing, open_in_background, sort_listing, source};
 use crate::source::Source;
 use crate::ui::Entry;
@@ -1190,9 +1191,6 @@ pub(crate) unsafe fn show_menu(app: *mut App, on_item: bool, at: Option<POINT>) 
         // As the Delete key: to the bin and into the undo log; Shift held at the click deletes for good, as in Explorer.
         Ok(Picked::Delete) => {
             verb_on_selection(app, "delete", GetKeyState(VK_SHIFT.0 as i32) < 0);
-            if home {
-                SetTimer(Some(hwnd), TIMER_REFRESH, 300, None);
-            }
         }
         Ok(Picked::New) => {
             if let Some(before) = before {
@@ -1598,9 +1596,14 @@ pub(crate) unsafe fn verb_on_selection(app: *mut App, verb: &str, shift: bool) {
         return crate::sftp_view::verb(app, verb);
     }
     let rows = selected_indices((*app).list);
-    if verb == "delete" && !crate::dups::current(app, &rows) {
-        message((*app).hwnd, tr("err.dups_stale"));
-        return;
+    if verb == "delete" && matches!(source(app), Some(Source::Search(s)) if s.dups.is_some()) {
+        // A copy whose delete still waits for an answer is on disk, but must not count as the one that stays.
+        if crate::delete::running() {
+            return message((*app).hwnd, tr("err.delete_running"));
+        }
+        if !crate::dups::current(app, &rows) {
+            return message((*app).hwnd, tr("err.dups_stale"));
+        }
     }
     if verb == "delete" && !can_delete(app, &rows) {
         // Home's cloud files cannot be deleted: Delete takes them off Home instead (Ctrl+Z puts them back), and deletes
@@ -1625,34 +1628,49 @@ pub(crate) unsafe fn verb_on_selection(app: *mut App, verb: &str, shift: bool) {
 }
 
 unsafe fn verb_on_rows(app: *mut App, verb: &str, shift: bool, rows: &[usize]) {
-    let hwnd = (*app).hwnd;
-    // Every delete of the selection (key, menu, command bar, palette) comes here: the reload after it selects the next row.
-    let deleting = (verb == "delete").then(|| nav::delete_starts(app, rows));
-    let picks = if verb == "delete" { source::search_picks(app, rows) } else { Vec::new() };
-    // To the Recycle Bin through IFileOperation, so Ctrl+Z can restore it; Shift+Delete, Home and virtual items keep the shell's verb.
-    if verb == "delete" && !shift
-        && let Some(paths) = selected_paths(app, rows) {
-            let done = undo::recycle(hwnd, &paths, false);
-            (*app).undo.record(Op::Recycled(done));
-            if let Some(id) = &deleting {
-                nav::delete_over(app, id);
-            }
-            source::prune_search(app, &picks);
-            return;
-        }
+    if verb == "delete" {
+        return delete_rows(app, shift, rows);
+    }
     if matches!(verb, "copy" | "cut") && to_clipboard(app, rows, verb == "cut") {
         return;
     }
     if let Some(menu) = selection_menu(app, rows) {
-        let _ = menu.invoke_verb(hwnd, verb, shift);
-        // The verb has finished when it returns (invoke_verb runs a delete with CMIC_MASK_NOASYNC); a no-op outside
-        // search results.
-        if verb == "delete" {
-            source::prune_search(app, &picks);
-        }
+        let _ = menu.invoke_verb((*app).hwnd, verb, shift);
     }
-    if let Some(id) = &deleting {
-        nav::delete_over(app, id);
+}
+
+/// Every delete of the selection (key, menu, command bar, palette) comes here. To the Recycle Bin through
+/// IFileOperation, so Ctrl+Z can restore it; Shift+Delete, Home and virtual items keep the shell's verb.
+unsafe fn delete_rows(app: *mut App, shift: bool, rows: &[usize]) {
+    let (names, by_folder): (Vec<String>, Vec<_>) = match source(app) {
+        Some(Source::Shell(l)) => {
+            let items: Vec<&ShellItem> = rows.iter().filter_map(|&i| l.items.get(i)).collect();
+            (items.iter().map(|i| i.parsing_name()).collect(), vec![(l.folder.pidl.clone(), items.iter().map(|i| i.pidl.clone()).collect())])
+        }
+        Some(Source::Search(s)) => {
+            let picked: Vec<_> = rows.iter().filter_map(|&i| s.rows.get(i)).collect();
+            let one = picked.first().filter(|f| picked.iter().all(|r| r.folder == f.folder));
+            let by_folder = match one {
+                Some(f) => vec![(f.folder_pidl.clone(), picked.iter().map(|r| r.item.pidl.clone()).collect())],
+                None => picked.iter().map(|r| (r.folder_pidl.clone(), vec![r.item.pidl.clone()])).collect(),
+            };
+            (picked.iter().map(|r| r.item.parsing_name()).collect(), by_folder)
+        }
+        _ => return,
+    };
+    if names.is_empty() {
+        return;
+    }
+    let what = match if shift { None } else { selected_paths(app, rows) } {
+        Some(paths) => What::Paths(paths),
+        None => What::Items { by_folder, shift },
+    };
+    let after = After::Rows { tab: cur(app).latest.clone(), picks: source::search_picks(app, rows) };
+    if delete::start((*app).hwnd, names, what, after) {
+        // The reload after it selects the next row.
+        nav::delete_starts(app, rows);
+    } else {
+        let _ = MessageBeep(MB_OK);
     }
 }
 
@@ -1712,6 +1730,10 @@ pub(crate) unsafe fn undo_step(app: *mut App, redo: bool) {
             SendMessageW(focus, WM_UNDO, None, None);
         }
         return;
+    }
+    // A delete records its entry when it ends: until then the newest entry is not the last thing the user did.
+    if crate::delete::running() {
+        return message((*app).hwnd, tr("err.delete_running"));
     }
     // A copy to the other pane records its entry when it ends: nothing is reversed meanwhile.
     let Some(entry) = (!crate::dual::syncing()).then(|| (*app).undo.take(redo)).flatten() else {
