@@ -73,6 +73,21 @@ enum Built {
     Background(Option<String>),
 }
 
+/// What `prepare` added to a menu, for `track` to run.
+pub struct Prepared {
+    selection: (Vec<Target>, Vec<String>),
+    cmds: Vec<packaged::Command>,
+    compress: Vec<String>,
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        for b in self.cmds.iter().filter_map(|c| c.icon) {
+            let _ = unsafe { DeleteObject(b.into()) };
+        }
+    }
+}
+
 impl ContextMenu {
     pub fn for_items(folder: &ShellFolder, items: &[&ShellItem], hwnd: HWND) -> Result<Self> {
         let pidls: Vec<_> = items.iter().map(|i| i.pidl.as_ptr()).collect();
@@ -137,6 +152,12 @@ impl ContextMenu {
     /// invokes a chosen shell command. The caller's entries carry ids `OWN_FIRST + n` and come back as
     /// `Picked::Own(n)`. The owning window must forward menu messages to `handle_message` while this runs.
     pub fn show_in(&self, hwnd: HWND, menu: HMENU, at: u32, x: i32, y: i32, extended: bool) -> Result<Picked> {
+        let prepared = self.prepare(menu, at, extended)?;
+        self.track(hwnd, menu, &prepared, x, y)
+    }
+
+    /// The slow half of `show_in`: asks the shell's handlers and the packaged commands, and inserts their entries.
+    pub fn prepare(&self, menu: HMENU, at: u32, extended: bool) -> Result<Prepared> {
         let mut flags = CMF_EXPLORE | CMF_CANRENAME;
         if extended {
             flags |= CMF_EXTENDEDVERBS;
@@ -147,20 +168,23 @@ impl ContextMenu {
             self.insert_after_open(menu, at);
             let (selection, cmds) = self.add_packaged(menu, at);
             let compress = self.add_compress(menu, at);
+            Ok(Prepared { selection, cmds, compress })
+        }
+    }
+
+    /// The other half of `show_in`: shows a prepared menu and runs the pick.
+    pub fn track(&self, hwnd: HWND, menu: HMENU, prepared: &Prepared, x: i32, y: i32) -> Result<Picked> {
+        let Prepared { selection, cmds, compress } = prepared;
+        unsafe {
             // TPM_LAYOUTRTL mirrors the alignment too: left alignment then opens the menu leftwards from the point.
             let rtl = if crate::i18n::is_rtl() { TPM_LAYOUTRTL.0 } else { 0 };
             // Without the fade-in: Windows now and then never paints a menu it fades in, which stays white until hovered.
             let picked = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NOANIMATION).0 | rtl, x, y, hwnd, None).0 as u32;
-            for c in &cmds {
-                if let Some(b) = c.icon {
-                    let _ = DeleteObject(b.into());
-                }
-            }
             if picked >= OWN_FIRST {
                 return Ok(Picked::Own((picked - OWN_FIRST) as usize));
             }
             if (COMPRESS_FIRST..OWN_FIRST).contains(&picked) {
-                packaged::compress_invoke_on(&compress, &self.item_array()?, (picked - COMPRESS_FIRST) as usize)?;
+                packaged::compress_invoke_on(compress, &self.item_array()?, (picked - COMPRESS_FIRST) as usize)?;
                 return Ok(Picked::Invoked(String::new()));
             }
             if (PACKAGED_FIRST..COMPRESS_FIRST).contains(&picked) {

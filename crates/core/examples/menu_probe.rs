@@ -77,6 +77,30 @@ fn main() {
         println!("compress_invoke_on up to the run on {} items, from the PIDLs: {:?} ({r:?})", paths.len(), t.elapsed());
         return;
     }
+    // `--time-desktop`: what each step of the desktop's background menu costs, over eight menus 1.5 s apart.
+    if path == "--time-desktop" {
+        packaged::registrations();
+        let desk = format!(r"{}\Desktop", std::env::var("USERPROFILE").unwrap_or_default());
+        for n in 1..=8 {
+            let mut at = std::time::Instant::now();
+            let mut lap = || { let ms = at.elapsed().as_secs_f64() * 1000.0; at = std::time::Instant::now(); ms };
+            let view = rexplorer_core::desktop::DesktopView::find();
+            let find = lap();
+            let root = ShellFolder::desktop().expect("desktop");
+            let bg: IContextMenu = unsafe { root.folder.CreateViewObject(HWND::default()) }.expect("menu");
+            let create = lap();
+            let h = unsafe { CreatePopupMenu() }.expect("menu");
+            unsafe { bg.QueryContextMenu(h, 0, 1, 0x7FFF, flags()) }.ok().expect("QueryContextMenu");
+            let shell = lap();
+            let cmds = packaged::query(&packaged::to_query(packaged::registrations(), &[]), &[Target::Background], std::slice::from_ref(&desk));
+            let pack = lap();
+            println!("menu {n}: find view {find:.0} ({}), create {create:.0}, shell handlers {shell:.0}, packaged {pack:.0} ms", view.is_ok());
+            for c in &cmds { println!("    {} {:?}", c.title, c.took); }
+            unsafe { let _ = DestroyMenu(h); }
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+        }
+        return;
+    }
     // `--compress [--run N] <paths>`: the "Compress to" subcommands for the selection; --run N invokes number N.
     if path == "--compress" {
         let mut a: Vec<String> = std::env::args().skip(2).collect();
