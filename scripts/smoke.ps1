@@ -5232,11 +5232,12 @@ Run-Check 'delete-routes' {
 # does) from a window that does not hold the icons.
 Run-Check 'desktop-icons-delete' {
   if (-not $UserState) { return @('SKIP', "makes a file on this user's Desktop; run with -UserState") }
+  # A hosted runner's: even its standard user token (Launch-FreshRestricted) counts as elevated.
+  if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { return @('SKIP', 'the icons never run elevated; run it as a standard user') }
   $name = "rexplorer-smoke-$PID.txt"; $file = Join-Path ([Environment]::GetFolderPath('Desktop')) $name
   [IO.File]::WriteAllText($file, 'x')
   try {
-    # The icons never run elevated, as a hosted runner does.
-    $null = Launch-FreshRestricted '--desktop-icons'
+    $null = Launch-FreshArgs '--desktop-icons'
     if (-not $script:cur -or $script:cur.HasExited) { return @('FAIL', 'it ended at once') }
     $script:desk = [IntPtr]::Zero
     $null = Wait-Until { $script:desk = [W]::VisibleOfProcess([uint32]$script:cur.Id, 'RexDesktopIcons'); $script:desk -ne [IntPtr]::Zero } 8000
