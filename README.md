@@ -13,7 +13,7 @@ every release on GitHub's hosted images before it publishes: Windows Server 2025
 Windows 10 22H2 itself is not among the hosted images and has not been run. The numbers below come from Windows 11
 only.
 
-Every release is listed in [CHANGELOG.md](CHANGELOG.md). The newest is 1.3.0 (2026-12-21); 1.0.0
+Every release is listed in [CHANGELOG.md](CHANGELOG.md). The newest is 1.4.0 (2026-12-22); 1.0.0
 (2026-11-14) was the first stable release of the 1.x line. If you still use 0.2.0, update: it can rename the wrong file (fixed since
 1.0.0-rc.1, see the changelog). Dependency upkeep and translations are described in
 [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -404,7 +404,7 @@ the exe is signed, Microsoft Defender SmartScreen stops a `winget install` of it
 (seen on a hosted Windows Server 2025 runner on 2026-12-19): the prompt has to be answered (More info, then Run
 anyway; not tried there), and an unattended install waits for that answer ([#63](https://github.com/CodingDiego/rexplorer/issues/63)).
 
-Releases after 1.3.0 also ship `rexplorer-setup-<version>-x64.exe` and `rexplorer-setup-<version>-arm64.exe`: the same
+Releases from 1.4.0 on also ship `rexplorer-setup-<version>-x64.exe` and `rexplorer-setup-<version>-arm64.exe`: the same
 bytes again, under a name that opens the setup window (`crates/app/src/setup.rs`) when started without arguments.
 `rexplorer --setup` opens it from any copy. Its check boxes are "Make rexplorer the default file manager" (off), "Copy
 my Windows Explorer settings" (on for a new install), "Look for new versions" (as the profile says; off by default) and
@@ -774,25 +774,24 @@ through WM_APP+0x54.
 ### Known gaps
 
 **[docs/EXPLORER-PARITY.md](docs/EXPLORER-PARITY.md) is the full checklist against Windows Explorer**: every
-behaviour marked WORKS, BROKEN, UNVERIFIED, PARTIAL or MISSING. On 2026-12-16: 168 rows, 148
-proven on the exe (2026-11-11 to 2026-12-18, most with a real keyboard and mouse, some by window messages; each note
-says how), 3 more on a scratch install base, 6 UNVERIFIED and 11 PARTIAL. Dragging into Edge and VS Code was proven on 2026-11-12
+behaviour marked WORKS, BROKEN, UNVERIFIED, PARTIAL or MISSING. On 2026-12-22: 177 rows, 158
+proven on the exe (since 2026-11-11, most with a real keyboard and mouse, some by window messages; each note
+says how), 3 more on a scratch install base, 6 UNVERIFIED and 10 PARTIAL. Dragging into Edge and VS Code was proven on 2026-11-12
 and into WhatsApp on 2026-11-14 ([#75](https://github.com/CodingDiego/rexplorer/issues/75)). High contrast, the light / dark
 live switch and FTP browsing (not copying or uploading from rexplorer's window) were proven on 2026-11-13. PARTIAL: Text size and per-monitor DPI (fixed after the live
 test found Folder options off the screen at 225 % and list icons that kept their size after a scale change; 200 %
 and 250 %, drags between monitors of different scales and Text size 225 % applied by Windows' Settings were then
 shown on hosted runners with a virtual 4K display, [#121](https://github.com/CodingDiego/rexplorer/issues/121), not seen by a person on a physical display), screen readers (the data is there and
 NVDA's speech log on a hosted runner has it; nobody has listened), MTP phones, OneDrive placeholders and the desktop icons view (`--desktop-icons` shows the
-desktop and follows it; of its menu only Send to > Compressed (zipped) folder was run, on a hosted runner, and its rename, delete and drops were never run; it looks up every icon in one go, about 1 s at its start and 0.2 s after each change for the 36 items of the one desktop measured), and five more that are only partly proven: the reopen
+desktop and follows it; of its menu only Send to > Compressed (zipped) folder was run, on a hosted runner, and its rename, delete and drops were never run; it looks up every icon in one go, about 1 s at its start and 0.2 s after each change for the 36 items of the one desktop measured), and four more that are only partly proven: the reopen
 after a restart for an update (not run through a real update), Continue in the "You don't currently have
-permission" question and a share's sign-in box, Restore all items on a real Recycle Bin, the sidebar's touch
-panning, and the address bar's and search box's drop-down (it stays light in a dark theme, its rows overlap at
-225 %, and it is not mirrored right to left). Still UNVERIFIED (built, not proven on the exe): icon overlays on
+permission" question and a share's sign-in box, Restore all items on a real Recycle Bin, and the sidebar's touch
+panning. Still UNVERIFIED (built, not proven on the exe): icon overlays on
 OneDrive files, Run as administrator and the elevation dialogs, Empty Recycle Bin, the shell's own entries such as
 Extract All, Eject and Map network drive, and the default folder handler on a real install of this build. Narrator
 was never tried; NVDA only through its speech log on a hosted runner.
 
-Open in 1.3.0:
+Open in 1.4.0:
 
 - Ctrl+Z after a cancelled folder copy leaves the partial folder: undo never deletes what it cannot prove it made.
 - Tearing out a Home tab once landed in the other rexplorer window instead of a new one (1 of 2 tries). A release

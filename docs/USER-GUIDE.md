@@ -40,7 +40,7 @@ rexplorer changes only your own Windows account. It never asks for administrator
 
 ### The short way: the setup window
 
-Releases after 1.3.0 have a setup file. Download `rexplorer-setup-<version>-x64.exe` (`-arm64` for ARM PCs) from
+Releases from 1.4.0 on have a setup file. Download `rexplorer-setup-<version>-x64.exe` (`-arm64` for ARM PCs) from
 https://github.com/CodingDiego/rexplorer/releases and double-click it. The file is not signed, so Windows may show a
 SmartScreen warning (see [Try it](#2-try-it)). Check the options you want and choose **Install**:
 
@@ -135,7 +135,7 @@ Windows. To run one:
 The line then looks like this, with your own folder in it:
 
 ```
-powershell -ExecutionPolicy Bypass -File "C:\Users\you\Downloads\rexplorer-1.3.0-x64\restore-explorer.ps1"
+powershell -ExecutionPolicy Bypass -File "C:\Users\you\Downloads\rexplorer-1.4.0-x64\restore-explorer.ps1"
 ```
 
 The script runs and prints what it did in the same window. Close the window when you are done. To add an option such
