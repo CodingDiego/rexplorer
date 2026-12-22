@@ -662,6 +662,23 @@ pub fn run_sync(hwnd: HWND, steps: &[Step], stop: Option<&'static AtomicBool>) -
     run_sync_with(hwnd, steps, stop, false, &|| {})
 }
 
+/// `path` with every short 8.3 step spelled out (`C:\\PROGRA~1` as `C:\\Program Files`), as the copy engine
+/// reports paths back. A path that is gone, or has no such step, stays as given.
+fn long_path(path: &str) -> String {
+    if !path.contains('~') {
+        return path.to_string();
+    }
+    let mut buf = vec![0u16; 1024];
+    // SAFETY: writes no more than the buffer holds, and says how much.
+    let n = unsafe { windows::Win32::Storage::FileSystem::GetLongPathNameW(&HSTRING::from(path), Some(&mut buf)) } as usize;
+    if n == 0 || n > buf.len() { path.to_string() } else { String::from_utf16_lossy(&buf[..n]) }
+}
+
+/// What tells a reported item from a requested one: the long spelling, in lowercase ASCII.
+fn long_key(path: &str) -> String {
+    long_path(path).to_ascii_lowercase()
+}
+
 /// Whether `from` is still newer than `old` (beyond FAT's two seconds), both files: what a Replace was planned on.
 fn still_newer(from: &str, old: &str) -> bool {
     let at = |p: &str| std::fs::symlink_metadata(p).ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok());
@@ -691,7 +708,7 @@ fn run_sync_with(hwnd: HWND, steps: &[Step], stop: Option<&'static AtomicBool>, 
             } else if bin_takes(old) {
                 olds.push(old.clone());
             } else {
-                in_place.insert(from.to_ascii_lowercase());
+                in_place.insert(long_key(from));
             }
         }
     }
@@ -703,7 +720,7 @@ fn run_sync_with(hwnd: HWND, steps: &[Step], stop: Option<&'static AtomicBool>, 
     for st in steps {
         match st {
             // Checked again: the Recycle Bin's question above may have stayed open while the old file was saved.
-            Step::Replace { from, old, into } if in_place.contains(&from.to_ascii_lowercase()) => {
+            Step::Replace { from, old, into } if in_place.contains(&long_key(from)) => {
                 if still_newer(from, old) {
                     run.push(Step::Copy { from: from.clone(), into: into.clone() });
                 } else {
@@ -721,6 +738,10 @@ fn run_sync_with(hwnd: HWND, steps: &[Step], stop: Option<&'static AtomicBool>, 
             other => run.push(other.clone()),
         }
     }
+    // Taken now, while every source is where the step says: a path may spell a folder by its short name, and the
+    // engine reports the long one.
+    let requested: HashSet<_> = run.iter().map(|s| long_key(s.from())).collect();
+    let replaces: HashSet<_> = steps.iter().filter(|s| matches!(s, Step::Replace { .. })).map(|s| long_key(s.from())).collect();
     let made: Made = Rc::default();
     let copied: Rc<RefCell<Vec<Copied>>> = Rc::default();
     // A copy into its own folder gets a new name, as in `copy_into`.
@@ -763,16 +784,14 @@ fn run_sync_with(hwnd: HWND, steps: &[Step], stop: Option<&'static AtomicBool>, 
     // The engine also reports each item inside a copied folder: only the steps' own sources count.
     let (mut copies, mut moves) = (Vec::new(), Vec::new());
     let mut done_from = HashSet::new();
-    let replaces: HashSet<_> = steps.iter().filter(|s| matches!(s, Step::Replace { .. })).map(|s| s.from().to_ascii_lowercase()).collect();
-    let requested: HashSet<_> = run.iter().map(|s| s.from().to_ascii_lowercase()).collect();
     for (from, to, moved) in made.take() {
-        if !requested.contains(&from.to_ascii_lowercase()) {
+        if !requested.contains(&long_key(&from)) {
             continue;
         }
         match to {
             Ok(to) if moved => moves.push((from, to)),
             Ok(to) => {
-                let from = from.to_ascii_lowercase();
+                let from = long_key(&from);
                 report.replaced += usize::from(replaces.contains(&from));
                 report.copied += usize::from(!replaces.contains(&from));
                 // A file replaced in place is not Undo's: it could only delete the newer file, never bring the old
@@ -789,20 +808,23 @@ fn run_sync_with(hwnd: HWND, steps: &[Step], stop: Option<&'static AtomicBool>, 
     // name without the file it had.
     let mut kept = Vec::new();
     let mut orphans = Vec::new();
+    let replaced: HashSet<_> = steps.iter().filter_map(|s| match s {
+        Step::Replace { from, old, .. } if done_from.contains(&long_key(from)) => Some(long_key(old)),
+        _ => None,
+    }).collect();
     for (orig, bin) in recycled {
-        let replaced = steps.iter().any(|s| matches!(s, Step::Replace { from, old, .. } if old.eq_ignore_ascii_case(&orig) && done_from.contains(&from.to_ascii_lowercase())));
-        if replaced { kept.push((orig, bin)) } else { orphans.push((orig, bin)) }
+        if replaced.contains(&long_key(&orig)) { kept.push((orig, bin)) } else { orphans.push((orig, bin)) }
     }
     let back = restore(hwnd, &orphans);
     // One that could not be put back stays in the entry, so Ctrl+Z can still try.
     kept.extend(orphans.into_iter().filter(|(o, _)| !back.iter().any(|b| b.eq_ignore_ascii_case(o))));
     report.moved = moves.len();
     report.copies = copied.take();
-    let seen: HashSet<_> = report.copies.iter().map(|c| c.0.to_ascii_lowercase()).collect();
+    let seen: HashSet<_> = report.copies.iter().map(|c| long_key(&c.0)).collect();
     // A copy the engine never reported (cancelled before it, or gone): not verified, never left out (as a Paste).
     for s in &run {
         if let Step::Copy { from, .. } = s
-            && !seen.contains(&from.to_ascii_lowercase())
+            && !seen.contains(&long_key(from))
         {
             report.copies.push((from.clone(), None, E_ABORT));
         }
@@ -1295,7 +1317,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rexplorer-undo-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        Fixture(dir)
+        // The long spelling, as the engine reports paths back: a hosted runner's temp folder is `C:\Users\RUNNER~1\...`.
+        Fixture(long_path(&dir.to_string_lossy()).into())
     }
 
     fn p(dir: &Path, n: &str) -> String {
@@ -2150,6 +2173,39 @@ mod tests {
 
     fn read(fx: &Fixture, n: &str) -> Option<String> {
         std::fs::read_to_string(fx.0.join(n)).ok()
+    }
+
+    /// A path may spell a folder by its short 8.3 name (a hosted runner's temp folder is `C:\Users\RUNNER~1\...`): the
+    /// engine reports the long spelling, and the sync must still know its copies, count them and leave them to Undo.
+    #[test]
+    fn run_sync_knows_its_copies_when_a_source_is_spelled_with_a_short_name() {
+        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+        let _l = SHELL.lock();
+        let _c = ComInit::sta();
+        let fx = fixture("sync with a short name");
+        let (src, dst) = replace_fixture(&fx);
+        let mut buf = vec![0u16; 1024];
+        let n = unsafe { GetShortPathNameW(&HSTRING::from(src.as_str()), Some(&mut buf)) } as usize;
+        let short = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
+        if n == 0 || short.eq_ignore_ascii_case(&src) {
+            println!("skipped: this volume keeps no short names");
+            return;
+        }
+        std::fs::write(fx.0.join("src\\gone.txt"), "moved").unwrap();
+        let old = format!("{dst}\\new.txt");
+        // A copy over a file the bin could not take is not Undo's.
+        let undoable = 1 + usize::from(bin_takes(&old));
+        let steps = [
+            Step::Replace { from: format!("{short}\\new.txt"), old, into: dst.clone() },
+            Step::Copy { from: format!("{short}\\plain.txt"), into: dst.clone() },
+            Step::Move { from: format!("{short}\\gone.txt"), into: dst.clone() },
+        ];
+        let (ops, report) = run_sync_with(HWND::default(), &steps, None, true, &|| {});
+        let _old = out_of_bin(&ops);
+        assert_eq!((report.copied, report.replaced, report.moved, report.failed.len()), (1, 1, 1, 0), "{report:?}");
+        assert!(report.copies.iter().all(|c| c.1.is_some()), "every copy is known as made: {report:?}");
+        let created: usize = ops.iter().map(|o| if let Op::Created(c) = o { c.len() } else { 0 }).sum();
+        assert_eq!(created, undoable, "the copies are Undo's: {ops:?}");
     }
 
     #[test]
