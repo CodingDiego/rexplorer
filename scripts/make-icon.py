@@ -1,218 +1,206 @@
-"""Draws rexplorer's icon (a flat orange crab with a bold white R on its body) into crates/app/app.ico.
+"""Draws rexplorer's icon (a ribbon folded into an R, blue with a teal face) into crates/app/app.ico.
 
     python -I scripts/make-icon.py [dest.ico]
 
-Standard library only. From 32 px up, shapes are signed distance fields, so every size is drawn directly with
-smooth edges; 32-48 drop the legs and eyes and thicken the R. 16, 20 and 24 are hand-placed pixel maps on the
-pixel grid: body, claw stubs and the R only. Sizes 16-64 are 32-bit BMP entries, 256 is PNG.
+Standard library only. From 32 px up the shapes are outlines on a 256-unit grid, filled by even-odd scan lines with a
+vertical colour ramp and averaged down, so every size is drawn directly. 16, 20 and 24 px (the title bar and taskbar
+at 100 to 150 % display scale) are hand-placed pixel maps that keep the R's counter and gaps open by at least one
+pixel. Sizes 16-64 are 32-bit BMP entries, 256 is PNG.
 """
-import math
+from math import cos, sin, pi, ceil
 import struct
 import sys
 import zlib
 
-SIZES = [16, 20, 24, 32, 40, 48, 64, 256]
-DARK = (0x2A, 0x14, 0x0E)
-DEEP = (0xCE, 0x42, 0x2B)
-BRIGHT = (0xF7, 0x4C, 0x00)
-WHITE = (0xFF, 0xFF, 0xFF)
-
-# Unit-square coordinates. Claws, arms, legs and eyes are given for the left half; the right half mirrors them.
-LARGE = dict(
-    body=(0.13, 0.40, 0.87, 0.93, 0.22),  # x0, y0, x1, y1, corner radius
-    claw=(0.19, 0.18, 0.12, 0.35, -1.0, 22),  # centre x, y, radius, opening direction x, y, notch half-angle
-    arm=(0.30, 0.50, 0.20, 0.22, 0.05),  # capsule: a, b, radius
-    legs=[(0.16, 0.63, 0.07, 0.70, 0.028), (0.16, 0.76, 0.07, 0.85, 0.028)],
-    eye=(0.41, 0.42, 0.41, 0.32, 0.02, 0.052),  # stalk from (x, y) to (x, y), stalk radius, eye radius
-    r=(0.35, 0.47, 0.66, 0.87, 0.08, 0.71),  # R box x0, y0, x1, y1, stroke, bowl bottom
-)
-# 32 to 48 px: no legs or eyes, a heavier R and a wider claw notch.
-MEDIUM = dict(LARGE, legs=[], eye=None, claw=(0.19, 0.18, 0.125, 0.35, -1.0, 28), r=(0.34, 0.47, 0.67, 0.87, 0.098, 0.72))
-
-# Under 32 px the icon is drawn pixel by pixel: B bright, D deep, W white, K dark, . transparent.
-PIXEL_MAPS = {
-    16: [
-        "BB.B........B.BB",
-        "BB.B........B.BB",
-        "BBBB........BBBB",
-        ".BB..........BB.",
-        "..BB........BB..",
-        "..BBBBBBBBBBBB..",
-        ".BBBBWWWWWBBBBB.",
-        "BBBBBWWBBWWBBBBB",
-        "BBBBBWWBBWWBBBBB",
-        "BBBBBWWBBWWBBBBB",
-        "BBBBBWWWWWBBBBBB",
-        "BBBBBWWBWWBBBBBB",
-        "BBBBBWWBBWWBBBBB",
-        "BBBBBWWBBWWBBBBB",
-        ".BBBBWWBBWWBBBB.",
-        "..BBBBBBBBBBBB..",
-    ],
-    20: [
-        "BB..B..........B..BB",
-        "BB.BB..........BB.BB",
-        "BBBBB..........BBBBB",
-        ".BBB............BBB.",
-        "..BB............BB..",
-        "..BBB..........BBB..",
-        "...BB..........BB...",
-        "..BBBBBBBBBBBBBBBB..",
-        ".BBBBBWWWWWWWBBBBBB.",
-        "BBBBBBWWWWWWWWBBBBBB",
-        "BBBBBBWWWBBBWWBBBBBB",
-        "BBBBBBWWWBBBWWBBBBBB",
-        "BBBBBBWWWWWWWWBBBBBB",
-        "BBBBBBWWWWWWWBBBBBBB",
-        "BBBBBBWWWBWWBBBBBBBB",
-        "BBBBBBWWWBBWWBBBBBBB",
-        "BBBBBBWWWBBWWWBBBBBB",
-        "BBBBBBWWWBBBWWBBBBBB",
-        ".BBBBBWWWBBBWWBBBBB.",
-        "..BBBBBBBBBBBBBBBB..",
-    ],
-    24: [
-        "BB...B............B...BB",
-        "BBB.BB............BB.BBB",
-        "BBBBBB............BBBBBB",
-        "BBBBBB............BBBBBB",
-        ".BBBB..............BBBB.",
-        "..BBB..............BBB..",
-        "...BB..............BB...",
-        "...BBB............BBB...",
-        "...BBBBBBBBBBBBBBBBBB...",
-        "..BBBBBBBBBBBBBBBBBBBB..",
-        ".BBBBBBWWWWWWWWBBBBBBBB.",
-        ".BBBBBBWWWWWWWWWBBBBBBB.",
-        ".BBBBBBWWWBBBBWWWBBBBBB.",
-        ".BBBBBBWWWBBBBWWWBBBBBB.",
-        ".BBBBBBWWWBBBBWWWBBBBBB.",
-        ".BBBBBBWWWWWWWWWBBBBBBB.",
-        ".BBBBBBWWWWWWWWBBBBBBBB.",
-        ".BBBBBBWWWBBWWWBBBBBBBB.",
-        ".BBBBBBWWWBBBWWWBBBBBBB.",
-        ".BBBBBBWWWBBBBWWWBBBBBB.",
-        ".BBBBBBWWWBBBBWWWBBBBBB.",
-        ".BBBBBBWWWBBBBWWWBBBBBB.",
-        "..BBBBBBBBBBBBBBBBBBBB..",
-        "...BBBBBBBBBBBBBBBBBB...",
-    ],
-}
-for _n, _rows in PIXEL_MAPS.items():
-    assert len(_rows) == _n and all(len(r) == _n for r in _rows), _n
-PALETTE = {"K": (*DARK, 255), "B": (*BRIGHT, 255), "D": (*DEEP, 255), "W": (*WHITE, 255), ".": (0, 0, 0, 0)}
+SIZES = (16, 20, 24, 32, 40, 48, 64, 256)
 
 
-def params(n):
-    return LARGE if n >= 64 else MEDIUM
+def shape(*nodes):
+    """Move, lines and cubic curves on a 256 unit grid."""
+    pts = [nodes[0]]
+    for p in nodes[1:]:
+        if len(p) == 2:
+            pts.append(p)
+        else:
+            a, b = pts[-1]
+            c, d, e, f, g, h = p
+            for k in range(1, 25):
+                v = k / 24
+                u = 1 - v
+                pts.append((a*u**3 + 3*c*u*u*v + 3*e*u*v*v + g*v**3,
+                            b*u**3 + 3*d*u*u*v + 3*f*u*v*v + h*v**3))
+    return pts
 
 
-def rrect(x, y, x0, y0, x1, y1, r):
-    hx, hy = (x1 - x0) / 2, (y1 - y0) / 2
-    qx, qy = abs(x - (x0 + x1) / 2) - hx + r, abs(y - (y0 + y1) / 2) - hy + r
-    return math.hypot(max(qx, 0), max(qy, 0)) + min(max(qx, qy), 0) - r
+def box(x, y, w, h, r):
+    return [(cx + r*cos(k*pi/32), cy + r*sin(k*pi/32))
+            for cx, cy, start in [(x+w-r, y+h-r, 0), (x+r, y+h-r, 16),
+                                  (x+r, y+r, 32), (x+w-r, y+r, 48)]
+            for k in range(start, start+17)]
 
 
-def capsule(x, y, ax, ay, bx, by, r):
-    px, py, dx, dy = x - ax, y - ay, bx - ax, by - ay
-    t = max(0.0, min(1.0, (px * dx + py * dy) / (dx * dx + dy * dy)))
-    return math.hypot(px - t * dx, py - t * dy) - r
+def render(n):
+    # Even-odd scan conversion with vertical colour ramps, then area-average RGBA.
+    samples = 8 if n < 64 else 4
+    side = n*samples
+    scale = side/256
+    canvas = [[None]*side for _ in range(side)]
 
+    def ink(colors, *paths):
+        rgb = [bytes.fromhex(c) for c in colors.split()]
+        edges = [[] for _ in range(side)]
+        for path in paths:
+            for (x, y), (xx, yy) in zip(path, path[1:] + path[:1]):
+                if y == yy:
+                    continue
+                start, stop = sorted((ceil(y*scale-.5), ceil(yy*scale-.5)))
+                for j in range(max(start, 0), min(side, stop)):
+                    cross = x*scale + (xx-x)*(j+.5-y*scale)/(yy-y)
+                    edges[j].append(max(0, min(side, ceil(cross-.5))))
+        active = [j for j, row in enumerate(edges) if row]
+        if not active:
+            return
+        for j in active:
+            t = (j-active[0])/max(1, active[-1]-active[0])*(len(rgb)-1)
+            lo = min(int(t), len(rgb)-2)
+            color = rgb[0] if len(rgb) == 1 else bytes(
+                round(a+(b-a)*(t-lo)) for a, b in zip(rgb[lo], rgb[lo+1]))
+            xs = sorted(edges[j])
+            for left, right in zip(xs[::2], xs[1::2]):
+                canvas[j][left:right] = [color]*(right-left)
 
-def claw(x, y, cx, cy, r, dx, dy, half):
-    """A disc with a V notch cut from the apex (just behind the centre) out along the opening direction."""
-    k = math.hypot(dx, dy)
-    dx, dy = dx / k, dy / k
-    ax, ay = cx - dx * r * 0.15, cy - dy * r * 0.15
-    h = math.radians(half + 90)
-    c, s = math.cos(h), math.sin(h)
-    n1 = (dx * c - dy * s, dx * s + dy * c)
-    n2 = (dx * c + dy * s, -dx * s + dy * c)
-    wedge = max((x - ax) * n1[0] + (y - ay) * n1[1], (x - ax) * n2[0] + (y - ay) * n2[1])
-    return max(math.hypot(x - cx, y - cy) - r, -wedge)
-
-
-def letter_r(x, y, x0, y0, x1, y1, s, yb):
-    """A geometric sans-serif R: a stem, a half-stadium bowl and a straight diagonal leg, all of stroke s."""
-    stem = rrect(x, y, x0, y0, x0 + s, y1, 0.0)
-    rad = (yb - y0) / 2
-    outer = max(rrect(x, y, x0 - rad, y0, x1, yb, rad), x0 - x)
-    hole = rrect(x, y, x0 - rad, y0 + s, x1 - s, yb - s, rad - s)
-    bowl = max(outer, -hole)
-    # Leg: a band of width s from the bowl's lower middle to the bottom-right corner, cut flat at both ends.
-    ax, ay, bx, by = x0 + 0.42 * (x1 - x0), yb - s / 2, x1 - s * 0.55, y1
-    dx, dy = bx - ax, by - ay
-    band = abs((x - ax) * dy - (y - ay) * dx) / math.hypot(dx, dy) - s / 2
-    leg = max(band, yb - s - y, y - y1)
-    return min(stem, bowl, leg)
-
-
-def layers(x, y, p):
-    """Back-to-front (distance, colour) pairs."""
-    f = min(x, 1 - x)  # fold the right half onto the left
-    out = []
-    if p["legs"]:
-        out.append((min(capsule(f, y, *leg) for leg in p["legs"]), DEEP))
-    shell = min(rrect(x, y, *p["body"]), capsule(f, y, *p["arm"]), claw(f, y, *p["claw"]))
-    if p["eye"]:
-        ax, ay, bx, by, sr, er = p["eye"]
-        shell = min(shell, capsule(f, y, ax, ay, bx, by, sr), math.hypot(f - bx, y - by) - er)
-    out.append((shell, BRIGHT))
-    if p["eye"]:
-        out.append((math.hypot(f - bx, y - by) - er * 0.68, WHITE))  # an orange rim keeps the eye on a light background
-        out.append((math.hypot(f - bx, y - by) - er * 0.36, DARK))
-    out.append((letter_r(x, y, *p["r"]), WHITE))
-    return out
-
-
-def pixels(n):
-    """Rows of (r, g, b, a), top to bottom."""
-    if n in PIXEL_MAPS:
-        return [[PALETTE[c] for c in row] for row in PIXEL_MAPS[n]]
-    p = params(n)
+    paint(ink, n)
     rows = []
-    for j in range(n):
+    for y in range(0, side, samples):
         row = []
-        for i in range(n):
-            x, y = (i + 0.5) / n, (j + 0.5) / n
-            acc, alpha = [0.0, 0.0, 0.0], 0.0  # premultiplied
-            for d, colour in layers(x, y, p):
-                a = max(0.0, min(1.0, 0.5 - d * n))  # one pixel of anti-aliasing
-                if a:
-                    acc = [c * a + o * (1 - a) for c, o in zip(colour, acc)]
-                    alpha = a + alpha * (1 - a)
-            rgb = [round(c / alpha) if alpha else 0 for c in acc]
-            row.append((*rgb, round(255 * alpha)))
+        for x in range(0, side, samples):
+            block = [p for line in canvas[y:y+samples] for p in line[x:x+samples] if p]
+            count = len(block)
+            row.append(tuple(round(sum(c)/count) for c in zip(*block)) +
+                       (round(255*count/samples**2),) if count else (0, 0, 0, 0))
         rows.append(row)
     return rows
 
 
 def png(n, rows):
-    raw = b"".join(b"\0" + bytes(c for px in row for c in px) for row in rows)
-    chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))  # noqa: E731
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", n, n, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
+    def chunk(tag, body):
+        return struct.pack('>I', len(body)) + tag + body + struct.pack('>I', zlib.crc32(tag+body))
+    raw = b''.join(b'\0' + bytes(v for p in row for v in p) for row in rows)
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', n, n, 8, 6, 0, 0, 0)) +
+            chunk(b'IDAT', zlib.compress(raw, 9)) + chunk(b'IEND', b''))
 
 
-def bmp(n, rows):
-    header = struct.pack("<IiiHHIIiiII", 40, n, 2 * n, 1, 32, 0, 0, 0, 0, 0, 0)
-    xor = b"".join(bytes((b, g, r, a)) for row in reversed(rows) for r, g, b, a in row)
-    mask = b"\0" * (((n + 31) // 32) * 4 * n)  # all opaque: the alpha channel decides
-    return header + xor + mask
+def dib(n, rows):
+    head = struct.pack('<IiiHHIIiiII', 40, n, n*2, 1, 32, 0, 0, 0, 0, 0, 0)
+    bits = b''.join(bytes((b, g, r, a)) for line in reversed(rows) for r, g, b, a in line)
+    mask = b''.join(sum((a == 0) << (32*((n+31)//32)-1-x)
+                        for x, (_, _, _, a) in enumerate(line)).to_bytes(4*((n+31)//32), 'big')
+                    for line in reversed(rows))
+    return head + bits + mask
 
 
 def main(dst):
-    images = [(n, png(n, pixels(n)) if n == 256 else bmp(n, pixels(n))) for n in SIZES]
-    out = bytearray(struct.pack("<HHH", 0, 1, len(images)))
-    offset = 6 + 16 * len(images)
-    for n, data in images:
-        out += struct.pack("<BBBBHHII", n % 256, n % 256, 0, 0, 1, 32, len(data), offset)
-        offset += len(data)
-    for _, data in images:
-        out += data
-    with open(dst, "wb") as f:
-        f.write(out)
-    print(f"{dst}: sizes {SIZES}, {len(out)} bytes")
+    table = bytearray(struct.pack('<HHH', 0, 1, len(SIZES)))
+    data = bytearray()
+    for n in SIZES:
+        rows = small(n) if n in GRIDS else render(n)
+        entry = png(n, rows) if n == 256 else dib(n, rows)
+        table.extend(struct.pack('<BBBBHHII', n % 256, n % 256, 0, 0, 1, 32, len(entry), 6 + 16*len(SIZES) + len(data)))
+        data.extend(entry)
+    with open(dst, 'wb') as f:
+        f.write(table + data)
+    print(f'{dst}: sizes {list(SIZES)}, {len(table) + len(data)} bytes')
 
 
-if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else "crates/app/app.ico")
+def paint(ink, n):
+    # A bent ribbon forms the bowl and leg of an R. The low stroke doubles as a page fold.
+    ink('2878F2 234BC5', shape((27, 221), (27, 51), (27, 31, 39, 18, 59, 18),
+         (143, 18), (232, 18, 253, 111, 188, 153), (237, 225),
+         (242, 232, 239, 239, 230, 239), (166, 239), (111, 155),
+         (89, 155), (89, 217), (89, 231, 82, 239, 67, 239), (45, 239),
+         (34, 239, 27, 232, 27, 221)), box(89, 71, 76, 46, 20))
+    ink('53EADC 10BDDB 0C7AE5', shape((27, 122), (27, 51),
+        (27, 31, 39, 18, 59, 18), (143, 18), (196, 18, 220, 46, 225, 76),
+        (199, 60, 178, 67, 156, 73), (89, 91), (89, 103)))
+    ink('1742CA 2458E4', shape((89, 117), (142, 117), (157, 117, 165, 109, 165, 94),
+        (165, 83, 160, 77, 151, 74), (176, 63, 203, 59, 225, 76),
+        (233, 109, 215, 136, 188, 153), (113, 173), (89, 173)))
+    ink('68F2DA 21C4ED 0084E5', shape((89, 117), (142, 117), (159, 117, 167, 123, 175, 135),
+        (237, 225), (242, 232, 239, 239, 230, 239), (166, 239)))
+
+
+# Hand-placed grids: t the teal face, u the blue ribbon. Preserve the counters and gaps at one device pixel or more.
+GRIDS = {
+    16: """................
+..ttttttttt.....
+.tttttttttttt...
+.tttttttttttuu..
+.ttttttttuuuuu..
+.uuuu.....uuuu..
+.uuuu.....uuuu..
+.uuuutttttuuuu..
+.uuuuttttttuu...
+.uuuuutttttt....
+.uuuu..ttttt....
+.uuuu...ttttt...
+.uuuu....ttttt..
+.uuuu.....ttttt.
+..uu......ttttt.
+................""",
+    20: """....................
+..ttttttttttt.......
+.tttttttttttttt.....
+.ttttttttttttttt....
+.tttttttttttttuuu...
+.tttttttttuuuuuuu...
+.uuuuu......uuuuu...
+.uuuuu......uuuuu...
+.uuuuu......uuuuu...
+.uuuuutttttttuuuu...
+.uuuuuttttttttuu....
+.uuuuuutttttttt.....
+.uuuuu.tttttt.......
+.uuuuu..tttttt......
+.uuuuu...tttttt.....
+.uuuuu....tttttt....
+.uuuuu.....tttttt...
+.uuuuu......tttttt..
+..uuu.......tttttt..
+....................""",
+    24: """........................
+...ttttttttttttt........
+..tttttttttttttttt......
+.tttttttttttttttttt.....
+.tttttttttttttttttuu....
+.ttttttttttttttuuuuu....
+.ttttttttttuuuuuuuuu....
+.uuuuuu.......uuuuuu....
+.uuuuuu.......uuuuuu....
+.uuuuuu.......uuuuuu....
+.uuuuuu.......uuuuuu....
+.uuuuuuttttttttuuuuu....
+.uuuuuutttttttttuuu.....
+.uuuuuuuttttttttt.......
+.uuuuuu.ttttttt.........
+.uuuuuu..ttttttt........
+.uuuuuu...ttttttt.......
+.uuuuuu....ttttttt......
+.uuuuuu.....ttttttt.....
+.uuuuuu......ttttttt....
+.uuuuuu.......ttttttt...
+.uuuuuu........ttttttt..
+..uuuu.........ttttttt..
+........................""",
+}
+
+
+def small(n):
+    lines = GRIDS[n].splitlines()
+    assert len(lines) == n and all(len(line) == n for line in lines), f'{n} px grid is not {n} by {n}'
+    colors = {'t': '14D6DC', 'u': '295ADB'}
+    return [[(*bytes.fromhex(colors[c]), 255) if c != '.' else (0, 0, 0, 0)
+             for c in line] for line in lines]
+
+
+if __name__ == '__main__':
+    main(sys.argv[1] if len(sys.argv) > 1 else 'crates/app/app.ico')

@@ -113,6 +113,9 @@ pub fn start(hwnd: HWND, msg: u32) -> Thumbs {
                     views::blend_over(bmp, r.size, o);
                     let _ = DeleteObject(HGDIOBJ(o.0));
                 }
+            } else {
+                // No sync engine overlay: the mark Details draws from the file's attributes (`ShellItem::icon_index`).
+                unsafe { views::mark_cloud(bmp, rexplorer_core::item::cloud_state_at(&r.abs)) };
             }
             // Dropping `Thumbs` moves the generation on before the window's `forget`: a bitmap queued after it comes back.
             if let Err(d) = DONE.post_while(hwnd, msg, Done { id: r.id, bitmap: bmp }, || latest.load(Ordering::SeqCst) == r.gen_) {

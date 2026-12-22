@@ -6,9 +6,10 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
-use windows::Win32::Foundation::{ERROR_CANCELLED, ERROR_FILENAME_EXCED_RANGE, ERROR_INVALID_NAME, HANDLE, HWND};
+use windows::Win32::Foundation::{E_ABORT, ERROR_CANCELLED, ERROR_FILENAME_EXCED_RANGE, ERROR_INVALID_NAME, HANDLE, HWND};
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
 };
@@ -44,6 +45,9 @@ pub enum Op {
     /// A paste or drop, read before it ran: it may be cancelled, skipped or still running. Undo works out from the
     /// destination then what it made and, from its id and the source path, whether it copied or moved.
     Transfer(Vec<Sent>),
+    /// Tags and notes as they were before a change (no file is touched): the window puts them back itself, as only it
+    /// holds the store (crates\app\src\tags.rs); `reverse` leaves this alone.
+    Tags(crate::tags::Saved),
     /// Home rows (parsing names) taken off Home with Delete (`hid`), or shown again. Nothing on disk changes: the
     /// reversal only flips `hid`, and the app applies the op the reversal returns to its hidden list.
     Home { keys: Vec<String>, hid: bool },
@@ -134,6 +138,7 @@ impl Op {
             Op::Recycled(v) => !v.is_empty() && v.iter().all(|(p, _)| abs(p)),
             Op::Moved(v) => !v.is_empty() && v.iter().all(|(a, b, _)| abs(a) && abs(b)),
             Op::Transfer(v) => !v.is_empty() && v.iter().all(|s| abs(&s.from) && abs(&s.dest)),
+            Op::Tags(s) => !s.0.is_empty(),
             Op::Home { keys, .. } => !keys.is_empty(),
         }
     }
@@ -156,6 +161,11 @@ impl Log {
             self.undo.remove(0);
         }
         self.redo.clear();
+    }
+
+    /// Whether a reversal is running (its shell UI pumps messages).
+    pub fn busy(&self) -> bool {
+        self.busy
     }
 
     /// Whether Ctrl+Z has something to reverse.
@@ -300,6 +310,59 @@ fn too_long_to_recycle(path: &str) -> bool {
     path.encode_utf16().count() >= 260
 }
 
+/// Whether the Recycle Bin can take `path`: on a fixed drive (a share and a removable drive have none; the volume is
+/// the one the file is really on, since a folder can be another volume's mount point), not too long for it, and that
+/// volume's bin neither turned off nor smaller than the file. The shell deletes a file it cannot take for good (it
+/// asks first). Anything that cannot be found out answers no: the caller then replaces in place, which loses no file.
+pub fn bin_takes(path: &str) -> bool {
+    type Settings = Option<(Option<u32>, Option<u32>)>;
+    thread_local! {
+        static LAST: RefCell<Option<(String, std::time::Instant, Settings)>> = const { RefCell::new(None) };
+    }
+    #[cfg(test)]
+    if tests::no_bin() {
+        return false;
+    }
+    if path.starts_with("\\\\") || too_long_to_recycle(path) {
+        return false;
+    }
+    // The files of one folder are on one volume, and a sync's steps come folder by folder: the volume is asked once
+    // for a run of them, and again after two seconds (the setting may have changed).
+    let folder = Path::new(path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let bin = LAST.with_borrow_mut(|last| {
+        if !last.as_ref().is_some_and(|(f, at, _)| *f == folder && at.elapsed().as_secs() < 2) {
+            *last = Some((folder, std::time::Instant::now(), volume_bin(path)));
+        }
+        last.as_ref().and_then(|l| l.2)
+    });
+    bin.is_some_and(|(nuke, max_mb)| bin_holds(nuke, max_mb, std::fs::metadata(path).map_or(0, |m| m.len())))
+}
+
+/// The Recycle Bin's settings (`NukeOnDelete`, `MaxCapacity` in MB) for the volume `path` is really on; None when
+/// that is not a fixed drive, or cannot be found out.
+fn volume_bin(path: &str) -> Option<(Option<u32>, Option<u32>)> {
+    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW};
+    const DRIVE_FIXED: u32 = 3;
+    let (mut root, mut volume) = ([0u16; 261], [0u16; 64]);
+    // SAFETY: both calls write a terminated string into the buffer they are given.
+    let known = unsafe {
+        GetVolumePathNameW(&HSTRING::from(path), &mut root).is_ok()
+            && GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_FIXED
+            && GetVolumeNameForVolumeMountPointW(PCWSTR(root.as_ptr()), &mut volume).is_ok()
+    };
+    // `\\?\Volume{guid}\`: the settings are kept under the `{guid}`.
+    let volume = String::from_utf16_lossy(&volume);
+    let guid = volume.find('{').and_then(|a| volume.find('}').map(|b| &volume[a..=b])).filter(|_| known)?;
+    let key = format!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket\\Volume\\{guid}");
+    Some((crate::import_explorer::dword(&key, "NukeOnDelete"), crate::import_explorer::dword(&key, "MaxCapacity")))
+}
+
+/// The bin's own settings for a volume: not turned off ("Don't move files to the Recycle Bin"), and its size (MB)
+/// not under the file's. A volume with no settings yet has the defaults: on.
+fn bin_holds(nuke_on_delete: Option<u32>, max_mb: Option<u32>, size: u64) -> bool {
+    nuke_on_delete.unwrap_or(0) == 0 && max_mb.is_none_or(|mb| size <= u64::from(mb) << 20)
+}
+
 fn confirms_recycle() -> bool {
     let mut ss = SHELLSTATEA::default();
     unsafe { SHGetSetSettings(Some(&mut ss), SSF_NOCONFIRMRECYCLE, false) };
@@ -344,6 +407,9 @@ fn file_name(p: &str) -> String {
 
 type Pairs = Rc<RefCell<Vec<(String, String)>>>;
 
+/// One item the copy engine reported (`copy_into`): the item as queued, its copy (None for none), the engine's result.
+pub type Copied = (String, Option<String>, HRESULT);
+
 /// Each rename the shell reported, in the order it ran: the item as queued (its shell name), its id read right then
 /// (a later rename of its folder leaves the new path stale), its new file name, and the result.
 type Ran = Rc<RefCell<Vec<(String, Option<Id>, String, HRESULT)>>>;
@@ -357,9 +423,37 @@ struct Sink {
     got: Pairs,
     ran: Ran,
     expect: Vec<(String, Id)>,
+    copied: Rc<RefCell<Vec<Copied>>>,
+    /// A sync's copies and moves as they ran: (source, the item made, true for a move), or the failure.
+    made: Made,
+    /// Set to cancel a sync: the next item is refused, with every one after it.
+    stop: Option<&'static AtomicBool>,
 }
 
+type Made = Rc<RefCell<Vec<(String, std::result::Result<String, HRESULT>, bool)>>>;
+
 impl Sink_Impl {
+    fn stopped(&self) -> Result<()> {
+        // Tests stop a run after a set number of items, as a person's Stop between two items would.
+        #[cfg(test)]
+        if let Some(s) = self.stop
+            && tests::trip_after() > 0
+            && self.made.borrow().len() >= tests::trip_after()
+        {
+            s.store(true, Ordering::Relaxed);
+        }
+        if self.stop.is_some_and(|s| s.load(Ordering::Relaxed)) { Err(COPYENGINE_E_USER_CANCELLED.into()) } else { Ok(()) }
+    }
+
+    fn post(&self, item: Ref<IShellItem>, hr: HRESULT, created: Ref<IShellItem>, moved: bool) {
+        let from = item.as_ref().map(name_of).unwrap_or_default();
+        // The shell reports a same-volume move as DONT_PROCESS_CHILDREN.
+        // A successful Skip or Merge can name an existing target which Undo must never own.
+        let made = crate::verify::made(hr) || moved && hr == windows::Win32::UI::Shell::COPYENGINE_S_DONT_PROCESS_CHILDREN;
+        let to = created.as_ref().map(name_of).filter(|_| made).ok_or(hr);
+        self.made.borrow_mut().push((from, to, moved));
+    }
+
     /// The engine's own Cancel code: no error box. The docs say an error from a Pre callback cancels this item and
     /// every one after it in the same operation.
     fn check(&self, item: &Ref<IShellItem>) -> Result<()> {
@@ -404,15 +498,20 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
         Ok(())
     }
     fn PreMoveItem(&self, _: u32, item: Ref<IShellItem>, folder: Ref<IShellItem>, name: &PCWSTR) -> Result<()> {
+        self.stopped()?;
         self.check_to(item, folder.as_ref().map(name_of), name)
     }
-    fn PostMoveItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> Result<()> {
+    fn PostMoveItem(&self, _: u32, item: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, hr: HRESULT, created: Ref<IShellItem>) -> Result<()> {
+        self.post(item, hr, created, true);
         Ok(())
     }
     fn PreCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> {
-        Ok(())
+        self.stopped()
     }
-    fn PostCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> Result<()> {
+    fn PostCopyItem(&self, _: u32, item: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, hr: HRESULT, created: Ref<IShellItem>) -> Result<()> {
+        // `created` is the copy under the name it really got.
+        self.copied.borrow_mut().push((item.as_ref().map(name_of).unwrap_or_default(), created.as_ref().map(name_of), hr));
+        self.post(item, hr, created, false);
         Ok(())
     }
     fn PreDeleteItem(&self, _: u32, item: Ref<IShellItem>) -> Result<()> {
@@ -443,6 +542,39 @@ impl IFileOperationProgressSink_Impl for Sink_Impl {
     fn ResumeTimer(&self) -> Result<()> {
         Ok(())
     }
+}
+
+/// Copies `sources` into folder `dest` in one IFileOperation, with the shell's progress, conflict and error UI, and
+/// returns each item the copy engine reported (`PostCopyItem`), a folder's files one by one: the item as queued, its
+/// copy under the name it really got ("x (2).txt" after Keep both; None when there is none) and the engine's result
+/// (a skip is a success code too). A cancel stops it; what ran until then is still returned. `quiet` shows no UI
+/// and replaces on a conflict (tests).
+pub fn copy_into(hwnd: HWND, sources: &[String], dest: &str, quiet: bool) -> Vec<Copied> {
+    // A copy into its own folder gets a new name, as the shell's Paste gives it ("x - Copy.txt"), not a conflict.
+    let own = sources.iter().all(|s| Path::new(s).parent().is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(dest.trim_end_matches('\\'))));
+    let flags = if quiet { FOF_NO_UI } else { FOF_ALLOWUNDO } | if own { FOF_RENAMEONCOLLISION } else { FILEOPERATION_FLAGS(0) };
+    let copied: Rc<RefCell<Vec<Copied>>> = Rc::default();
+    let go = || -> Result<()> {
+        unsafe {
+            let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+            op.SetOperationFlags(flags)?;
+            if !hwnd.is_invalid() {
+                op.SetOwnerWindow(hwnd)?;
+            }
+            let sink: IFileOperationProgressSink = Sink { copied: copied.clone(), ..Default::default() }.into();
+            let cookie = op.Advise(&sink)?;
+            let to = item(dest)?;
+            let queued = sources.iter().filter_map(|p| item(p).ok()).try_for_each(|i| op.CopyItem(&i, &to, None, None::<&IFileOperationProgressSink>));
+            let done = queued.and_then(|_| {
+                before_perform();
+                op.PerformOperations()
+            });
+            let _ = op.Unadvise(cookie);
+            done
+        }
+    };
+    let _ = go();
+    copied.take()
 }
 
 /// Sends `paths` to the Recycle Bin through IFileOperation (never a permanent delete without the shell's warning);
@@ -480,6 +612,203 @@ fn recycle_expecting(hwnd: HWND, paths: &[String], expect: Vec<(String, Id)>, qu
     };
     let _ = go();
     got.borrow().iter().filter(|(o, _)| paths.iter().any(|p| p.eq_ignore_ascii_case(o))).cloned().collect()
+}
+
+/// One item of a sync: `from` goes into the folder `into` under its own name.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    Copy { from: String, into: String },
+    Move { from: String, into: String },
+    /// `from` is newer than `old`, the file of the same name in `into`: `old` goes to the Recycle Bin first, so an
+    /// undo brings it back, then `from` is copied into `into`.
+    Replace { from: String, old: String, into: String },
+}
+
+impl Step {
+    pub fn from(&self) -> &str {
+        match self {
+            Step::Copy { from, .. } | Step::Move { from, .. } | Step::Replace { from, .. } => from,
+        }
+    }
+
+    pub fn into(&self) -> &str {
+        match self {
+            Step::Copy { into, .. } | Step::Move { into, .. } | Step::Replace { into, .. } => into,
+        }
+    }
+}
+
+/// What a sync did besides its undo entry.
+#[derive(Debug, Default, PartialEq)]
+pub struct SyncReport {
+    pub copied: usize,
+    pub moved: usize,
+    /// Replace steps done: the old file in the Recycle Bin, the newer one copied in its place.
+    pub replaced: usize,
+    /// Items the engine skipped or failed (the user's Skip in a conflict, an error, a path gone), with the HRESULT.
+    pub failed: Vec<(String, HRESULT)>,
+    pub cancelled: bool,
+    /// Every copy the engine reported, as `copy_into` returns them (for Verify copies).
+    pub copies: Vec<Copied>,
+}
+
+/// Runs `steps` with the shell's progress, conflict and error UI owned by `hwnd`, in two operations: the old files of
+/// the Replace steps to the Recycle Bin, then every copy and move. The sink reports what each copy or move made;
+/// returns the undo entry `[Recycled(old files), Created(every copy), Moved(every move)]`, which an undo walks newest
+/// first (the copies go before the old files come back to their names), so one Ctrl+Z undoes the whole run, and the
+/// report. `stop` cancels before the next item; what ran stays in the entry. A Replace whose old file did not go (a No
+/// in the shell's confirmation, an error) is not copied; one whose copy then did not happen gets its old file back.
+pub fn run_sync(hwnd: HWND, steps: &[Step], stop: Option<&'static AtomicBool>) -> (Vec<Op>, SyncReport) {
+    run_sync_with(hwnd, steps, stop, false, &|| {})
+}
+
+/// Whether `from` is still newer than `old` (beyond FAT's two seconds), both files: what a Replace was planned on.
+fn still_newer(from: &str, old: &str) -> bool {
+    let at = |p: &str| std::fs::symlink_metadata(p).ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok());
+    match (at(from), at(old)) {
+        (Some(f), Some(o)) => f.duration_since(o).is_ok_and(|d| d > std::time::Duration::from_secs(2)),
+        _ => false,
+    }
+}
+
+/// `run_sync`; `quiet` shows no UI (tests), `between` runs after the old files went and before the copies (tests).
+fn run_sync_with(hwnd: HWND, steps: &[Step], stop: Option<&'static AtomicBool>, quiet: bool, between: &dyn Fn()) -> (Vec<Op>, SyncReport) {
+    let mut report = SyncReport::default();
+    if steps.is_empty() {
+        return (Vec::new(), report);
+    }
+    let stopped = || stop.is_some_and(|s| s.load(Ordering::Relaxed));
+    // The old files go first, each only while it is still what the plan saw (older than its replacement). One the
+    // Recycle Bin cannot take stays: its copy replaces it in place, after the shell's own Replace question. Deleted
+    // first, for good, it left its name with no file whenever the copy then failed or was stopped.
+    // In place is known by the source: the engine reports the copy under whatever spelling it likes (a short 8.3
+    // path past MAX_PATH, the source's letter case).
+    let (mut olds, mut in_place) = (Vec::new(), HashSet::new());
+    for st in steps {
+        if let Step::Replace { from, old, .. } = st {
+            if !still_newer(from, old) {
+                report.failed.push((from.clone(), E_ABORT));
+            } else if bin_takes(old) {
+                olds.push(old.clone());
+            } else {
+                in_place.insert(from.to_ascii_lowercase());
+            }
+        }
+    }
+    let recycled = if stopped() { Vec::new() } else { recycle(hwnd, &olds, quiet) };
+    between();
+    // A Replace whose old file went to the bin is copied only once that file is gone from its name; else the copy
+    // would meet it in a conflict whose Replace has no undo.
+    let mut run: Vec<Step> = Vec::new();
+    for st in steps {
+        match st {
+            // Checked again: the Recycle Bin's question above may have stayed open while the old file was saved.
+            Step::Replace { from, old, into } if in_place.contains(&from.to_ascii_lowercase()) => {
+                if still_newer(from, old) {
+                    run.push(Step::Copy { from: from.clone(), into: into.clone() });
+                } else {
+                    report.failed.push((from.clone(), E_ABORT));
+                }
+            }
+            Step::Replace { from, old, into } if olds.contains(old) => {
+                if Path::new(old).exists() || stopped() {
+                    report.failed.push((from.clone(), E_ABORT));
+                } else {
+                    run.push(Step::Copy { from: from.clone(), into: into.clone() });
+                }
+            }
+            Step::Replace { .. } => {}
+            other => run.push(other.clone()),
+        }
+    }
+    let made: Made = Rc::default();
+    let copied: Rc<RefCell<Vec<Copied>>> = Rc::default();
+    // A copy into its own folder gets a new name, as in `copy_into`.
+    let own = run.iter().any(|s| matches!(s, Step::Copy { from, into } if Path::new(from).parent().is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(into.trim_end_matches('\\')))));
+    let flags = if quiet { FOF_NO_UI } else { FOF_ALLOWUNDO } | if own { FOF_RENAMEONCOLLISION } else { FILEOPERATION_FLAGS(0) };
+    let mut go = || -> Result<()> {
+        if run.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
+            op.SetOperationFlags(flags)?;
+            if !hwnd.is_invalid() {
+                op.SetOwnerWindow(hwnd)?;
+            }
+            let sink: IFileOperationProgressSink = Sink { made: made.clone(), copied: copied.clone(), stop, ..Default::default() }.into();
+            let cookie = op.Advise(&sink)?;
+            for st in &run {
+                // A source gone since (a stale row) is reported and skipped, not a reason to run none of the rest.
+                let queued = item(st.from()).and_then(|f| {
+                    let to = item(st.into())?;
+                    match st {
+                        Step::Move { .. } => op.MoveItem(&f, &to, None, None::<&IFileOperationProgressSink>),
+                        _ => op.CopyItem(&f, &to, None, None::<&IFileOperationProgressSink>),
+                    }
+                });
+                if let Err(e) = queued {
+                    report.failed.push((st.from().to_string(), e.code()));
+                }
+            }
+            before_perform();
+            let done = op.PerformOperations();
+            report.cancelled = done.is_err() && (op.GetAnyOperationsAborted().is_ok_and(|b| b.as_bool()) || stopped());
+            let _ = op.Unadvise(cookie);
+        }
+        Ok(())
+    };
+    let _ = go();
+    report.cancelled |= stopped();
+    // The engine also reports each item inside a copied folder: only the steps' own sources count.
+    let (mut copies, mut moves) = (Vec::new(), Vec::new());
+    let mut done_from = HashSet::new();
+    let replaces: HashSet<_> = steps.iter().filter(|s| matches!(s, Step::Replace { .. })).map(|s| s.from().to_ascii_lowercase()).collect();
+    let requested: HashSet<_> = run.iter().map(|s| s.from().to_ascii_lowercase()).collect();
+    for (from, to, moved) in made.take() {
+        if !requested.contains(&from.to_ascii_lowercase()) {
+            continue;
+        }
+        match to {
+            Ok(to) if moved => moves.push((from, to)),
+            Ok(to) => {
+                let from = from.to_ascii_lowercase();
+                report.replaced += usize::from(replaces.contains(&from));
+                report.copied += usize::from(!replaces.contains(&from));
+                // A file replaced in place is not Undo's: it could only delete the newer file, never bring the old
+                // one back.
+                if !in_place.contains(&from) {
+                    copies.push(to);
+                }
+                done_from.insert(from);
+            }
+            Err(hr) => report.failed.push((from, hr)),
+        }
+    }
+    // An old file whose replacement was not copied (stopped, skipped, failed) comes back now: a sync never leaves a
+    // name without the file it had.
+    let mut kept = Vec::new();
+    let mut orphans = Vec::new();
+    for (orig, bin) in recycled {
+        let replaced = steps.iter().any(|s| matches!(s, Step::Replace { from, old, .. } if old.eq_ignore_ascii_case(&orig) && done_from.contains(&from.to_ascii_lowercase())));
+        if replaced { kept.push((orig, bin)) } else { orphans.push((orig, bin)) }
+    }
+    let back = restore(hwnd, &orphans);
+    // One that could not be put back stays in the entry, so Ctrl+Z can still try.
+    kept.extend(orphans.into_iter().filter(|(o, _)| !back.iter().any(|b| b.eq_ignore_ascii_case(o))));
+    report.moved = moves.len();
+    report.copies = copied.take();
+    let seen: HashSet<_> = report.copies.iter().map(|c| c.0.to_ascii_lowercase()).collect();
+    // A copy the engine never reported (cancelled before it, or gone): not verified, never left out (as a Paste).
+    for s in &run {
+        if let Step::Copy { from, .. } = s
+            && !seen.contains(&from.to_ascii_lowercase())
+        {
+            report.copies.push((from.clone(), None, E_ABORT));
+        }
+    }
+    let ops = [Op::Recycled(kept), Op::created(copies), Op::moved(moves)].into_iter().filter(Op::recordable).collect();
+    (ops, report)
 }
 
 /// The new file name of each of `items` (path, is a folder), in order, for a rename of all of them to `stem`:
@@ -601,6 +930,30 @@ pub fn rename_batch(hwnd: HWND, items: &[(String, String)], quiet: bool) -> Rena
             }
         }
     }
+    r
+}
+
+/// `rename_batch` for renames that may swap or chain names (`rename::steps`): the items whose new name another of them
+/// holds go through a temporary name first, in a second IFileOperation. Every rename as it ran is in `ops`, one undo
+/// entry that unwinds in the same steps; `done` has each item's (path, where it is now). When the first step stops
+/// short, the second does not run: what moved stays under its temporary name until Ctrl+Z.
+pub fn rename_steps(hwnd: HWND, items: &[(String, String)], quiet: bool) -> Renamed {
+    let (first, then) = crate::rename::steps(items, |p| Path::new(p).exists());
+    let mut r = rename_batch(hwnd, &first, quiet);
+    if then.is_empty() || r.why.is_some() || r.done.len() < first.len() {
+        return r;
+    }
+    // From where the first step put each one (the shell may have numbered a name taken meanwhile).
+    let second: Vec<(String, String)> =
+        then.into_iter().filter_map(|(p, n)| r.done.iter().find(|(f, _)| f.eq_ignore_ascii_case(&p)).map(|(_, at)| (at.clone(), n))).collect();
+    let r2 = rename_batch(hwnd, &second, quiet);
+    for (_, at) in &mut r.done {
+        if let Some((_, to)) = r2.done.iter().find(|(f, _)| f.eq_ignore_ascii_case(at)) {
+            *at = to.clone();
+        }
+    }
+    r.ops.extend(r2.ops);
+    r.why = r2.why;
     r
 }
 
@@ -848,6 +1201,8 @@ fn reverse_op(hwnd: HWND, op: Op, quiet: bool) -> (Vec<Op>, Vec<Op>) {
     let is = |p: &str, id: Id| id_of(p) == Some(id);
     let (out, left) = match op {
         op @ Op::Rename { .. } => return renames_back(hwnd, vec![op], quiet),
+        // Put back by the window before it gets here; nothing on disk to reverse.
+        Op::Tags(_) => return (Vec::new(), Vec::new()),
         Op::Created(made) => {
             let live: Vec<(String, Id)> = made.into_iter().filter(|(p, id)| is(p, *id)).collect();
             let paths: Vec<String> = live.iter().map(|(p, _)| p.clone()).collect();
@@ -1219,6 +1574,31 @@ mod tests {
     }
 
     #[test]
+    fn copy_into_reports_where_each_file_landed() {
+        let _l = SHELL.lock();
+        let _c = ComInit::sta();
+        let fx = fixture("copy-into");
+        for d in ["src\\sub", "dst"] {
+            std::fs::create_dir_all(fx.0.join(d)).unwrap();
+        }
+        for (n, t) in [("src\\x.txt", "x"), ("src\\sub\\a.txt", "a")] {
+            std::fs::write(fx.0.join(n), t).unwrap();
+        }
+        let (x, sub, src, dst) = (p(&fx.0, "src\\x.txt"), p(&fx.0, "src\\sub"), p(&fx.0, "src"), p(&fx.0, "dst"));
+        // A folder's files are reported one by one, each under its real path.
+        let got = copy_into(HWND::default(), &[x.clone(), sub.clone()], &dst, true);
+        let want = [(x.clone(), p(&fx.0, "dst\\x.txt")), (sub.clone(), p(&fx.0, "dst\\sub")), (p(&fx.0, "src\\sub\\a.txt"), p(&fx.0, "dst\\sub\\a.txt"))];
+        assert_eq!(got.iter().map(|(f, t, hr)| (f.clone(), t.clone().unwrap_or_default(), hr.is_ok())).collect::<Vec<_>>(), want.map(|(f, t)| (f, t, true)));
+        // Into its own folder: a copy under another name (the shell's localized "x - Copy.txt"), reported as such.
+        let same = copy_into(HWND::default(), std::slice::from_ref(&x), &src, true);
+        let [(from, Some(to), hr)] = &same[..] else { panic!("{same:?}") };
+        assert!(from == &x && to != &x && hr.is_ok() && Path::new(to).parent() == Path::new(&x).parent(), "{same:?}");
+        assert_eq!(std::fs::read_to_string(to).unwrap(), "x");
+        // Nothing to copy: nothing reported.
+        assert!(copy_into(HWND::default(), &[p(&fx.0, "gone.txt")], &dst, true).is_empty());
+    }
+
+    #[test]
     fn rename_reverses_and_returns_its_inverse() {
         let _l = SHELL.lock();
         let _c = ComInit::sta();
@@ -1488,6 +1868,64 @@ mod tests {
     }
 
     #[test]
+    fn rename_steps_swaps_cycles_and_chains_and_one_undo_puts_all_back() {
+        let _l = SHELL.lock();
+        let _c = ComInit::sta();
+        let (_fx, d) = long_fixture("steps");
+        for n in ["a.txt", "b.txt", "c.txt", "x.txt", "y.txt", "m.txt", "n.txt"] {
+            std::fs::write(d.join(n), n).unwrap();
+        }
+        let base = tree(&d);
+        // A cycle of three, a swap, a chain to a free name, a change of case only.
+        let plan: Vec<(String, String)> = [("a.txt", "b.txt"), ("b.txt", "c.txt"), ("c.txt", "a.txt"), ("x.txt", "y.txt"), ("y.txt", "x.txt"), ("m.txt", "n.txt"), ("n.txt", "Z.txt")]
+            .iter()
+            .map(|(f, t)| (p(&d, f), s(t)))
+            .collect();
+        let r = rename_steps(HWND::default(), &plan, true);
+        let renamed = tree(&d);
+        assert_eq!(renamed, ["Z.txt=n.txt", "a.txt=c.txt", "b.txt=a.txt", "c.txt=b.txt", "n.txt=m.txt", "x.txt=y.txt", "y.txt=x.txt"], "{r:?}");
+        assert!(r.why.is_none() && r.done.len() == 7, "{r:?}");
+        // Each row names where its item is now, under its own new name.
+        for ((from, name), (f, at)) in plan.iter().zip(&r.done) {
+            assert!(from.eq_ignore_ascii_case(f) && at.ends_with(&format!("\\{name}")), "{f} -> {at}");
+        }
+        let mut log = Log::default();
+        log.record_all(r.ops);
+        let undo = ctrl_z(&mut log, false);
+        assert_eq!(tree(&d), base, "one undo: {undo:?}");
+        assert!(undo.left.is_empty(), "{undo:?}");
+        let redo = ctrl_z(&mut log, true);
+        assert_eq!(tree(&d), renamed, "redo: {redo:?}");
+        let again = ctrl_z(&mut log, false);
+        assert_eq!(tree(&d), base, "undo again: {again:?}");
+        // No temporary name is left behind.
+        assert!(std::fs::read_dir(&d).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with("~rexplorer")));
+    }
+
+    #[test]
+    fn rename_steps_stopped_halfway_leaves_temporary_names_that_one_undo_puts_back() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _l = SHELL.lock();
+        let _c = ComInit::sta();
+        let (_fx, d) = long_fixture("stepsfail");
+        for n in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(d.join(n), n).unwrap();
+        }
+        let base = tree(&d);
+        // A cycle whose last file is held open without sharing: the shell cannot rename it.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(d.join("c.txt")).unwrap();
+        let plan: Vec<(String, String)> = [("a.txt", "b.txt"), ("b.txt", "c.txt"), ("c.txt", "a.txt")].iter().map(|(f, t)| (p(&d, f), s(t))).collect();
+        let r = rename_steps(HWND::default(), &plan, true);
+        drop(held);
+        assert!(r.done.len() < 3, "{r:?}");
+        assert!(r.done.iter().all(|(_, at)| at.contains(crate::rename::TEMP_PREFIX)), "the second step did not run: {r:?}");
+        let mut log = Log::default();
+        log.record_all(r.ops);
+        let undo = ctrl_z(&mut log, false);
+        assert_eq!(tree(&d), base, "{undo:?}");
+    }
+
+    #[test]
     fn rename_batch_says_why_a_name_is_too_long_and_renames_in_a_deep_folder() {
         use windows::Win32::Foundation::E_FAIL;
         let _l = SHELL.lock();
@@ -1621,6 +2059,212 @@ mod tests {
         let plan = plan_transfer(std::slice::from_ref(&e), &dst);
         std::fs::create_dir_all(fx.0.join("dst\\empty")).unwrap();
         assert_eq!(landed_now(&plan[0], &[]), None);
+    }
+
+    #[test]
+    fn run_sync_copy_then_undo_removes_copies() {
+        let _l = SHELL.lock();
+        let _c = ComInit::sta();
+        let fx = fixture("sync");
+        std::fs::create_dir_all(fx.0.join("src\\sub")).unwrap();
+        std::fs::create_dir_all(fx.0.join("dst")).unwrap();
+        for n in ["src\\a.txt", "src\\b.txt", "src\\sub\\inner.txt"] {
+            std::fs::write(fx.0.join(n), n).unwrap();
+        }
+        let dst = p(&fx.0, "dst");
+        let steps: Vec<Step> = ["a.txt", "b.txt", "sub"].iter().map(|n| Step::Copy { from: p(&fx.0, &format!("src\\{n}")), into: dst.clone() }).collect();
+        let (ops, mut report) = run_sync_with(HWND::default(), &steps, None, true, &|| {});
+        // Verify copies gets each step's copy as `copy_into` reports it (and the folder's files, which it reads too).
+        let copies = std::mem::take(&mut report.copies);
+        for n in ["a.txt", "b.txt", "sub"] {
+            let (from, to) = (p(&fx.0, &format!("src\\{n}")), p(&fx.0, &format!("dst\\{n}")));
+            assert!(copies.iter().any(|c| c.0.eq_ignore_ascii_case(&from) && c.1.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(&to))), "{n}: {copies:?}");
+        }
+        assert_eq!(report, SyncReport { copied: 3, ..Default::default() });
+        // One Created holding every copy, and only the steps' own items (not the file inside the copied folder).
+        let [Op::Created(v)] = &ops[..] else { panic!("{ops:?}") };
+        let mut made: Vec<&str> = v.iter().map(|(p, _)| p.as_str()).collect();
+        made.sort();
+        let want = [p(&fx.0, "dst\\a.txt"), p(&fx.0, "dst\\b.txt"), p(&fx.0, "dst\\sub")];
+        assert_eq!(made, want.iter().map(String::as_str).collect::<Vec<_>>());
+        let r = reverse_with(HWND::default(), ops, true);
+        let _bin = out_of_bin(&r);
+        if r.is_empty() && Path::new(&want[0]).exists() {
+            println!("skipped: no Recycle Bin");
+            return;
+        }
+        assert!(want.iter().all(|w| !Path::new(w).exists()), "{r:?}");
+        assert!(fx.0.join("src\\a.txt").exists() && fx.0.join("src\\sub\\inner.txt").exists());
+    }
+
+    static TRIP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// The number of items a sync's sink lets through before it stops the run itself (0: never).
+    pub(super) fn trip_after() -> usize {
+        TRIP.load(Ordering::Relaxed)
+    }
+
+    thread_local! {
+        /// Makes `bin_takes` answer as on a drive without a Recycle Bin.
+        static NO_BIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(super) fn no_bin() -> bool {
+        NO_BIN.get()
+    }
+
+    /// On a drive without a Recycle Bin the newer file replaces the old one in place, and Undo, which could only
+    /// delete it, does not own it.
+    #[test]
+    fn run_sync_replaces_in_place_where_the_bin_cannot_take_the_old_file() {
+        let _l = SHELL.lock();
+        let _c = ComInit::sta();
+        let fx = fixture("syncinplace");
+        let (src, dst) = replace_fixture(&fx);
+        let steps = [
+            Step::Replace { from: format!("{src}\\new.txt"), old: format!("{dst}\\new.txt"), into: dst.clone() },
+            Step::Copy { from: format!("{src}\\plain.txt"), into: dst.clone() },
+        ];
+        NO_BIN.set(true);
+        let (ops, report) = run_sync_with(HWND::default(), &steps, None, true, &|| {});
+        NO_BIN.set(false);
+        let _bin = out_of_bin(&ops);
+        assert_eq!((report.copied, report.replaced, report.failed.len()), (1, 1, 0), "{report:?}");
+        assert_eq!(read(&fx, "dst\\new.txt").as_deref(), Some("new"));
+        let [Op::Created(c)] = &ops[..] else { panic!("{ops:?}") };
+        assert_eq!(c.len(), 1, "only the plain copy is Undo's: {c:?}");
+    }
+
+    /// A Replace fixture: `src\new.txt` ("new", now) replaces `dst\new.txt` ("old", an hour older); `dst\keep.txt`
+    /// is only in dst and `src\plain.txt` only in src. Returns (src, dst).
+    fn replace_fixture(fx: &Fixture) -> (String, String) {
+        std::fs::create_dir_all(fx.0.join("src")).unwrap();
+        std::fs::create_dir_all(fx.0.join("dst")).unwrap();
+        for (n, t) in [("src\\new.txt", "new"), ("src\\plain.txt", "plain"), ("dst\\new.txt", "old"), ("dst\\keep.txt", "keep")] {
+            std::fs::write(fx.0.join(n), t).unwrap();
+        }
+        let f = std::fs::File::options().write(true).open(fx.0.join("dst\\new.txt")).unwrap();
+        f.set_modified(SystemTime::now() - std::time::Duration::from_secs(3600)).unwrap();
+        (p(&fx.0, "src"), p(&fx.0, "dst"))
+    }
+
+    fn read(fx: &Fixture, n: &str) -> Option<String> {
+        std::fs::read_to_string(fx.0.join(n)).ok()
+    }
+
+    #[test]
+    fn run_sync_undo_restores_replaced_file() {
+        let _l = SHELL.lock();
+        let _c = ComInit::sta();
+        let fx = fixture("syncreplace");
+        let (src, dst) = replace_fixture(&fx);
+        let steps = [
+            Step::Replace { from: format!("{src}\\new.txt"), old: format!("{dst}\\new.txt"), into: dst.clone() },
+            Step::Copy { from: format!("{src}\\plain.txt"), into: dst.clone() },
+        ];
+        let (ops, report) = run_sync_with(HWND::default(), &steps, None, true, &|| {});
+        let _old = out_of_bin(&ops);
+        if !ops.iter().any(|o| matches!(o, Op::Recycled(_))) {
+            println!("skipped: no Recycle Bin ({report:?})");
+            return;
+        }
+        assert_eq!((report.copied, report.replaced, report.failed.len(), report.cancelled), (1, 1, 0, false), "{report:?}");
+        assert_eq!((read(&fx, "dst\\new.txt").as_deref(), read(&fx, "dst\\plain.txt").as_deref()), (Some("new"), Some("plain")));
+        // Recorded in the order it ran: the old file to the bin, then the copies; an undo walks it newest first.
+        let [Op::Recycled(r), Op::Created(c)] = &ops[..] else { panic!("{ops:?}") };
+        assert_eq!((r.len(), c.len()), (1, 2));
+        let undone = reverse_with(HWND::default(), ops, true);
+        let _copies = out_of_bin(&undone);
+        assert_eq!(read(&fx, "dst\\new.txt").as_deref(), Some("old"), "the replaced file's own bytes are back: {undone:?}");
+        assert!(read(&fx, "dst\\plain.txt").is_none(), "the copy went: {undone:?}");
+        assert_eq!((read(&fx, "dst\\keep.txt").as_deref(), read(&fx, "src\\new.txt").as_deref(), read(&fx, "src\\plain.txt").as_deref()), (Some("keep"), Some("new"), Some("plain")));
+    }
+
+    #[test]
+    fn run_sync_stop_keeps_partial_undo() {
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let _l = SHELL.lock();
+        let _c = ComInit::sta();
+        let fx = fixture("syncstop");
+        let (src, dst) = replace_fixture(&fx);
+        std::fs::write(fx.0.join("src\\first.txt"), "first").unwrap();
+        // Copies run in the order queued: first.txt, then plain.txt and the replacement, which the stop refuses.
+        let steps = [
+            Step::Copy { from: format!("{src}\\first.txt"), into: dst.clone() },
+            Step::Copy { from: format!("{src}\\plain.txt"), into: dst.clone() },
+            Step::Replace { from: format!("{src}\\new.txt"), old: format!("{dst}\\new.txt"), into: dst.clone() },
+        ];
+        STOP.store(false, Ordering::Relaxed);
+        TRIP.store(1, Ordering::Relaxed);
+        let (ops, report) = run_sync_with(HWND::default(), &steps, Some(&STOP), true, &|| {});
+        TRIP.store(0, Ordering::Relaxed);
+        let _old = out_of_bin(&ops);
+        assert!(report.cancelled, "{report:?}");
+        assert_eq!((read(&fx, "dst\\first.txt").as_deref(), read(&fx, "dst\\plain.txt")), (Some("first"), None), "{report:?}");
+        // The old file whose replacement never came is back under its name, so nothing of dst is missing.
+        assert_eq!(read(&fx, "dst\\new.txt").as_deref(), Some("old"), "{ops:?} {report:?}");
+        // What ran is the entry: the one copy.
+        let [Op::Created(c)] = &ops[..] else { panic!("{ops:?}") };
+        assert_eq!(c.len(), 1);
+        let undone = reverse_with(HWND::default(), ops, true);
+        let _copies = out_of_bin(&undone);
+        if undone.is_empty() {
+            println!("skipped: no Recycle Bin");
+            return;
+        }
+        let mut left: Vec<String> = std::fs::read_dir(fx.0.join("dst")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["keep.txt", "new.txt"], "back to before");
+        assert_eq!(read(&fx, "dst\\new.txt").as_deref(), Some("old"));
+    }
+
+    // A stopped sync and its undo with a stop set before it ran: nothing is touched.
+    #[test]
+    fn run_sync_stopped_before_it_starts_touches_nothing() {
+        static STOP: AtomicBool = AtomicBool::new(true);
+        let _l = SHELL.lock();
+        let _c = ComInit::sta();
+        let fx = fixture("syncstopfirst");
+        let (src, dst) = replace_fixture(&fx);
+        let steps = [Step::Replace { from: format!("{src}\\new.txt"), old: format!("{dst}\\new.txt"), into: dst.clone() }];
+        let (ops, report) = run_sync_with(HWND::default(), &steps, Some(&STOP), true, &|| {});
+        assert!(ops.is_empty() && report.cancelled && report.replaced == 0, "{ops:?} {report:?}");
+        assert_eq!(read(&fx, "dst\\new.txt").as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn run_sync_reports_a_copy_never_made_for_verify_copies() {
+        let _l = SHELL.lock();
+        let _c = ComInit::sta();
+        let fx = fixture("syncgone");
+        std::fs::create_dir_all(fx.0.join("dst")).unwrap();
+        let gone = p(&fx.0, "gone.txt");
+        let (_, report) = run_sync_with(HWND::default(), &[Step::Copy { from: gone.clone(), into: p(&fx.0, "dst") }], None, true, &|| {});
+        assert_eq!(report.copies, [(gone, None, E_ABORT)], "{report:?}");
+    }
+
+    #[test]
+    fn run_sync_move_then_undo_moves_back() {
+        let _l = SHELL.lock();
+        let _c = ComInit::sta();
+        let fx = fixture("syncmove");
+        std::fs::create_dir_all(fx.0.join("src\\sub")).unwrap();
+        std::fs::create_dir_all(fx.0.join("dst")).unwrap();
+        std::fs::write(fx.0.join("src\\a.txt"), "a").unwrap();
+        std::fs::write(fx.0.join("src\\sub\\inner.txt"), "i").unwrap();
+        let dst = p(&fx.0, "dst");
+        let steps: Vec<Step> = ["a.txt", "sub"].iter().map(|n| Step::Move { from: p(&fx.0, &format!("src\\{n}")), into: dst.clone() }).collect();
+        let (ops, report) = run_sync_with(HWND::default(), &steps, None, true, &|| {});
+        assert_eq!(report, SyncReport { moved: 2, ..Default::default() });
+        // One Moved holding both, and nothing for the file inside the moved folder.
+        let [Op::Moved(v)] = &ops[..] else { panic!("{ops:?}") };
+        let mut to: Vec<&str> = v.iter().map(|(_, t, _)| t.as_str()).collect();
+        to.sort();
+        assert_eq!(to, [p(&fx.0, "dst\\a.txt"), p(&fx.0, "dst\\sub")]);
+        assert!(!fx.0.join("src\\a.txt").exists() && fx.0.join("dst\\sub\\inner.txt").exists());
+        let r = reverse_with(HWND::default(), ops, true);
+        assert!(fx.0.join("src\\a.txt").exists() && fx.0.join("src\\sub\\inner.txt").exists(), "{r:?}");
+        assert!(!fx.0.join("dst\\a.txt").exists() && !fx.0.join("dst\\sub").exists());
     }
 
     #[test]
@@ -1846,5 +2490,105 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         assert!(Path::new(&here).exists());
+    }
+
+    /// Where the Recycle Bin cannot take the old file (here a path past MAX_PATH; the same on a drive without a bin)
+    /// a Replace never deletes it first: a copy that then fails leaves the old file under its name.
+    #[test]
+    fn a_replace_whose_copy_fails_never_leaves_the_name_empty() {
+        let _l = SHELL.lock();
+        let _c = ComInit::sta();
+        let (_fx, d) = long_fixture("review-s1");
+        let mut dst = d.join("dst");
+        while dst.to_string_lossy().encode_utf16().count() < 270 {
+            dst = dst.join("d".repeat(40));
+        }
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        let (from, old) = (p(&d, "src\\new.txt"), p(&dst, "new.txt"));
+        std::fs::write(&from, "new").unwrap();
+        std::fs::write(&old, "old").unwrap();
+        std::fs::File::options().write(true).open(&old).unwrap().set_modified(SystemTime::now() - std::time::Duration::from_secs(3600)).unwrap();
+        let steps = [Step::Replace { from: from.clone(), old: old.clone(), into: dst.to_string_lossy().into_owned() }];
+        // The source goes away after the old file went and before the copy (a share gone, a stick pulled).
+        let (ops, report) = run_sync_with(HWND::default(), &steps, None, true, &|| std::fs::remove_file(&from).unwrap());
+        let _bin = out_of_bin(&ops);
+        println!("{ops:?} {report:?}");
+        assert!(Path::new(&old).exists(), "the destination lost its file and got none: {ops:?} {report:?}");
+    }
+
+    /// The bin's settings decide with the drive: turned off, or smaller than the file, it takes nothing.
+    #[test]
+    fn the_bin_takes_a_file_only_where_it_is_on_and_large_enough() {
+        assert!(bin_holds(None, None, u64::MAX), "no settings yet: the defaults");
+        assert!(bin_holds(Some(0), Some(100), 100 << 20));
+        assert!(!bin_holds(Some(0), Some(100), (100 << 20) + 1), "larger than the bin");
+        assert!(!bin_holds(Some(1), Some(100), 1), "turned off for the drive");
+        // This machine's own temp folder: a fixed drive whose bin is on (the sync tests rely on it).
+        let fx = fixture("bintakes");
+        let (_, dst) = replace_fixture(&fx);
+        assert!(bin_takes(&format!("{dst}\\new.txt")));
+        assert!(!bin_takes(r"\\server\share\a.txt") && !bin_takes(r"\\?\C:\a.txt"));
+        assert!(!bin_takes("Q:\\nowhere\\a.txt") || std::path::Path::new("Q:\\").exists(), "a drive that is not there");
+        // The sync dialog asks for every file to replace, on the window's thread.
+        let at = std::time::Instant::now();
+        for _ in 0..10_000 {
+            assert!(bin_takes(&format!("{dst}\\new.txt")));
+        }
+        println!("bin_takes: {:?} for 10,000 files of one folder", at.elapsed());
+        assert!(at.elapsed().as_secs() < 5, "{:?}", at.elapsed());
+    }
+
+    /// Review of the fixes, S1: the compare pairs names by the file system's fold (any script), `run_sync_with`
+    /// finds its in-place file again by ASCII case only. A pair whose names differ in the case of a letter outside
+    /// ASCII must still be left out of what Undo owns, and counted as replaced.
+    #[test]
+    fn an_in_place_replace_is_not_undos_when_the_names_differ_in_non_ascii_case() {
+        let _l = SHELL.lock();
+        let _c = ComInit::sta();
+        let fx = fixture("review2-case");
+        std::fs::create_dir_all(fx.0.join("src")).unwrap();
+        std::fs::create_dir_all(fx.0.join("dst")).unwrap();
+        let (src, dst) = (p(&fx.0, "src"), p(&fx.0, "dst"));
+        let (from, old) = (format!("{src}\\\u{c9}t\u{e9}.txt"), format!("{dst}\\\u{e9}t\u{e9}.txt"));
+        std::fs::write(&from, "new").unwrap();
+        std::fs::write(&old, "old").unwrap();
+        std::fs::File::options().write(true).open(&old).unwrap().set_modified(SystemTime::now() - std::time::Duration::from_secs(3600)).unwrap();
+        let steps = [Step::Replace { from: from.clone(), old: old.clone(), into: dst.clone() }];
+        NO_BIN.set(true);
+        let (ops, report) = run_sync_with(HWND::default(), &steps, None, true, &|| {});
+        NO_BIN.set(false);
+        let _bin = out_of_bin(&ops);
+        println!("{ops:?} {report:?}");
+        assert_eq!(std::fs::read_to_string(&old).ok().as_deref(), Some("new"), "replaced in place: {report:?}");
+        assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 1, "one file under one name");
+        assert!(ops.is_empty(), "Undo owns the newer file, which it could only delete: {ops:?}");
+        assert_eq!((report.copied, report.replaced), (0, 1), "{report:?}");
+    }
+
+    /// Review of the fixes, S1: the same for the other in-place case, an old file whose path is past MAX_PATH, when
+    /// the copy succeeds: Undo must not own the newer file.
+    #[test]
+    fn an_in_place_replace_past_max_path_is_not_undos() {
+        let _l = SHELL.lock();
+        let _c = ComInit::sta();
+        let (_fx, d) = long_fixture("review2-long");
+        let mut dst = d.join("dst");
+        while dst.to_string_lossy().encode_utf16().count() < 270 {
+            dst = dst.join("d".repeat(40));
+        }
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        let (from, old) = (p(&d, "src\\new.txt"), p(&dst, "new.txt"));
+        std::fs::write(&from, "new").unwrap();
+        std::fs::write(&old, "old").unwrap();
+        std::fs::File::options().write(true).open(&old).unwrap().set_modified(SystemTime::now() - std::time::Duration::from_secs(3600)).unwrap();
+        let steps = [Step::Replace { from: from.clone(), old: old.clone(), into: dst.to_string_lossy().into_owned() }];
+        let (ops, report) = run_sync_with(HWND::default(), &steps, None, true, &|| {});
+        let _bin = out_of_bin(&ops);
+        println!("{ops:?} {report:?}");
+        assert_eq!(std::fs::read_to_string(&old).ok().as_deref(), Some("new"), "replaced in place: {report:?}");
+        assert!(ops.is_empty(), "Undo owns the newer file, which it could only delete: {ops:?}");
+        assert_eq!((report.copied, report.replaced), (0, 1), "{report:?}");
     }
 }

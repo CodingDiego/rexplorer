@@ -17,6 +17,7 @@ gaps": https://github.com/CodingDiego/rexplorer/releases
 - [Settings](#settings)
 - [Themes and icon themes](#themes-and-icon-themes)
 - [Languages](#languages)
+- [SFTP servers](#sftp-servers)
 - [Command line](#command-line)
 - [Troubleshooting](#troubleshooting)
 
@@ -254,6 +255,7 @@ These are the defaults, taken from the key table in the app. Where you rebind a 
 | Ctrl+L, Alt+D | Edit the address |
 | F4 | Edit the address, with your recent places listed under it (newest first). Pick one to go there |
 | Esc in the address | Close the suggestion list first. A second Esc leaves the address |
+| Up, Down, Page Up, Page Down with suggestions shown | Move through the suggestions under the address or the search box. Enter takes the highlighted one, Tab puts it in the box and stays there |
 | Right-click Back or Forward, or hold it about half a second | History menu |
 | Alt or F10 alone | Move to the command bar (as in Windows 11 Explorer, there is no menu bar). Press again to come back |
 | Ctrl+F, Ctrl+E, F3 | Search box (Enter searches, Esc stops) |
@@ -263,7 +265,7 @@ These are the defaults, taken from the key table in the app. Where you rebind a 
 | Left, Right, Home, End, then Enter, Space or Down (in a toolbar) | Move between buttons, then press one or open its menu (Down on Back or Forward opens the history). Esc returns to the files |
 | Down past the last tiles on Home, then Left, Right, Space or Enter | Reach and pick the Recent, Favorites and Shared pills |
 | Ctrl+Shift+E | Open this folder in Windows Explorer |
-| Esc | Stop a search, or cancel a cut |
+| Esc | Stop loading a folder, from the files, the sidebar, the breadcrumb, the tabs, the navigation buttons or either box (or press Stop, in Refresh's place while one loads); stop a search, or cancel a cut |
 
 Long folder names in the address bar: each parent folder's name is cut at about 160 pixels (more at a larger
 display scale or text size) and ends with "...". The current folder gets the rest of the space. It is cut only when
@@ -293,6 +295,7 @@ that does not answer (asleep or slow), stays as it is.
 | Ctrl+Enter, Ctrl+double-click, middle-click on a folder | Open in a background tab |
 | Ctrl+N | New window |
 | Drag a tab | Reorder it. Drop it on another rexplorer window to move it there, anywhere else to open it in a new window |
+| All tabs (the chevron before +, shown when the tabs do not fit) | A menu of every tab, the current one checked: pick one to switch to it. The tab strip always keeps the current tab, its close button and + in view |
 | F11 | Full screen |
 
 ### Files
@@ -301,16 +304,66 @@ that does not answer (asleep or slow), stays as it is.
 |---|---|
 | F2, Delete, Shift+Delete, Ctrl+C, Ctrl+X, Ctrl+V, Ctrl+A, Alt+Enter | The usual verbs on the selection (Alt+Enter is Properties) |
 | F2, or click the name of a selected item again | Rename (the name is selected without its extension). Tab and Shift+Tab rename the next or previous item. With several items selected, every one gets the name you type followed by (1), (2)... in list order, each keeping its own extension (a folder has none); a name that is taken is skipped, and one Ctrl+Z undoes them all |
+| Shift+F2, or More > Rename several... | With two or more items selected: build their new names from a pattern, see every old name beside its new one, then Rename. See [Rename several](#rename-several) |
 | Ctrl+Shift+N | New folder, then rename it |
 | Right-click the background, New | The shell's New submenu. A new text document or folder opens its rename. A new shortcut is only selected, because the shortcut wizard asks for its name |
 | Ctrl+Shift+Enter | Run the selected program as administrator |
 | Ctrl+Z, Ctrl+Y | Undo, redo: rename, new items, delete, paste (also "Keep both" copies) and drops. Undo only touches a file it can prove it made or moved. Otherwise it beeps. A file overwritten by Replace cannot be brought back |
 | Ctrl+I | Invert the selection |
 | Ctrl+Shift+C | Copy the selected paths as text |
+| Ctrl+Shift+T, or right-click, More, Ctrl+P "Tags" | **Tags and note...** on the selection. See [Tags and notes](#tags-and-notes) |
+| Right-click a file, More, or Ctrl+P "SHA-256" | **Copy SHA-256**: the selected files' SHA-256 digests on the clipboard; one file gives its 64 hex digits alone, several give one line each, `digest  name`, as `sha256sum` writes them. Folders are left out |
 | Ctrl+` | Terminal in this folder |
 | Right-click, Shift+F10, Menu key | The full shell context menu (Shift adds extended verbs) |
 | Hold a drag near the top or bottom edge | The list, the Home page and the sidebar scroll: after a short wait one row at a time, twice as fast at the very edge. A list with a horizontal scroll bar does the same at its left and right edges |
 | Drag over a folder | The folder that would take the drop is marked: a folder row of the list as if selected, a sidebar row, a breadcrumb or a Home tile as under the pointer |
+
+### Rename several
+
+Select two or more files or folders and press Shift+F2 (or More > Rename several..., the right-click menu, or the
+palette, Ctrl+P). The dialog builds each new name in this order:
+
+1. **New name**, a pattern. `{name}` is the old name without its extension, `{ext}` the extension, `{n}` a counter,
+   `{date}` the item's modified date (`2026-12-21`), `{parent}` its folder's name. The counter starts at **Number
+   from**, adds **Step** for each item in list order and has at least **Digits** digits (`{n}` with 3 digits gives
+   `001`). The extension stays as it was unless the pattern uses `{ext}`.
+2. **Find** and **Replace with**, on that name (not on the kept extension). Tick **Match case** to tell `a` from
+   `A`. Tick **Regular expression** to find a pattern; the replacement can use its groups, `$1` or `${1}`. Without
+   Match case, a regular expression ignores case only for the letters A to Z.
+3. **Change case**: keep it, lowercase, UPPERCASE or Title Case.
+
+The list shows every old name beside its new one as you type; a row whose name stays the same is grey and is not
+renamed. A row that cannot be renamed says why: two items would get the same name, the folder already holds that
+name, a character Windows does not allow, a reserved name such as CON or NUL, a dot or space at the end, no name, a
+name or path that is too long, or a regular expression that does not work. With very many items and a heavy Find,
+the list may say the names take too long to work out: simplify it or select fewer items. Rename stays off until every row is
+fine. Names may be swapped or moved along (a to b and b to c). One Ctrl+Z puts every name back.
+
+### Tags and notes
+
+rexplorer can put **tags** (short labels such as `work` or `to print`) and a **note** (free text) on files and folders
+of your disks and shares. Select one or more items and press Ctrl+Shift+T, or right-click and choose **Tags and
+note...** (also in More and the palette). Type the tags separated by commas; the line under the field lists the tags
+you already use. With one item selected the dialog also has its note, where Enter starts a new line; Save keeps both.
+With several items selected the field starts with the tags they all have: a tag you add there goes on each of them, a
+tag you take out comes off each, and their other tags and their notes stay as they are. **Remove tags and note** (the
+right-click menu and More, when the selection has some) takes both off. Ctrl+Z undoes either.
+
+A tag is 1 to 32 characters, without a comma or a line break, and the same in any case; an item has at most 16. A
+note has at most 2,000 characters. Details shows them in two columns, **Tags** and **Note** (the note's first line),
+off until you pick them in the column menu or Choose Details, in folders of your disks; like SHA-256 they cannot be
+sorted or grouped by. Members of an archive and the drives in This PC cannot be tagged. `tag:` in the search box finds tagged items (see [Search](#search)).
+
+Nothing is written into the files: rexplorer keeps it all in `tags.txt` in its settings folder (next to
+`folders.txt`), for at most 20,000 items (past that, the ones changed longest ago go). Every rexplorer window reads
+and writes the same file, so tags set in two windows are both kept. When rexplorer renames an item (F2, Rename
+several, moves to the other pane, and the renames and moves Undo makes), its tags and note follow, also for everything inside a renamed
+folder. An item renamed or moved within its drive by another program while its folder is open in a tab follows too
+when Windows reports it as a rename, which it usually but not always does. A copy does not take the tags along. A deleted item keeps its entry, so Undo of the
+delete brings the tags back. **An item renamed or moved while no rexplorer window shows its folder (by Explorer, a
+script, another program), or moved to another drive outside rexplorer, loses its tags and note**: they stay under the old
+name. A `tags.txt` written by a newer rexplorer is left alone, and tags and notes are read only until that version is
+used again.
 
 ### Search
 
@@ -325,6 +378,7 @@ Type in the search box and press Enter. Words must all be in the name, in any ca
 | `name:report*` | Only the name (`filename:`, `nombre:`) |
 | `content:budget`, `content:"terms of"` | Files whose text holds it (`contents:`, `contenido:`) |
 | `kind:`, `date:`, `size:`, `ext:` | Filters (`tipo:`, `fecha:`, `tamaño:` in Spanish) |
+| `tag:work`, `tag:"two words"`, `tag:wo*`, `tag:` | Items that carry that tag (a whole tag, any case; `*` and `?` as above), or with `tag:` alone any tag (`etiqueta:`). See [Tags and notes](#tags-and-notes) |
 
 In a folder the Windows Search index covers, plain words match file contents too (the index reads Office files, PDFs
 and text), and `content:` always does. Outside the index, `content:` reads the files themselves: text files only
@@ -335,8 +389,8 @@ in More > Folder options... > Search; it can take several minutes.
 
 A search is kept when you press Enter in the box, or open or select one of its results; one that only ran because you
 paused while typing is not. The last 20 are offered in the drop-down under the box as you type, and Down in the empty
-box opens the list. The list is Windows' own and shows them in alphabetical order, not newest first. Enter on an entry
-searches it at once; Esc closes the list, and a second Esc leaves the box. A row the program selects for you (going
+box opens the list, newest first. Enter on an entry (or a click) searches it at once; Tab puts it in the box and keeps
+the keyboard there; Esc closes the list, and a second Esc leaves the box. A row the program selects for you (going
 back to the tab, a refresh) does not keep the search. Nothing is kept while **Show recently used files** is off, and
 the Clear button in More > Folder options... clears the searches with the recent folders, in every open window.
 
@@ -352,6 +406,22 @@ While search results show, the command bar keeps Sort and View and gains **Searc
 **All subfolders** (the default) for this tab's search, then **Kind**, **Date modified** and **Size**, each with the values
 the filters know. Picking a value writes the filter in the search box in place of an earlier one of the same kind and
 searches at once; picking the checked one removes it. Current folder only adds no text to the box.
+
+**Find duplicates** in More (or type "dup" in the Ctrl+P palette) on a folder of your disks lists the files below it that
+have the same contents, in this tab; Back returns to the folder. Each set of identical files is a group, headed by the
+file size and the number of copies, and the sets that waste the most space come first; inside a set the files are in
+path order. Files are compared by size, then by the first 64 KB, then by the whole file (SHA-256), up to four at a
+time in the background: the window stays usable and the status bar shows each step. Each set shows as soon as its files
+are confirmed identical, the sizes with the fewest files first, and when the search ends the sets take their final
+order. Esc stops it and keeps the sets confirmed so far; F5 runs it again. Files that are hard links to one another count once. Empty files, shortcuts and links, the inside of archives and
+anything behind a junction or mount point are not compared, hidden and protected files follow the same rules as a
+search, and cloud files that are not on this PC are skipped (the status bar says how many) and never downloaded. At most
+5,000 files are listed, those confirmed first; the search then stops and the status bar says so. When the search is done the status bar shows the
+number of sets and files and how much space deleting all but one copy of each would free. **Select all but one in each
+set** in More selects every file but the first by path of each set; nothing is deleted until you press Delete, which
+asks as usual and sends the files to the Recycle Bin. Before deleting, rexplorer checks the sizes and modification
+times of every file in the selected sets, including the copies you keep. If anything changed, press F5 and review
+the new results. Sorting by a column sorts the files inside each set.
 
 A **Compress to** entry (ZIP file, 7z file, TAR file, Additional options) is added to the menu of files and folders on a drive
 when Windows 11 provides it, however many are selected. In the Recycle Bin, **Restore all items** is in the background menu
@@ -375,6 +445,79 @@ it says "Cannot open ... This is not a folder", as anything else that is not a p
 calls a folder opens in rexplorer, whether typed, given on the command line, saved in a tab, a bookmark or the recent
 list, or dropped.
 
+### Dual pane
+
+Two file lists side by side, for copying or comparing between two folders. Each list shows one tab of the one tab
+strip: the tab in the list you are not in has an outline in the strip.
+
+| Keys | Action |
+|---|---|
+| F9, or View > Dual pane | Dual pane on or off. On, the other list shows the next tab, or a new tab on the same folder when there is only one. Off, the list you were in stays |
+| F6, Shift+F6, or a click in a list | Move between the lists. The title, the address bar, the status bar and every command follow the list you are in |
+| Shift+F5, or More > Copy to other pane | Copy the selection into the other list's folder |
+| Shift+F7, or More > Move to other pane | Move the selection into the other list's folder |
+| More > Swap panes | The two lists trade places; each keeps its folder, view, scroll and selection |
+| Ctrl+Z | Undo the last copy or move, as one step |
+
+Copy and move use Windows' own copy engine: it shows its progress for a long copy and asks Replace or Skip when a
+name is taken. The other list must show a folder on a disk or a share; for anything else (Home, This PC, a search, a
+zip folder) the copy is refused with a beep and the status bar says why. An SFTP folder in either list is refused
+the same way: copy between it and the other list with Ctrl+C and Ctrl+V. With both lists on the same folder a copy
+makes "- Copy" items, as a paste does, and a move is refused. One copy or move runs at a time; while it
+runs, Ctrl+Z only beeps. With "Verify copies after Paste" on (Folder options > View), a copy is read back and
+compared with its source as after a Paste; a move is not.
+
+Everything else works on the list you are in: its columns and their widths (remembered for its folder), the SHA-256
+column, Duplicates, Disk usage (shown in that list's place), Rename several, Tags and note, Paste and Esc to stop a
+folder that is slow to open. The other list keeps what it shows; a file's tags and note show the same in both lists.
+
+The divider between the lists can be dragged with the mouse. From the keyboard, Alt+F9 (View > Widen this pane)
+gives the list you are in a tenth more of the width; F6 to the other list and Alt+F9 again widens that one. Each list
+keeps at least 160 px, and the position comes back at the next start.
+
+#### Compare and sync
+
+| Keys | Action |
+|---|---|
+| Shift+F9, or View > Compare folders | Compare the two lists' folders, or end the compare shown |
+| Ctrl+Shift+F9, or View > Differences only | Hide the rows that are the same in the other list, in both lists (again: show them) |
+| View > Compare file contents | Files of the same size and time are read and compared byte for byte (slower; off by default) |
+| Ctrl+F9, or View > Sync... | Show what a sync would do, and run it |
+| Esc in a list | End the compare |
+
+A compare reads both folders and their subfolders from the disk. Each list gets a Compare column, after Name, that
+says for each row what it is against the other list: "Only here", "Newer here", "Older here", "Different" (the same
+time but another size or other contents; for a folder, something inside it differs), "Same", or "Clash" (a file
+against a folder, or two names that differ only in case). Rows that are not the same are tinted; a Windows contrast
+theme shows the words only. The info tip of a row adds both sides' size and time, and the status bar counts the rows
+of each kind. Times within 2 seconds count as the same (FAT and exFAT keep times to 2 seconds). While a compare
+shows, both lists are in Details; they get their own view back when it ends. A reload of either folder (F5, or a
+change on disk) compares again; showing another folder in either list, Swap panes or F9 off ends the compare. The
+compare reads every file the disk has, hidden and system files too, even when the lists do not show them.
+
+Sync shows a dialog. Choose the direction: from the first list's folder to the second's, the other way, or both ways
+(each side gets what the other has newer or alone). The list below says, one row per item, what will be copied,
+what will be replaced, and what is skipped and why; the line under it counts them. Run does it with Windows' copy
+engine, which shows its own progress and asks Replace or Skip if a name appeared since the compare.
+
+- A newer file replaces the older one; the older one goes to the Recycle Bin first, so undo brings it back. Where
+  the Recycle Bin cannot take it (a network share, a removable drive, a path of 260 characters or more, a drive whose
+  Recycle Bin is turned off or set smaller than the file) the dialog warns, Windows asks Replace or Skip, the newer
+  file replaces the older one in place, and undo leaves that file alone: it cannot bring the older one back.
+- A folder only on one side is copied whole.
+- Nothing that is only on one side is ever deleted. A file that is "Different" (neither side is newer) and a "Clash"
+  are skipped.
+- One Ctrl+Z undoes the whole sync: the copies go to the Recycle Bin and the replaced files come back. A sync stopped
+  in Windows' progress dialog undoes the part that ran.
+- With "Verify copies after Paste" on, the copies of a sync are read back and compared with their sources.
+
+Clicking a tab shows it in the list you are in; clicking the outlined tab moves you to the other list. A screen
+reader reads each list as "First pane: folder" or "Second pane: folder", and the outlined tab with "(other pane)"
+after its name. A window too narrow for two lists side by side puts the second under the first. In a right-to-left
+language the first list is on the right. Dual pane comes back at the next start. When rexplorer reopens its tabs
+(Folder options, or after a crash or an update), each list gets its tab back and the list you were in has the
+focus; otherwise the second list shows the next tab, or a new tab on the same folder.
+
 ### View and panes
 
 | Keys | Action |
@@ -391,6 +534,13 @@ Right-click the Details header for the column menu: **Size column to fit** (the 
 with every column the folder knows (Name cannot be unchecked); the View menu has the same dialog as **Choose
 details...** while Details shows a folder. The columns you pick there stay, as many as you check, also when the folder
 takes its columns from a folder type's default.
+
+In a folder of your disks the column menu and Choose Details also offer **SHA-256**, off until you pick it: each
+file's SHA-256 digest, read in the background for the rows on screen (never the whole folder at once). A cell shows
+"…" while it is read, "Cannot be read" for a file that is locked or refused, "Online-only file" for a cloud file
+that is not on this device (it is not downloaded for this), and nothing for a folder. A digest is kept while the
+file's size and date stay the same and read again when they change. The column cannot be sorted, grouped or
+filtered by (a click on its header beeps). Archives, search results, FTP and other places do not offer it.
 
 Hover a column header to see a small chevron at its right edge, and click it to **filter** by one of the values in
 that column (Type, say). A filtered column shows a filter glyph, the status bar reads "4 of 6 items", and the popup
@@ -425,9 +575,11 @@ A folder you have not set a view for opens in **Large icons** when it is your Pi
 Screenshots folder or lies inside one; every other folder opens as before. In Folder options > View, **Apply to
 Folders** makes the open folder's view, sort, grouping and columns the default of every file system folder of its type
 (a pictures folder, or any other) and forgets what the folders of that type remembered; it is off on Home, in a
-search and inside an archive. **Reset Folders** forgets everything the folders remember and both defaults. Both ask
-first and act at once. The defaults are kept in `folders.txt` beside `session.txt` under the names `*general` and
-`*pictures`.
+search and inside an archive. **Reset Folders** forgets everything the folders remember and both defaults, and the
+open folder shows its default view and columns at once. Both ask first and act at once. The defaults are kept in `folders.txt`
+beside `session.txt` under the names `*general` and `*pictures`. Every rexplorer window, one opened with Ctrl+N too,
+keeps what its folders remember in that one file, up to 500 folders (the least recently changed go first); a window
+writes only the folders it changed, so what another window changed meanwhile stays.
 
 With **Display the full path in the title bar** the window's title is the folder's full path for a file system
 folder (other places keep their name). With **Show pop-up description for folder and desktop items**, resting the
@@ -440,6 +592,29 @@ has no bar. The folders Windows 11 hides in This PC (Documents, Music and the re
 sidebar have them. **Network** opens in Tiles too, grouped by category. It finds its devices while you look: the status
 bar says "Searching for devices..." and the list grows as they answer, which can take up to half a minute; F5 searches
 again. The view and grouping you choose for either folder are remembered.
+
+**Disk usage** in More (or type "disk" in the Ctrl+P palette) on a folder of your disks shows, in this tab, what takes
+the space below it: a map of nested rectangles, one per file and folder, each as large as its share of the bytes, with
+what is inside the big folders drawn inside them two levels deep. Back returns to the folder and F5 reads it again; a
+saved session reopens the folder itself, not the map. The sizes are read on a worker and the map fills in as they come
+(the status bar counts items and bytes); Esc stops reading and keeps what was read. A label with the name and size sits
+on every rectangle big enough for one, folders have a header band, and the files too small to draw are one hatched
+"smaller items" rectangle. Resting the pointer on a rectangle shows its full path, its size and share of its folder, and
+for a folder how many items it holds. A click on a folder, or Enter, zooms into it; Backspace, Alt+Up or Back go up one
+level, and the breadcrumb shows where you are. Enter or a double-click on a file opens it as the file list does. The
+arrow keys move between the rectangles of the level shown, Home and End go to the largest and the smallest, and typing a
+name's first letters jumps to it. Right-click or Shift+F10 gives the item's shell menu with **Open in file list** (the
+folder as a normal folder view, or a file's folder with the file selected); Delete and the menu's Delete send the item
+to the Recycle Bin and take it off the map. **Details** (Ctrl+Shift+6, or the status bar's Details button) shows the
+same level as a list sorted by size, with each item's size, share and item count; **Large icons** (Ctrl+Shift+2) brings
+the map back. A screen reader reads each item as its name, size and share, then "Folder, n items" or "File", and its
+position ("3 of 12").
+
+What is counted: each file's size as Explorer shows it (not the space it takes on the disk), hidden and system files
+included. A file with several hard links counts once per name, as knowing they are one would mean opening every file.
+Cloud files that are not on this PC count as their full size and are never downloaded. Junctions, symbolic links and
+mount points are never walked, so nothing is counted twice and nothing outside the folder is counted. Folders that
+cannot be read are left out, and the status bar says how many.
 
 ### Change a key
 
@@ -468,7 +643,7 @@ Commands: `cmd.back`, `cmd.forward`, `cmd.up`, `cmd.refresh`, `cmd.address`, `cm
 `cmd.view_details`, `cmd.view_icons`, `cmd.view_thumbnails`, `cmd.view_extra_large`, `cmd.view_medium`,
 `cmd.view_small`, `cmd.view_list`, `cmd.view_tiles`, `cmd.view_content`, `cmd.new_folder`, `cmd.open_tab`,
 `cmd.fullscreen`, `cmd.invert_selection`, `cmd.next_pane`, `cmd.prev_pane`, `cmd.new_window`, `cmd.undo`,
-`cmd.redo`, `cmd.copy_path`, `cmd.fit_columns`, `cmd.paste_shortcut`, `cmd.run_as_admin`. `cmd.view_icons` is
+`cmd.redo`, `cmd.copy_path`, `cmd.fit_columns`, `cmd.paste_shortcut`, `cmd.run_as_admin`, `cmd.rename_several`, `cmd.copy_sha256` (no key by default), `cmd.tags` (Ctrl+Shift+T), `cmd.remove_tags` (no key by default). `cmd.view_icons` is
 Large icons. `cmd.paste_shortcut` has no default key.
 
 A chord is any combination of `Ctrl`, `Alt` and `Shift` plus one key. The key can be a letter, digit or backquote
@@ -505,7 +680,7 @@ and one `[profile <name>]` section per profile.
 | `view` | `details`, `small`, `medium`, `icons`, `thumbnails`, `extra-large`, `list`, `tiles` or `content` | `details` | View for a first run or `--profile`. Later runs use the saved session. |
 | `show_tree` | true or false | `false` | Folder tree, right of the sidebar (alone when the sidebar is hidden). |
 | `show_preview` | true or false | `false` | Preview pane. |
-| `expand_to_folder` | true or false | not set | Whether the folder tree opens the way to the current folder. Not set: it follows Explorer's own "Expand to open folder" option. Off, the tree selects a folder only when it already shows it (otherwise nothing). On, the way is opened only to a folder on a fixed or RAM disk with no junction, symbolic link or mount point on the way, or to the desktop, This PC, Home, Quick access or the user's files. Network, removable and other virtual folders are never expanded automatically. |
+| `expand_to_folder` | true or false | not set | Whether the folder tree opens the way to the current folder. Not set: it follows Explorer's own "Expand to open folder" option. More > Folder options... > View > Navigation pane > Expand to open folder sets it. Off, the tree selects a folder only when it already shows it (otherwise nothing). On, the way is opened only to a folder on a fixed or RAM disk with no junction, symbolic link or mount point on the way, or to the desktop, This PC, Home, Quick access or the user's files. Network, removable and other virtual folders are never expanded automatically. |
 | `tree_width` | number | `220` | Width of the sidebar and of the tree (each) in pixels at 96 DPI. Limited to 120 to 600. |
 | `preview_width` | number | `360` | Preview pane width, same units and limits. |
 | `show_hidden` | true or false | `false` | Show hidden files, folders and drives. |
@@ -530,6 +705,7 @@ and one `[profile <name>]` section per profile.
 | `search_system` | true or false | `true` | Searches of folders that are not indexed include system folders. |
 | `search_archives` | true or false | `false` | Those searches also look inside ZIP, CAB and similar files. |
 | `search_contents` | true or false | `false` | Outside the Windows Search index, plain words also match file contents (text files, read from disk: slow). `content:` does this whatever the setting. |
+| `verify_copies` | true or false | `false` | Folder options > View, "Verify copies after Paste". A Paste (Ctrl+V, Paste on the command bar or the background's menu) that copies files into a folder of your disks is done by rexplorer itself, with Windows' own progress and conflict dialogs, and then every copy is read back and compared with its source by SHA-256. The status bar shows how far it is and Esc stops it. At the end a message says "N files verified", or names each copy that differs, could not be read, or was not made (skipped in the conflict dialog): those are never counted as verified. A copy to the other pane in dual pane (Shift+F5) is verified the same way. A Paste of cut files (a move) is not verified, because the source is gone once it has moved; nor are drag and drop and the Paste in the right-click menu of a folder. |
 | `check_updates` | true or false | `false` | Opt-in (also asked, unchecked, by a new `--install`). At most once a day, one HTTPS request to GitHub asks for the latest release. A newer one shows a notice; in the installed copy a click on it asks, then downloads that release's exe, checks it against the release's own `SHA256SUMS.txt` and installs it (restart rexplorer to use it). That check catches a damaged download, not a bad release: the file is not code-signed. Nothing is downloaded before you answer Yes. |
 | `bookmark.<label>` | path | none | A bookmark: shown under Favorites, in the palette and in More > Quick access. |
 
@@ -550,19 +726,21 @@ section. Colors are `#RRGGBB`. Restart rexplorer to see your edits.
 |---|---|---|---|
 | `dark` | true or false | `true` | Which built-in theme missing keys fall back to. |
 | `mica` | true or false | `true` | Mica backdrop where Windows supports it. |
-| `background` | color | `#1E1E1E` | Window frame, tabs, header, sidebar, status bar. |
-| `surface` | color | `#262626` | Cards and fields: the list, preview, path bar and search field. |
-| `text` | color | `#F2F2F7` | Main text. |
-| `secondary_text` | color | `#98989D` | Section and column titles, status bar. |
-| `accent` | color | `#0A84FF` | Accent color. |
-| `selection` | color | accent mixed 18% into the surface | Selected items. |
-| `border` | color | background mixed 8% toward the text | Kept for themes. Nothing draws border lines now. |
+| `background` | color | `#202328` | Window frame, tabs, header, sidebar, status bar. |
+| `surface` | color | `#282C32` | Cards and fields: the list, preview, path bar and search field. |
+| `text` | color | `#F2F5FA` | Main text. |
+| `secondary_text` | color | `#AEB9C8` | Column titles, details, status bar; the outline of fields and buttons in a theme of your own. |
+| `accent` | color | `#67BCFF` | Accent color: keyboard focus, the selected row's mark, the active tab and view. |
+| `selection` | color | `#233E57` | Selected items. |
+| `border` | color | `#3B424C` | Kept for themes. Nothing draws border lines now. |
 | `icon_theme` | folder name | none | A folder under `%APPDATA%\rexplorer\icons\`. Only a name: a path is ignored. |
 | `font` | font name | `Segoe UI Variable Text` | Font. |
 | `font_size` | number | `10` | Size in points. Limited to 6 to 72. |
 
-The built-in light theme uses `#F5F5F7` for the background, `#FFFFFF` for the surface, `#1D1D1F` for the text,
-`#6E6E73` for the secondary text and `#0A84FF` for the accent.
+The built-in light theme uses `#F1F3F6` for the background, `#FFFFFF` for the surface, `#192332` for the text,
+`#596270` for the secondary text, `#005FB8` for the accent, `#D9EAFF` for the selection and `#D5DBE3` for the border.
+A `light.ini` or `dark.ini` that an earlier version wrote and nobody edited gets these colors at the next start; a
+file you edited, and any key you set, stays as it is.
 
 An icon theme is a folder `%APPDATA%\rexplorer\icons\<name>\` with PNG files named by extension (`rs.png`,
 `pdf.png`), plus `folder.png` and `file.png` for everything else. A folder with neither `folder.png` nor `file.png`
@@ -576,9 +754,11 @@ When Windows is in a contrast theme, rexplorer uses the system colors instead of
 by eye under one Windows 11 contrast theme.
 
 Windows' **Settings > Accessibility > Text size** (up to 225%) grows rexplorer's text and the bars and rows that
-hold it, live, without a restart. Fixed widths (the sidebar, the panes, the search box) do not grow, so long text
-there ends in "...". Folder options and Connect pick up a new size the next time they open. This was checked by
-eye at 225% on Windows 11.
+hold it, live, without a restart: each bar is as tall as one line of its text plus its padding. The sidebar and the
+side panes grow a little (up to a quarter), and give way before the file list does, so the list keeps room for its
+names; on a short window the bars shrink to their text before the list loses its rows. Long text in a narrow place
+ends in "...". Folder options and Connect pick up a new size the next time they open. This was checked by eye at
+225% on Windows 11.
 
 ## Languages
 
@@ -591,6 +771,44 @@ To add or change a language, put a UTF-8 file `%APPDATA%\rexplorer\lang\<code>.i
 1 MiB) in place and set `language=<code>`. The key names are in the English file of the source,
 `crates/core/src/lang/en.ini`. Keys you leave out stay in English. A file with a `[meta]` section holding
 `direction=rtl` lays the window out right to left.
+
+## SFTP servers
+
+Type `sftp://user@host/folder` in the address bar (Ctrl+L), with `:port` after the host when it is not 22. Leave
+the folder out for your home folder on the server. Or press **Connect to server** on the toolbar and pick **SFTP**
+as the protocol: the port becomes 22 and the password field is turned off, since rexplorer asks for the password
+when it logs in. rexplorer uses the OpenSSH Client that comes with Windows; if it
+is missing, rexplorer tells you how to add it (Settings > System > Optional features > Add an optional feature >
+OpenSSH Client). Your `~\.ssh\config` (host aliases, ports, keys), your keys and the ssh agent work as in a terminal.
+
+- **The first time** you connect to a server, rexplorer shows its key fingerprint (`SHA256:...`). Check it with
+  the server's owner and press Yes to trust it; rexplorer remembers it in `%APPDATA%\rexplorer\known_hosts`. If a
+  server's key changes later, rexplorer refuses to connect and names the file and line that hold the old key.
+- **Passwords** are asked when connecting, in rexplorer's own window, and never saved. Do not put one in the
+  address: such an address is refused. Each new connection asks again. A key with a passphrase is asked for its
+  passphrase the same way, in a window that says it is a passphrase and names the key. If the connection drops,
+  rexplorer says so; press F5 to connect again (the password is asked again).
+- **What works**: Enter opens a folder or a file (a temporary copy opens; changes to it stay on your PC, and the copy is removed when rexplorer closes), the
+  preview pane shows pictures and text, column headers sort, Ctrl+C copies files out, Ctrl+V uploads files and
+  folders, F2 renames, Delete removes for good after asking (a server has no Recycle Bin), Ctrl+Shift+N makes a
+  new folder. Transfers show a progress window with Cancel. Right-click, Shift+F10 or the Menu key opens a menu
+  of these: Open, Copy, Rename and Delete on files; Paste and New folder on the folder; Copy address and Refresh.
+- **User names** in an address may hold letters (any language), digits, `.`, `_`, `-` (not first), `@` and `\`
+  (`me@corp.example`, `CORP\me`; not last). For a name with a blank or another sign, leave the user out of the
+  address and set `User` for that host in `~\.ssh\config`.
+- **Replacing a file**: a pasted file goes up as `.<name>.part-<number>` and takes its name once whole. When it
+  replaces a file, the old one is set aside as `.<name>.old-<number>` until the new one has its name, then removed;
+  if the server refuses a rename, the old file is put back. If even that is refused, or the connection ends while the
+  files are being renamed, rexplorer deletes nothing and tells you the names to look for. A transfer cut short (the PC turned off) can leave a `.part-` file on the server: delete it there.
+- **A different kind of key**: if rexplorer knows one kind of key for a server and the server now offers another,
+  it warns that this may be an attack; do not connect unless the server's owner confirms the new key.
+- **Closing the window** during a transfer stops it; rexplorer and its ssh.exe end within a few seconds. What went
+  wrong after the window closed (a replace cut short, with the names to look for) is written to rexplorer's log,
+  `%APPDATA%\rexplorer\rexplorer.log`.
+- **What does not**: Cut, drag and drop, thumbnails, Properties or search on a server; in dual pane, Copy and Move
+  to other pane (Shift+F5, Shift+F7: use Ctrl+C in one list and Ctrl+V in the other). The SHA-256, Tags and Note
+  columns, Tags and note, Rename several, Duplicates and Disk usage are for folders on your disks only.
+  Names Windows cannot use (`CON`, a trailing dot, a line break) are not shown; the status bar counts them.
 
 ## Command line
 

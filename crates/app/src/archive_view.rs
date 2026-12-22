@@ -44,7 +44,7 @@ pub fn open(archive: &Path, dir: &str) -> Result<ArchiveListing> {
     Ok(ArchiveListing { archive: archive.to_path_buf(), dir: norm_dir(dir), entries: archive::list(archive)?, solid: archive::is_solid(archive) })
 }
 
-fn format_size(n: u64) -> String {
+pub(crate) fn format_size(n: u64) -> String {
     const U: [&str; 4] = ["KB", "MB", "GB", "TB"];
     if n < 1024 {
         return format!("{n} B");

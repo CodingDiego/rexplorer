@@ -59,12 +59,17 @@ unsafe fn shell_ready(app: *mut App) -> bool {
     tab.loading.is_none() && matches!(tab.source, Some(Source::Shell(_)))
 }
 
+unsafe fn sftp_ready(app: *mut App) -> bool {
+    let tab = cur(app);
+    tab.loading.is_none() && matches!(tab.source, Some(Source::Sftp(_)))
+}
+
 /// Paste's enabled state alone, for a clipboard change: skips the selection and attribute reads of `update`.
 pub(crate) unsafe fn update_paste(app: *mut App) {
     if (*app).tabs.is_empty() {
         return;
     }
-    toolbar::set_enabled((*app).cmdbar, CMD_PASTE, shell_ready(app) && clipboard_has_files());
+    toolbar::set_enabled((*app).cmdbar, CMD_PASTE, (shell_ready(app) || sftp_ready(app)) && clipboard_has_files());
 }
 
 /// Enabled states for the active tab: nothing while it loads; selection verbs in a shell listing (Copy and Delete
@@ -78,23 +83,24 @@ pub(crate) unsafe fn update(app: *mut App) {
     let tab = cur(app);
     let search = tab.loading.is_none() && matches!(tab.source, Some(Source::Search(_)));
     let shell = shell_ready(app);
+    let sftp = sftp_ready(app);
     let home = IsWindowVisible(a.home).as_bool();
     let sel = SendMessageW(a.list, LVM_GETSELECTEDCOUNT, None, None).0 as usize;
     let bar = a.cmdbar;
     for (cmd, on) in [
         (CMD_NEW, shell && !home),
         (CMD_CUT, shell && sel > 0),
-        (CMD_COPY, (shell || search) && sel > 0),
-        (CMD_PASTE, shell && clipboard_has_files()),
-        (CMD_RENAME, (shell || search) && if home { sel == 1 } else { sel >= 1 }),
+        (CMD_COPY, (shell || search || sftp) && sel > 0),
+        (CMD_PASTE, (shell || sftp) && clipboard_has_files()),
+        (CMD_RENAME, (shell || search || sftp) && if home || sftp { sel == 1 } else { sel >= 1 }),
         (CMD_SHARE, shell && sel > 0),
-        (CMD_DELETE, (shell || search) && sel > 0 && list::delete_acts(app, &list::selected_indices(a.list))),
+        (CMD_DELETE, sftp && sel > 0 || (shell || search) && sel > 0 && list::delete_acts(app, &list::selected_indices(a.list))),
         (CMD_SORT, shell || search),
     ] {
         toolbar::set_enabled(bar, cmd, on);
     }
     // Search options belongs to the results of a search, and to nothing else.
-    toolbar::set_visible(bar, CMD_SEARCH_OPTIONS, search);
+    toolbar::set_visible(bar, CMD_SEARCH_OPTIONS, search && source::is_search(&tab.source));
     toolbar::set_checked(bar, CMD_TOGGLE_PREVIEW, a.session.show_preview);
 }
 
@@ -173,6 +179,9 @@ pub(crate) unsafe fn new_menu(app: *mut App) {
 
 /// Ctrl+Shift+N: a new folder without the menu.
 pub(crate) unsafe fn new_folder(app: *mut App) {
+    if let Some(Source::Sftp(_)) = source(app) {
+        return crate::sftp_view::new_folder(app);
+    }
     let hwnd = (*app).hwnd;
     let Some(menu) = listing(app).and_then(|l| ContextMenu::for_background(&l.folder, hwnd).ok()) else { return };
     add_item(app, &menu, |m| m.invoke_verb(hwnd, "NewFolder", false));
@@ -334,16 +343,18 @@ pub(crate) unsafe fn sort_entries(app: *mut App) -> (Vec<(usize, String)>, Vec<u
         return (entries, vec![col + 1, if desc { SORT_DESC } else { SORT_ASC }]);
     }
     let Some(l) = listing(app) else { return (Vec::new(), Vec::new()) };
-    let mut entries: Vec<(usize, String)> = l.columns.iter().enumerate().map(|(i, c)| (i + 1, c.title.clone())).collect();
+    // Not sorted, grouped or filtered by: a column rexplorer works out itself (its values arrive later).
+    let shell = |c: &&Column| !crate::own_cols::is_own(c.index);
+    let mut entries: Vec<(usize, String)> = l.columns.iter().enumerate().filter(|(_, c)| shell(c)).map(|(i, c)| (i + 1, c.title.clone())).collect();
     entries.extend([(0, String::new()), (SORT_ASC, tr("menu.sort.ascending").to_string()), (SORT_DESC, tr("menu.sort.descending").to_string())]);
     entries.extend([(0, String::new()), (GROUP_NONE, tr("menu.sort.no_groups").to_string())]);
-    entries.extend(l.columns.iter().enumerate().map(|(p, c)| (GROUP_BASE + p, trf("menu.sort.group_by", &[("column", &c.title)]))));
+    entries.extend(l.columns.iter().enumerate().filter(|(_, c)| shell(c)).map(|(p, c)| (GROUP_BASE + p, trf("menu.sort.group_by", &[("column", &c.title)]))));
     if !l.groups.is_empty() {
         entries.extend([(0, String::new()), (FOLD_ALL, tr("menu.sort.collapse_all").to_string()), (UNFOLD_ALL, tr("menu.sort.expand_all").to_string())]);
     }
     if nav::filterable(l) {
         entries.push((0, String::new()));
-        entries.extend(l.columns.iter().enumerate().map(|(p, c)| (FILTER_BASE + p, trf("menu.sort.filter_by", &[("column", &c.title)]))));
+        entries.extend(l.columns.iter().enumerate().filter(|(_, c)| shell(c)).map(|(p, c)| (FILTER_BASE + p, trf("menu.sort.filter_by", &[("column", &c.title)]))));
     }
     let filtered = l.filters.iter().filter_map(|f| l.columns.iter().position(|c| c.index == f.0)).map(|p| FILTER_BASE + p);
     let active = l.columns.iter().position(|c| c.index == l.sort_col).map(|i| i + 1);
@@ -378,6 +389,7 @@ fn header_menu(columns: Vec<(usize, String)>, over_column: bool) -> Vec<(usize, 
 /// The columns the header menu lists: the folder's, then the shown ones it does not list (picked in "More...").
 fn menu_pool(l: &nav::Listing) -> Vec<Column> {
     let mut all = l.folder.menu_columns();
+    all.extend(crate::own_cols::offered(&l.folder.parsing_name));
     let beyond: Vec<Column> = l.columns.iter().filter(|c| !all.iter().any(|a| a.index == c.index)).cloned().collect();
     all.extend(beyond);
     all
@@ -449,6 +461,7 @@ pub(crate) unsafe fn more_columns(app: *mut App) {
     let folder = l.folder.parsing_name.clone();
     // shortcut: asks the folder about up to 1000 columns on the UI thread; a slow namespace folder stalls the dialog's opening.
     let mut pool = l.folder.all_columns();
+    pool.extend(crate::own_cols::offered(&folder));
     for c in &l.columns {
         if !pool.iter().any(|a| a.index == c.index) {
             pool.push(c.clone());
@@ -516,6 +529,7 @@ unsafe fn apply_columns(app: *mut App, all: &[Column], new: Vec<(u32, i32)>) {
             list::sort_by(app, l.sort_col, l.sort_desc);
         }
     let _ = InvalidateRect(Some((*app).list), None, true);
+    crate::own_cols::shown(app);
     nav::remember_folder(app);
 }
 
@@ -703,6 +717,7 @@ pub(crate) unsafe fn view_entries(app: *mut App) -> (Vec<(usize, String)>, Vec<u
         (CMD_FOLDER_TREE as usize, tr("menu.view.folder_tree").to_string()),
         (CMD_TOGGLE_PREVIEW as usize, ui::hinted("menu.view.preview_pane", "Alt+P")),
         (CMD_TOGGLE_DETAILS as usize, ui::hinted("menu.view.details_pane", "Alt+Shift+P")),
+        (CMD_DUAL_PANE as usize, ui::hinted("menu.view.dual_pane", "F9")),
         (0, String::new()),
         (CMD_COMPACT as usize, tr("menu.view.compact").to_string()),
         (0, String::new()),
@@ -711,6 +726,25 @@ pub(crate) unsafe fn view_entries(app: *mut App) -> (Vec<(usize, String)>, Vec<u
         (CMD_HIDDEN as usize, tr("menu.view.hidden").to_string()),
     ]);
     let mut checked = vec![(*app).views.view.command() as usize];
+    if let Some(d) = crate::dual::on(app) {
+        checked.push(CMD_DUAL_PANE as usize);
+        // Compare and sync live with dual pane, as a menu entry cannot be greyed here.
+        let differences = d.differences_only;
+        let at = entries.iter().position(|e| e.0 == CMD_DUAL_PANE as usize).map_or(entries.len(), |p| p + 1);
+        let dual = [
+            (CMD_COMPARE as usize, ui::hinted("menu.view.compare", "Shift+F9")),
+            (CMD_DIFFERENCES_ONLY as usize, ui::hinted("menu.view.differences_only", "Ctrl+Shift+F9")),
+            (CMD_COMPARE_CONTENT as usize, tr("menu.view.compare_content").to_string()),
+            (CMD_SYNC as usize, ui::hinted("menu.view.sync", "Ctrl+F9")),
+            (CMD_WIDEN_PANE as usize, ui::hinted("menu.view.widen_pane", "Alt+F9")),
+        ];
+        entries.splice(at..at, dual);
+        for (on, cmd) in [(crate::compare_view::showing(app), CMD_COMPARE), (differences, CMD_DIFFERENCES_ONLY), (s.compare_content, CMD_COMPARE_CONTENT)] {
+            if on {
+                checked.push(cmd as usize);
+            }
+        }
+    }
     for (on, cmd) in [(s.show_sidebar, CMD_TOGGLE_SIDEBAR), (s.show_tree, CMD_FOLDER_TREE), (s.show_preview, CMD_TOGGLE_PREVIEW), (s.show_details, CMD_TOGGLE_DETAILS)] {
         if on {
             checked.push(cmd as usize);

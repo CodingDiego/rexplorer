@@ -226,6 +226,8 @@ pub(crate) struct Views {
     thumbs: Option<thumbs::Thumbs>,
     /// Details' row icons (`source::small_icon`).
     pub(crate) row_icons: Option<crate::row_icons::RowIcons>,
+    /// The values of the columns rexplorer works out itself (`own_cols`).
+    pub(crate) own: crate::own_cols::State,
     cache: ImageCache,
     icon_theme: Option<ThemeIcons>,
     /// The list small-icon indices refer to: the system image list, or the icon theme's.
@@ -235,6 +237,8 @@ pub(crate) struct Views {
     tall: HIMAGELIST,
     /// Small-icon index to `tall` index, filled on first use.
     tall_index: HashMap<i32, i32>,
+    /// `small` was handed to this list (`set_small_source`).
+    pub(crate) small_set: bool,
 }
 
 impl Views {
@@ -249,12 +253,27 @@ impl Views {
             member_bytes: 0,
             thumbs: None,
             row_icons: None,
+            own: Default::default(),
             cache: ImageCache::new(512),
             icon_theme: None,
             small: HIMAGELIST::default(),
             tall: HIMAGELIST::default(),
             tall_index: HashMap::new(),
+            small_set: false,
         }
+    }
+}
+
+impl Views {
+    #[cfg(test)]
+    pub(crate) fn token(&self) -> usize {
+        self.token
+    }
+
+    /// A new listing's token, from one counter for every `Views`, so two lists' requests never share one.
+    pub(crate) fn renew_token(&mut self) {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        self.token = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0x7FFF_FFFF;
     }
 }
 
@@ -270,6 +289,11 @@ pub(crate) static COMPACT: std::sync::atomic::AtomicBool = std::sync::atomic::At
 pub(crate) fn row() -> i32 {
     row_height(COMPACT.load(std::sync::atomic::Ordering::Relaxed))
 }
+/// A file or sidebar row at display `dpi` in physical px: 28 (compact 22), or the measured line plus 10 (4).
+pub(crate) fn row_px(dpi: u32) -> i32 {
+    let compact = COMPACT.load(std::sync::atomic::Ordering::Relaxed);
+    theme::band(row_height(compact), if compact { 4 } else { 10 }, dpi)
+}
 /// Small icon size in 96-DPI pixels.
 const SMALL: i32 = 16;
 /// What the list adds to its image height for a row, in pixels.
@@ -277,34 +301,43 @@ const ROW_PAD: i32 = 1;
 
 /// Makes `src` the list small-icon indices refer to, shown through the row-high list.
 pub(crate) unsafe fn set_small_source(app: *mut App, src: HIMAGELIST) {
-    (*app).views.small = src;
-    (*app).image_list_set = true;
-    rebuild_tall(app);
+    set_small_source_in(app, &mut dual::focused(app), src);
+}
+
+/// `set_small_source` for pane `p`'s list.
+pub(crate) unsafe fn set_small_source_in(app: *mut App, p: &mut dual::PaneRef, src: HIMAGELIST) {
+    p.views.small = src;
+    p.views.small_set = true;
+    rebuild_tall_in(app, p);
 }
 
 /// (Re)creates the row-high list for the window's DPI; its images are made again as rows ask for them.
 pub(crate) unsafe fn rebuild_tall(app: *mut App) {
-    let a = &mut *app;
-    if a.views.small.is_invalid() {
+    rebuild_tall_in(app, &mut dual::focused(app));
+}
+
+/// `rebuild_tall` for pane `p`'s list.
+pub(crate) unsafe fn rebuild_tall_in(app: *mut App, p: &mut dual::PaneRef) {
+    if p.views.small.is_invalid() {
         return;
     }
     // The icon follows the window's display scale, whatever size the source list was made at (the system's small
     // list keeps the scale the process started with). The row holds a line of text, so its height follows the text
     // size.
-    let dpi = GetDpiForWindow(a.hwnd);
+    let dpi = GetDpiForWindow((*app).hwnd);
     let w = SMALL * dpi as i32 / 96;
-    let tall = ImageList_Create(w, (row() * theme::text_dpi(dpi) as i32 / 96 - ROW_PAD).max(w), ILC_COLOR32, 64, 64);
-    let old = std::mem::replace(&mut a.views.tall, tall);
-    a.views.tall_index.clear();
-    SendMessageW(a.list, LVM_SETIMAGELIST, Some(WPARAM(LVSIL_SMALL as usize)), Some(LPARAM(tall.0)));
+    let tall = ImageList_Create(w, (row_px(dpi) - ROW_PAD).max(w), ILC_COLOR32, 64, 64);
+    let old = std::mem::replace(&mut p.views.tall, tall);
+    p.views.tall_index.clear();
+    SendMessageW(p.list, LVM_SETIMAGELIST, Some(WPARAM(LVSIL_SMALL as usize)), Some(LPARAM(tall.0)));
     if !old.is_invalid() {
         let _ = ImageList_Destroy(Some(old));
     }
 }
 
-/// The row-high image showing small icon `index`.
-pub(crate) unsafe fn tall_icon(app: *mut App, index: i32) -> i32 {
-    let v = &mut (*app).views;
+/// The row-high image showing small icon `index` in pane `p`'s list.
+pub(crate) unsafe fn tall_icon(app: *mut App, p: &mut dual::PaneRef, index: i32) -> i32 {
+    let v = &mut *p.views;
     if index < 0 {
         return index;
     }
@@ -315,10 +348,10 @@ pub(crate) unsafe fn tall_icon(app: *mut App, index: i32) -> i32 {
         return t;
     }
     if ImageList_GetImageCount(v.tall) >= TALL_MAX {
-        rebuild_tall(app); // bounded: every row asks for its icon again
-        let _ = InvalidateRect(Some((*app).list), None, false);
+        rebuild_tall_in(app, p); // bounded: every row asks for its icon again
+        let _ = InvalidateRect(Some(p.list), None, false);
     }
-    let v = &mut (*app).views;
+    let v = &mut *p.views;
     let (mut w, mut h) = (0, 0);
     let _ = ImageList_GetIconSize(v.tall, Some(&mut w), Some(&mut h));
     let Some((bmp, bits)) = dib(w, h) else { return 0 };
@@ -414,8 +447,22 @@ fn cloud_glyph(state: u32) -> (u16, [u32; 3]) {
     if state == rexplorer_core::item::CLOUD_PINNED { (0xEC61, [0x10, 0x7C, 0x10]) } else { (0xE753, [0xD4, 0x78, 0x00]) }
 }
 
+/// Paints cloud mark `state` (0: none) over the lower left of `bmp`, a premultiplied top-down 32-bit DIB (`dib`,
+/// `fit`), as Details' rows show it. Runs on the thumbs worker.
+pub(crate) unsafe fn mark_cloud(bmp: HBITMAP, state: u32) {
+    let mut bm = BITMAP::default();
+    if state == 0 || GetObjectW(bmp.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void)) == 0 || bm.bmBits.is_null() || bm.bmBitsPixel != 32 {
+        return;
+    }
+    let (w, h) = (bm.bmWidth, bm.bmHeight.abs());
+    let m = (w.min(h) * 5 / 16).clamp(10, 48);
+    cloud_mark(std::slice::from_raw_parts_mut(bm.bmBits as *mut u8, (w * h * 4) as usize), w, h, (h - m).max(0), m, state);
+}
+
 /// Paints the cloud mark `state` (`m` px square) over the lower left of the premultiplied BGRA icon `px` (`w` x
 /// `h`, top-down) at row `y`. The glyph is drawn white on black and that gray becomes its alpha, as for menu icons.
+/// The always-kept mark is a disc with its check cut out: the cut is painted white first, so the check stays white
+/// over any picture and in any theme.
 unsafe fn cloud_mark(px: &mut [u8], w: i32, h: i32, y: i32, m: i32, state: u32) {
     let Some((mb, mbits)) = dib(m, m) else { return };
     let dc = CreateCompatibleDC(None);
@@ -434,21 +481,43 @@ unsafe fn cloud_mark(px: &mut [u8], w: i32, h: i32, y: i32, m: i32, state: u32) 
     SelectObject(dc, old);
     let _ = DeleteDC(dc);
     let src = std::slice::from_raw_parts(mbits, (m * m * 4) as usize);
+    let alpha: Vec<u32> = src.as_chunks::<4>().0.iter().map(|p| p[0].max(p[1]).max(p[2]) as u32).collect();
+    let _ = DeleteObject(mb.into());
+    let white = if state == rexplorer_core::item::CLOUD_PINNED { enclosed(&alpha, m as usize) } else { vec![0; alpha.len()] };
     for my in 0..m.min(h - y) {
         for mx in 0..m.min(w) {
-            let s = ((my * m + mx) * 4) as usize;
-            let a = src[s].max(src[s + 1]).max(src[s + 2]) as u32;
+            let s = (my * m + mx) as usize;
             let d = (((y + my) * w + mx) * 4) as usize;
-            if a == 0 || d + 3 >= px.len() {
+            if d + 3 >= px.len() {
                 continue;
             }
-            for (k, c) in [b, g, r].into_iter().enumerate() {
-                px[d + k] = (c * a / 255 + px[d + k] as u32 * (255 - a) / 255) as u8;
+            for (a, color) in [(white[s], [0xFF; 3]), (alpha[s], [b, g, r])] {
+                if a == 0 {
+                    continue;
+                }
+                for (k, c) in color.into_iter().enumerate() {
+                    px[d + k] = (c * a / 255 + px[d + k] as u32 * (255 - a) / 255) as u8;
+                }
+                px[d + 3] = (a + px[d + 3] as u32 * (255 - a) / 255) as u8;
             }
-            px[d + 3] = (a + px[d + 3] as u32 * (255 - a) / 255) as u8;
         }
     }
-    let _ = DeleteObject(mb.into());
+}
+
+/// For a glyph's coverage `alpha` (`m` x `m`): how much of each pixel is a hole in it, a gap the outside does not reach
+/// (the check cut out of a disc); 0 outside the glyph and on it.
+fn enclosed(alpha: &[u32], m: usize) -> Vec<u32> {
+    let mut outside = vec![false; alpha.len()];
+    let mut todo: Vec<usize> = (0..alpha.len()).filter(|&i| i % m == 0 || i % m == m - 1 || i / m == 0 || i / m == m - 1).collect();
+    while let Some(i) = todo.pop() {
+        if outside[i] || alpha[i] >= 128 {
+            continue;
+        }
+        outside[i] = true;
+        let (x, y) = (i % m, i / m);
+        todo.extend([(x > 0).then(|| i - 1), (x + 1 < m).then_some(i + 1), (y > 0).then(|| i - m), (y + 1 < m).then_some(i + m)].into_iter().flatten());
+    }
+    alpha.iter().zip(&outside).map(|(&a, &out)| if out { 0 } else { 255 - a.min(255) }).collect()
 }
 
 /// After the list exists: starts the worker, loads the icon theme and applies the saved view.
@@ -516,14 +585,14 @@ unsafe fn load_icon_theme(dir: &std::path::Path, size: i32) -> Option<ThemeIcons
 }
 
 /// Small-icon index from the icon theme, or None when no theme is active.
-pub(crate) unsafe fn theme_icon(app: *mut App, item: &ShellItem) -> Option<i32> {
-    (*app).views.icon_theme.as_ref()?;
-    theme_icon_for(app, &item.display_name(), item.is_folder())
+pub(crate) unsafe fn theme_icon(v: &mut Views, item: &ShellItem) -> Option<i32> {
+    v.icon_theme.as_ref()?;
+    theme_icon_for(v, &item.display_name(), item.is_folder())
 }
 
 /// Small-icon index from the icon theme for a name, or None when no theme is active.
-pub(crate) unsafe fn theme_icon_for(app: *mut App, name: &str, folder: bool) -> Option<i32> {
-    let t = (*app).views.icon_theme.as_mut()?;
+pub(crate) unsafe fn theme_icon_for(v: &mut Views, name: &str, folder: bool) -> Option<i32> {
+    let t = v.icon_theme.as_mut()?;
     // A theme without folder.png still gives folders its file icon.
     let bmp = t.theme.bitmap_for(name, folder).or_else(|| t.theme.bitmap_for(name, false))?;
     let list = t.list;
@@ -540,6 +609,11 @@ pub(crate) unsafe fn show_view(app: *mut App, view: View) {
 
 /// Switches the list to `view`, saving it to the session and the profile and as the active folder's own.
 pub(crate) unsafe fn set_view(app: *mut App, view: View) {
+    // A compare shows in Details only (its column is what a screen reader reads): another view ends it first.
+    if view != View::Details && crate::compare_view::showing(app) {
+        crate::compare_view::clear(app);
+    }
+    nav::flush_columns(app);
     if let Some(Source::Shell(l)) = &mut nav::cur(app).source {
         l.view = Some(view);
     }
@@ -550,9 +624,13 @@ pub(crate) unsafe fn set_view(app: *mut App, view: View) {
         a.profile.view = view.name().to_string();
         save_profile_key(&a.profile.name, "view", view.name());
         apply(app);
+        // The header took no widths while the folder was in another view (a ListView sets them only in Details).
+        if view == View::Details {
+            nav::apply_layout(app);
+        }
         // The list view has no groups: they go off there and come back in the other views. Not from apply: a
         // navigation's show_view runs before the new item count, and groups go on only after it (show_source).
-        if !(*app).skeleton {
+        if !(*app).view.skeleton {
             list::set_groups(app, true);
         }
         nav::session_changed(app);
@@ -605,18 +683,23 @@ pub(crate) unsafe fn apply(app: *mut App) {
 
 /// A new listing (navigation, refresh, tab switch) or a new view: every item goes back to the placeholder.
 pub(crate) unsafe fn reset(app: *mut App, count: usize) {
+    reset_in(app, &mut dual::focused(app), count);
+}
+
+/// `reset` for pane `p`'s list.
+pub(crate) unsafe fn reset_in(app: *mut App, p: &mut dual::PaneRef, count: usize) {
     use windows::Win32::UI::Controls::{LVM_GETTOOLTIPS, TTM_POP};
     // Every caller replaces or reorders the rows (navigation, sort, filter, refresh): a tip showing is put away, and
     // the one the list keeps for its last row is replaced (`list::forget_tip`).
-    let tips = HWND(SendMessageW((*app).list, LVM_GETTOOLTIPS, None, None).0 as *mut c_void);
+    let tips = HWND(SendMessageW(p.list, LVM_GETTOOLTIPS, None, None).0 as *mut c_void);
     if !tips.is_invalid() {
         SendMessageW(tips, TTM_POP, None, None);
     }
-    crate::list::forget_tip(app);
+    crate::list::forget_tip_in(app, p);
     // The rows a drag marked are other items now; the next DragOver marks the one under the pointer.
-    (*app).drop_row = None;
-    let v = &mut (*app).views;
-    v.token = (v.token + 1) & 0x7FFF_FFFF;
+    p.view.drop_row = None;
+    let v = &mut *p.views;
+    v.renew_token();
     v.member_bytes = 0;
     if let Some(t) = &v.thumbs {
         t.invalidate();
@@ -638,32 +721,32 @@ pub(crate) unsafe fn reset(app: *mut App, count: usize) {
 
 /// LVN_GETDISPINFO in an icon view: the item's image, requesting it when unknown.
 #[allow(clippy::needless_borrow)] // the explicit borrow of a raw-pointer field silences rustc's dangerous_implicit_autorefs
-pub(crate) unsafe fn image(app: *mut App, i: usize) -> i32 {
-    match (&(*app).views.slots).get(i) {
-        Some(&UNKNOWN) => request(app, i),
+pub(crate) unsafe fn image(app: *mut App, p: &mut dual::PaneRef, i: usize) -> i32 {
+    match p.views.slots.get(i) {
+        Some(&UNKNOWN) => request(app, p, i),
         Some(&s) => s.max(0),
         None => 0,
     }
 }
 
 /// LVN_ODCACHEHINT: request the rows about to be drawn plus a lookahead.
-pub(crate) unsafe fn on_cache_hint(app: *mut App, from: i32, to: i32) {
-    let v = &mut (*app).views;
+pub(crate) unsafe fn on_cache_hint(app: *mut App, p: &mut dual::PaneRef, from: i32, to: i32) {
+    let v = &mut *p.views;
     if v.view.px() == 0 || v.normal.is_invalid() {
         return;
     }
     if ImageList_GetImageCount(v.normal) >= max_images(v.size) {
         let n = v.slots.len();
-        reset(app, n);
-        let _ = InvalidateRect(Some((*app).list), None, false);
+        reset_in(app, p, n);
+        let _ = InvalidateRect(Some(p.list), None, false);
     }
-    let count = (*app).views.slots.len();
+    let count = p.views.slots.len();
     // What the worker may still render: the screen (and the hint, should the two disagree) plus a lookahead. Slots
     // requested outside it are dropped there, so they ask again if scrolled back to.
-    let screen = on_screen(app);
+    let screen = on_screen(p);
     let first = screen.start.min(from);
     let win = thumbs::visible_range(first, screen.end.max(to + 1) - first, count, LOOKAHEAD);
-    let v = &mut (*app).views;
+    let v = &mut *p.views;
     if let Some(t) = &v.thumbs {
         t.set_window(win.clone());
     }
@@ -674,30 +757,30 @@ pub(crate) unsafe fn on_cache_hint(app: *mut App, from: i32, to: i32) {
         }
     }
     for i in thumbs::visible_range(from, to - from + 1, count, 0) {
-        if (&(*app).views.slots)[i] == UNKNOWN {
-            request(app, i);
+        if p.views.slots[i] == UNKNOWN {
+            request(app, p, i);
         }
     }
     // The lookahead preloads pictures only: no off-screen PDF, Office or video rendering.
     for i in thumbs::visible_range(from, to - from + 1, count, LOOKAHEAD) {
         // shortcut: the extension comes from a parsing name asked per lookahead row; keep it per item if the hint gets hot
-        if (&(*app).views.slots)[i] == UNKNOWN && row_key(app, i).is_some_and(|p| is_picture(&p)) {
-            request(app, i);
+        if p.views.slots[i] == UNKNOWN && row_key(app, p.tab, i).is_some_and(|k| is_picture(&k)) {
+            request(app, p, i);
         }
     }
 }
 
 /// The items an icon view has on screen, from its scroll position: after a thumbnail lands, its redraw can make
 /// LVN_ODCACHEHINT shrink to that one item.
-unsafe fn on_screen(app: *mut App) -> std::ops::Range<i32> {
-    let list = (*app).list;
+unsafe fn on_screen(p: &dual::PaneRef) -> std::ops::Range<i32> {
+    let list = p.list;
     let mut origin = POINT::default();
     SendMessageW(list, LVM_GETORIGIN, None, Some(LPARAM(&mut origin as *mut POINT as isize)));
     let mut rc = RECT::default();
     let _ = GetClientRect(list, &mut rc);
-    let (per_row, cy) = if matches!((*app).views.view, View::Tiles | View::Content) {
+    let (per_row, cy) = if matches!(p.views.view, View::Tiles | View::Content) {
         // Tile sizes follow their text: the grid is read from where items 0, 1 and the first of the next row sit.
-        let count = (*app).views.slots.len() as i32;
+        let count = p.views.slots.len() as i32;
         if count < 2 {
             return 0..count;
         }
@@ -744,7 +827,12 @@ pub(crate) unsafe fn forget_changed(app: *mut App, items: &[rexplorer_core::com:
         .filter(|n| !n.is_empty())
         .collect();
     if !names.is_empty() {
-        (*app).views.cache.forget(|k| names.iter().any(|n| is_key_of(k, n)));
+        let lower: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
+        // Both panes' caches: the other one may show the same files.
+        for (_, v) in crate::dual::all_views(app) {
+            v.cache.forget(|k| names.iter().any(|n| is_key_of(k, n)));
+            crate::own_cols::forget(v, &lower);
+        }
     }
 }
 
@@ -754,8 +842,8 @@ fn is_picture(parsing: &str) -> bool {
 }
 
 /// Row `i`'s name for the image cache: its parsing name, or an archive member's path inside its archive.
-unsafe fn row_key(app: *mut App, i: usize) -> Option<String> {
-    match nav::source(app)? {
+unsafe fn row_key(app: *mut App, t: usize, i: usize) -> Option<String> {
+    match nav::source_of(app, t)? {
         Source::Shell(l) => l.items.get(i).map(|it| it.parsing_name()),
         Source::Archive(a) => a.rows.get(i).map(|e| format!("{}\\{}", a.listing.archive.display(), e.path)),
         Source::Search(s) => s.rows.get(i).map(|r| r.item.parsing_name()),
@@ -764,10 +852,10 @@ unsafe fn row_key(app: *mut App, i: usize) -> Option<String> {
 }
 
 /// From the cache when possible (image index), else queued on the worker (placeholder until it lands).
-unsafe fn request(app: *mut App, i: usize) -> i32 {
-    let Some(parsing) = row_key(app, i) else { return 0 };
+unsafe fn request(app: *mut App, p: &mut dual::PaneRef, i: usize) -> i32 {
+    let Some(parsing) = row_key(app, p.tab, i) else { return 0 };
     let never = (*app).profile.never_thumbnails;
-    let v = &mut (*app).views;
+    let v = &mut *p.views;
     let key = cache_key(v.view, v.size, &parsing);
     if let Some(bmp) = v.cache.get(&key) {
         let index = ImageList_Add(v.normal, bmp, None).max(0);
@@ -780,7 +868,7 @@ unsafe fn request(app: *mut App, i: usize) -> i32 {
         return 0;
     }
     let id = (v.token << 32) | i;
-    match nav::source(app) {
+    match nav::source_of(app, p.tab) {
         Some(Source::Shell(l)) => {
             // These views show pictures as thumbnails and everything else as its icon.
             let icon_only = never || (matches!(v.view, View::Icons | View::Medium | View::Tiles | View::Content) && !is_picture(&parsing));
@@ -815,48 +903,52 @@ unsafe fn request(app: *mut App, i: usize) -> i32 {
 pub(crate) unsafe fn on_thumb_done(app: *mut App) {
     let Some(d) = thumbs::DONE.take((*app).hwnd) else { return };
     let (token, i) = (d.id >> 32, d.id & 0xFFFF_FFFF);
-    let v = &mut (*app).views;
-    let live = v.thumbs.is_some() && token == v.token && v.view.px() > 0;
-    if !live {
+    // The pane whose listing asked: tokens come from one counter, so at most one matches.
+    let pane = [Some(dual::focused(app)), dual::other_list(app).and_then(|l| dual::pane_of(app, l))].into_iter().flatten().find(|p| p.views.token == token);
+    let Some(p) = pane.filter(|p| p.views.thumbs.is_some() && p.views.view.px() > 0) else {
         let _ = DeleteObject(d.bitmap.into());
         return;
-    }
+    };
+    let v = &mut *p.views;
     let bmp = d.bitmap;
     // One whose slot left the window while it rendered (a reload's jump to the end and back) is still cached.
     let shown = v.slots.get(i) == Some(&REQUESTED);
     if shown {
         v.slots[i] = ImageList_Add(v.normal, bmp, None).max(0);
     }
-    let parsing = row_key(app, i);
-    let v = &mut (*app).views;
-    match parsing {
-        Some(p) => v.cache.insert(cache_key(v.view, v.size, &p), bmp),
+    match row_key(app, p.tab, i) {
+        Some(k) => v.cache.insert(cache_key(v.view, v.size, &k), bmp),
         None => {
             let _ = DeleteObject(bmp.into());
         }
     }
     if shown {
-        SendMessageW((*app).list, LVM_REDRAWITEMS, Some(WPARAM(i)), Some(LPARAM(i as isize)));
+        SendMessageW(p.list, LVM_REDRAWITEMS, Some(WPARAM(i)), Some(LPARAM(i as isize)));
     }
 }
 
 /// WM_DESTROY: stop the worker, delete bitmaps already queued for us, free the image lists.
 pub(crate) unsafe fn destroy(app: *mut App) {
     let a = &mut *app;
-    a.views.thumbs = None;
+    destroy_views(&mut a.views);
     thumbs::forget(a.hwnd);
-    a.views.row_icons = None;
     crate::row_icons::FOUND.forget(a.hwnd);
-    if !a.views.normal.is_invalid() {
-        let _ = ImageList_Destroy(Some(a.views.normal));
-        a.views.normal = HIMAGELIST::default();
+}
+
+/// Stops one `Views`' workers and frees its image lists.
+pub(crate) unsafe fn destroy_views(v: &mut Views) {
+    v.thumbs = None;
+    v.row_icons = None;
+    if !v.normal.is_invalid() {
+        let _ = ImageList_Destroy(Some(v.normal));
+        v.normal = HIMAGELIST::default();
     }
-    if let Some(t) = a.views.icon_theme.take() {
+    if let Some(t) = v.icon_theme.take() {
         let _ = ImageList_Destroy(Some(t.list));
     }
-    if !a.views.tall.is_invalid() {
-        let _ = ImageList_Destroy(Some(a.views.tall));
-        a.views.tall = HIMAGELIST::default();
+    if !v.tall.is_invalid() {
+        let _ = ImageList_Destroy(Some(v.tall));
+        v.tall = HIMAGELIST::default();
     }
 }
 
@@ -1085,6 +1177,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tokens_unique_across_views() {
+        let (mut a, mut b) = (Views::new(View::Details), Views::new(View::Icons));
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..1000 {
+            a.renew_token();
+            b.renew_token();
+            assert!(seen.insert(a.token) && seen.insert(b.token));
+        }
+    }
+
+    #[test]
     fn resample_keeps_thin_lines() {
         // A 40 px icon with a one-pixel dark line on every fourth row, down to 32 px: every line is still there.
         let mut src = [255u8; 40 * 40 * 4];
@@ -1192,6 +1295,21 @@ mod tests {
             let p = at(x, yy);
             assert_eq!((0..3).max_by_key(|&k| p[k]).unwrap(), want, "state {state}: {p:?}");
             assert!(p.iter().take(3).all(|&c| c <= p[3]), "premultiplied: {p:?}");
+        }
+    }
+
+    #[test]
+    fn the_check_of_the_always_kept_mark_is_white_over_a_picture() {
+        use rexplorer_core::item::{CLOUD_ONLINE, CLOUD_PINNED};
+        // An opaque orange picture (BGRA), 48 px; the mark at its largest.
+        let (w, h, m) = (48, 48, 24);
+        for (state, white) in [(CLOUD_PINNED, true), (CLOUD_ONLINE, false)] {
+            let mut px: Vec<u8> = (0..w * h).flat_map(|_| [0x00, 0x80, 0xFF, 0xFF]).collect();
+            unsafe { cloud_mark(&mut px, w, h, h - m, m, state) };
+            let whites = px.as_chunks::<4>().0.iter().filter(|p| p[0] > 230 && p[1] > 230 && p[2] > 230).count();
+            assert_eq!(whites > 4, white, "state {state}: {whites} white pixels");
+            // Outside the mark's square the picture is untouched.
+            assert_eq!(&px[..4], &[0x00, 0x80, 0xFF, 0xFF]);
         }
     }
 

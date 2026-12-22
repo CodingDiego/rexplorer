@@ -9,8 +9,8 @@ notes.
 Two crates in one Cargo workspace (`Cargo.toml`).
 
 - `crates/core` (`rexplorer_core`): the headless layer. Shell and COM wrappers (`com.rs`, `folder.rs`, `item.rs`,
-  `tree.rs`, `browser.rs`, `menu.rs`, `icons.rs`, `images.rs`, `preview.rs`), file operations and undo (`undo.rs`),
-  search (`search.rs`, `usn.rs`, `fuzzy.rs`), settings and language (`settings.rs`, `i18n.rs`), install and
+  `tree.rs`, `browser.rs`, `menu.rs`, `icons.rs`, `images.rs`, `preview.rs`), file operations and undo (`undo.rs`; `rename.rs` builds and checks Rename several's names),
+  search (`search.rs`, `usn.rs`, `fuzzy.rs`, `suggest.rs` for the suggestion lists), settings and language (`settings.rs`, `i18n.rs`), install and
   registration (`install.rs`, `register.rs`), elevation (`elevation.rs`), crash handling (`crash.rs`), change
   notifications (`notify.rs`), drag and drop (`dragdrop.rs`) and the accessibility server (`access.rs`).
   `lib.rs` says "No window code lives here". In production code core registers no window class and has no window
@@ -63,6 +63,9 @@ Every thread the program starts (production code; test threads are left out):
 | Folder load | `nav.rs:321` (`navigate`) | MTA, or STA for an `ftp://` place (`nav.rs:322`) | Enumerates and sorts a folder (libraries and archive folders arrive unsorted and are sorted on the UI thread); an `ftp://` listing is parked (`ShellFolder::park`) before its apartment ends and rebound on the UI thread (`ShellFolder::rebind`); queues the result in `nav::ENUM_DONE` and posts `WM_ENUM_DONE` |
 | Search | `source.rs:722` | MTA, `source.rs:723` | Queries the Windows Search index (`core::wsearch`) where it covers the root, walks the rest; queues batches in `source::SEARCH_BATCH` and posts `WM_SEARCH_BATCH` |
 | Thumbnails/icons | `thumbs.rs:70` (`start`) | STA, `thumbs.rs:73` | One long-lived worker fed by a channel; queues bitmaps in `thumbs::DONE` and posts `WM_THUMB_DONE` |
+| SHA-256 column | `own_cols.rs` (`Hashes::start`, on first use) | none | One per window, background priority: reads the files the SHA-256 column asks for (`core::hash`), newest request first; queues each in `own_cols::DONE` and posts `WM_OWN_VALUE` |
+| Copy SHA-256 | `own_cols.rs` (`copy`) | none | One per command: reads the selected files not known yet; queues the clipboard text in `own_cols::DONE` and posts `WM_OWN_VALUE` |
+| Verify copies | `verify.rs` (`start`) | none | One per Paste with "Verify copies" on: reads each copy and its source (`core::verify::run`); queues progress and the result in `verify::VERIFY` and posts `WM_VERIFY` |
 | Row icons | `row_icons.rs:54` (`start`) | STA, `row_icons.rs:59` | One per window: looks up the Details view's row icons, the newest request first, so a slow icon holds neither the folder nor the window (#129); queues each in `row_icons::FOUND` and posts `WM_ROW_ICON` |
 | Sidebar rows | `panes.rs:310` (`refresh_sidebar`) | MTA, `panes.rs:312` | Builds the sidebar rows and their icons (`sidebar_rows`); queues them in `panes::SIDEBAR_ROWS` and posts `WM_SIDEBAR_ROWS` |
 | Quick access pin/unpin | `panes.rs:394` (`quick_access_verb`) | STA, `panes.rs:396` | Runs the shell verb on the Quick access folder (serialized by a lock); posts `WM_QUICK_ACCESS_DONE` |
@@ -111,6 +114,66 @@ working from copies and finding its row again afterwards:
 - `nav::on_enum_done` finds its tab again with `find_tab` after a password prompt.
 - `list::show_menu` returns at once while `App::active_menu` holds a menu. A previous menu's command may still be
   running inside `InvokeCommand`, and its menu object must outlive it.
+
+### Dual pane: the focused pane and the funnel
+
+Dual pane (`dual.rs`) adds a second list. The focused pane is always the one `App.list`, `App.active`, `App.views`
+and `App.view` describe, so every command that follows the focus works unchanged; `Dual` holds the same four fields
+for the other pane (`other`, `list`, `views`, `view`) and `exchange` swaps them when the focus moves. `Dual` is made
+at the first F9 and kept until the window closes (F9 off only hides the second list), so nothing pointing into it
+can dangle.
+
+- **Passive paths** (a list's paint, cell text, icons, thumbnails, info tips, drop mark) take a `PaneRef` found from
+  the sending window with `dual::pane_of` and read only that pane. Thumbnail tokens are global (`Views::renew_token`),
+  so a result finds its pane; a row icon is written into every pane whose tab still holds the row.
+- **The focus rule.** The focus moves only at three gates: a press, the focus or a user-action notification in the
+  other list (gates 1 and 2, `list::subclass`, `list::on_notify`), and the start of a command whose keyboard focus is
+  in the other list (gate 3, `dual::command_gate`). `App.depth` counts the window's and the lists' handlers running
+  (`dual::Enter`); a focus change asked for while a handler is pumping (`depth > 1`) waits in `pending` and is made
+  when the outermost handler returns, and a pane command is refused meanwhile (`dual::gate`). A notification that
+  only echoes a state change in the other list (it lost the focus, a row changed by code) moves nothing, or the focus
+  leaving that list would pull it back.
+- **Lending.** Code written for the focused pane (a load landing, a refresh, a search batch, the skeleton timers)
+  runs for the other pane through `dual::lend`, which exchanges the four fields for the call and back. While lent,
+  the window chrome is left alone (`nav::show_chrome` only for the focused pane), pane commands are refused, clicks
+  on the bars and input messages are dropped, `WM_SIZE` and timers are re-armed, and worker messages other than
+  shell changes, row icons, thumbnails and the heartbeat are posted again when the lend ends.
+- A change notification marks the other pane's tab too, and `TIMER_CHANGE` reloads it through a lend;
+  `nav::refresh` keeps that timer while the other pane's tab still waits for its reload.
+- **Copy and move to the other pane** run `undo::run_sync` on a job thread (STA, counted in `source::JOBS`) with the
+  main window as the copy engine's owner. Its sink records what each copy or move made, so the result is one undo
+  entry (`Op::Created`, `Op::Moved`) recorded at `WM_SYNC_DONE`; one job runs at a time and Ctrl+Z waits for it.
+- The session keeps `split` (the other pane's tab), `split_focus` and `split_ratio`, and `compare_rules`
+  (`content=1` when Compare file contents is on).
+- **The divider** is `Dual.split` (a hit rectangle); `panes::on_button_down` / `on_mouse_move` drag it as the other
+  splitters (`Split::Dual`, `dual::drag_to`), Alt+F9 (`dual::widen`) moves it from the keyboard, and `dual::place`
+  keeps each list at least `MIN_PANE` (160 px at 96 DPI) wide.
+
+### Dual pane: compare and sync
+
+- **Compare** (`compare_view.rs`) reads both folders with `rexplorer_core::compare::compare` (the disk, never the
+  listings) on a worker at background priority, with a generation (`Shown.generation`) that a new compare, a clear
+  or the window's end bumps. The worker also builds the name maps (each side's entries of the compared level by
+  lowercase name to their pair) and the three sync plans, so the window thread only moves one box
+  (`WM_COMPARE_DONE`, `Box<Done>` in `compare_view::DONE`). The state is `Dual.compare` (one per window).
+- **Showing it**: `Own::Compare` (key 61443) is put into both panes' listings after Name while a compare shows
+  (never offered in the column menus), and both lists go to Details through `views::show_view`; `nav::show_source`
+  keeps Details while it shows, `nav::remember_folder` writes neither the column nor Details to folders.txt, and
+  `views::set_view` to another view ends the compare first. A cell, the row tint (`list::draw_item`,
+  `theme::compare_tint`, none in contrast themes) and the info tip line look the row's file name up in its pane's map
+  (`dual::side_of` gives the side of the list being drawn): a resort or a reload finds the same mark.
+- **Differences only** is `Listing.hide` (lowercase names) held back in `nav::apply_filters` beside the header filters,
+  carried over a reload like them.
+- **Recompare and clear**: every `nav::show` posts `WM_COMPARE_CHECK` (`WM_APP+26`), handled outside any lend: a
+  pane showing another folder clears the compare; a new `Listing::id` in either pane (a reload) compares again,
+  keeping the marks until the result lands, except while a sync job runs (it compares again at `WM_SYNC_DONE`, R13).
+- **Sync** (`sync_dialog.rs`): a modal dialog over the plan `compare::plan` made (pure, unit-tested in core) for the
+  direction chosen, shown in an owner-data list. Run hands the steps to `dual::run_job`, the same job thread as Shift+F5.
+  `undo::run_sync` runs two operations: the old files of `Step::Replace` to the Recycle Bin, then the copies; a Replace
+  is copied only once its old file is gone, and an old file whose copy did not happen is restored at once. The entry
+  is `[Recycled, Created, Moved]`, so an undo (newest first) recycles the copies before the old files come back. The
+  copy engine's progress window runs on the job thread with no owner (seen on the hidden desktop): the main window
+  stays enabled and answers, and the result lands when it closes.
 
 ## How worker results return to the UI thread
 
@@ -166,7 +229,15 @@ Custom messages are `WM_APP + n`. The main window's:
 | `WM_ARCHIVE_PASSWORD` | `WM_APP+12` (`source.rs:482`) | Archive job worker | `Box<(PathBuf, bool, ArchiveJob)>` in `source::ARCHIVE_PASSWORD`; the UI thread asks and runs the job again |
 | `WM_CRUMB_ITEMS` | `WM_APP+13` (`main.rs:84`) | Breadcrumb dropdown worker | `CrumbItems` in `ui::CRUMB_ITEMS` |
 | `WM_TAB_RETURN` | `WM_APP+14` (`nav.rs:1588`) | Tab hand-off worker | none; the places of refused tabs wait in a queue (`nav.rs` `take_returned`), and the UI thread drains it and reopens them |
+| `WM_REMOTE_COPY` | `WM_APP+23` (`panes.rs`) | FTP preview copy worker | `(String, u64, PathBuf, File)` in `panes::REMOTE_COPY`: the remote file, its listing, the local copy and the handle that keeps it; kept only while the preview still waits for it (`panes::on_remote_copy`) |
+| `WM_SYNC_DONE` | `WM_APP+24` (`dual.rs`) | Copy or move to the other pane, or a sync (job thread) | `Box<SyncDone>` (the undo entry and a report) in `dual::SYNC_DONE`; `WM_APP+24..27` are dual pane's |
+| `WM_COMPARE_DONE` | `WM_APP+25` (`compare_view.rs`) | The folder compare's worker | `Box<Done>` (the outcome, name maps and sync plans) in `compare_view::DONE` |
+| `WM_COMPARE_CHECK` | `WM_APP+26` (`compare_view.rs`) | `nav::show`, posted to itself | nothing: the compare is cleared or run again outside any lend |
+| `WM_OWN_VALUE` | `WM_APP+28` (`own_cols.rs`) | SHA-256 column and Copy SHA-256 workers | `own_cols::Done` in `own_cols::DONE` |
+| `WM_VERIFY` | `WM_APP+29` (`verify.rs`) | Verify copies worker | `verify::Report` in `verify::VERIFY` |
 | `WM_HEARTBEAT` | `WM_APP+31` (`watchdog.rs:18`) | Hang watchdog | none; the UI thread answers with `watchdog::beat` |
+| `WM_SFTP_COPIED` | `WM_APP+32` (`sftp_view.rs`) | SFTP Copy worker | `Vec<String>`, the fetched files, in `sftp_view::COPIED`; the window thread puts them on the clipboard |
+| `WM_SFTP_CHANGED` | `WM_APP+33` (`sftp_view.rs`) | SFTP upload, rename, delete or new folder worker, when done | `String`, the folder's address, in `sftp_view::CHANGED`; the tabs showing it are marked changed and `TIMER_CHANGE` reloads the one in each pane (`WM_APP+32..35` are SFTP's) |
 
 Others, owned by one control: `PV_READY` `WM_APP+0x51` and `PV_DIMS` `WM_APP+0x52` (preview pane, payloads in its
 `READY` and `DIMS` mailboxes, `preview_pane.rs:31-36`); `HM_ICON` `WM_APP+0x50` (Home control, payloads in `ICONS`,
@@ -190,7 +261,10 @@ otherwise.
 `WM_COMMAND` runs a command only when it comes from a menu or an accelerator, or is a plain click on one of
 rexplorer's toolbars (`main.rs` `is_command`). Child controls also send `WM_COMMAND` notifications: the list's
 rename edit has control id 1, the same number as the Back command, and before 1.0.0-rc.1 each character typed in
-it ran Back. A rename commit follows the item the edit was opened on, not its row (`list::edit_row`).
+it ran Back. A rename commit follows the item the edit was opened on, not its row (`list::edit_row`). The window
+takes a `WM_COMMAND` with the id of the address bar (100), the status bar (106) or the search box (109) as that
+control's, so no command may use those ids (`keys::tests::command_ids_clear_of_control_ids`); dual pane's commands
+are 101-105.
 
 ## Timers
 
@@ -223,12 +297,14 @@ hold on Back / Forward) in `toolbar.rs`, `TIMER_RELOAD` in `desktop_icons.rs`).
 Owner-drawn windows with their own window classes. Each registers its class once. Those that tell their parent
 about user actions with `WM_NOTIFY` (`RexTabs`, `RexCrumbs`, `RexSidebar`, `RexHome`, `RexPalette`) send it through
 `access::send_own`. The tabs, toolbar, crumbs, sidebar, status bar, Home, preview and palette answer the
-accessibility server through `access.rs` (`WM_ACC_ITEMS`).
+accessibility server through `access.rs` (`WM_ACC_ITEMS`), and so does the suggestion list.
 
 `RexTabs` (`tabs.rs`), `RexToolbar` (`toolbar.rs`), `RexCrumbs` (`breadcrumb.rs`, the address bar), `RexSidebar`
 (`sidebar.rs`), `RexStatus` (`statusbar.rs`), `RexHome` (`home.rs`, the Home page), `RexPreview`
-(`preview_pane.rs`), `RexPalette` (`palette.rs`, the command palette), `RexConnect` (`connect.rs`, the connect
-dialog) and `RexOptList` inside `RexFolderOptions` (`folder_options.rs`). The file list is a system list-view
+(`preview_pane.rs`), `RexPalette` (`palette.rs`, the command palette), `RexSuggest` (`suggest_list.rs`, the
+suggestions under the address bar and the search box: a popup that never takes the keyboard; `main.rs`'s message
+loop hands it the boxes' keys before the accelerators), `RexConnect` (`connect.rs`, the connect
+dialog), `RexRenameSeveral` (`rename_dialog.rs`, Rename several) and `RexOptList` inside `RexFolderOptions` (`folder_options.rs`). The file list is a system list-view
 (`ICC_LISTVIEW_CLASSES`, `main.rs:424`) that `list.rs` draws and subclasses. Colors and metrics come from
 `theme.rs`; text comes from `i18n.rs`.
 
@@ -317,7 +393,8 @@ dialog) and `RexOptList` inside `RexFolderOptions` (`folder_options.rs`). The fi
 - Outside-observable signals: the main window carries the properties `rexplorer.painted` (tick count of the first
   paint, kept), `rexplorer.loads` (finished folder loads) and `rexplorer.loadtick` (tick of the last load), set by
   `instance::signal_painted` / `signal_loaded`, and `rexplorer.slowest` / `rexplorer.slowestmsg` (the slowest
-  UI-thread message so far, in ms, and which one), set by `instance::signal_slowest` from `watchdog::timed`.
+  UI-thread message so far, in ms, and which one), set by `instance::signal_slowest` from `watchdog::timed`. `rexplorer.hashed`
+  counts the files the SHA-256 column has read (`instance::signal_hashed`).
   `scripts\budgets.ps1` reads them; keep them when changing paint, load or message loop code.
 - Sidebar: `panes::refresh_sidebar` builds the rows on a worker (`panes::sidebar_rows`), one build at a time.
   Favorites lists the profile's bookmarks, then Quick Access's pinned folders, then its frequent folders, in the
@@ -349,6 +426,62 @@ dialog) and `RexOptList` inside `RexFolderOptions` (`folder_options.rs`). The fi
   first strong letter wants another reading order than the DC's own (a mirrored DC already reads right to left); a menu anchored on a screen rectangle uses `rtl::menu_x`. The
   helpers must not run before `i18n::init` in `main`, or the table freezes to English.
 
+## Own columns
+
+Columns rexplorer works out itself, shown in Details beside the shell's: `crates/app/src/own_cols.rs`. Three exist now:
+SHA-256 (key 61440), Tags (61441), Note (61442) and the dual-pane Compare column (61443, never offered in the menus: compare_view.rs adds it). They share
+this and nothing else:
+
+- An own column is a variant of `own_cols::Own`. Its key, `Own::index()`, is `own_cols::BASE` (0xF000) plus the
+  variant's number, a shell column index no folder has (core's `all_columns` asks up to 1000) and within 16 bits
+  (the header menu's ids are 1 + index below 0x10001). The whole range `BASE..=0xFFFE` is own (`is_own`), also for
+  keys a newer build adds. The listing keeps it in `Listing::columns` as a `Column` (`Own::column`: title, width in
+  characters) and in `layout` like any shell column, so `folders.txt` stores it as `61440:width`. An older build
+  parses that line as before, asks its folder for index 61440 (`columns_at`), gets nothing, and leaves the column
+  out of its header; it writes the line back unchanged (unit test `an_own_column_in_folders_txt_reads_both_ways`,
+  and the before exe, 2026-12-21).
+- Where it is offered: `own_cols::offered(parsing name)` (file system folders only). The pools that list columns call
+  it: the header menu (`commands::menu_pool`), More... (`commands::more_columns`) and the folder load
+  (`nav.rs`, before `extra_wanted`, so a remembered own column is kept and never asked of the shell). To offer a
+  column only in some places, decide it there.
+- Never sorted, grouped or filtered by: a header click beeps (`list::on_column_click`), and the Sort menu, the
+  header filter and its glyph leave `is_own` columns out. Its values come later than the list wants them.
+- Text: `source::row_text` sends a cell of an own column to `own_cols::text(app, pane, own, row, item copy)` (`pane`: the
+  `dual::PaneRef` of the list being drawn, which in dual pane may be the other one) before the shell is asked and without the row's cell cache, because a pending value changes. `text` must not read the disk or
+  wait. Add a `match` arm per variant: return what is known now, and for the rest queue work (only when
+  `near_screen(pane.list, row)`, the rows on screen and a screen around them) and return a pending text. A value that needs
+  no work (a note read once with the folder, a compare result) is simply returned.
+- A value that arrives: a worker queues it in `own_cols::DONE` (`Done`, add a variant; carry the id of the worker's
+  state, as `Done::Value(id, ..)` does) and posts `WM_OWN_VALUE`; `on_value` gives it to the pane whose worker made
+  it (`dual::all_views`, focused or not) and stores it and redraws the rows near the screen that show it (`LVM_REDRAWITEMS`). The list asks for the
+  text again; screen readers read it through the list's own MSAA as any cell.
+- Cancel: `own_cols::shown` runs when a tab's listing is shown and when its columns change; work for another folder
+  or a hidden column stops there (`State::showing`). A reload of the same folder keeps it. A shell change
+  notification for an item drops its values (`own_cols::forget`, from `views::forget_changed`).
+- The state lives in `views.own` (`own_cols::State`), so each pane of dual pane has its own. Give a new column its
+  own field there next to `sha`. `own_cols::forget(views, ..)` runs for both panes.
+- Tags and Note need no worker: their `text` arm reads `App.tags` (`tags::Store`, one per window: both panes of dual pane read and change the same one), which holds the whole of
+  `tags.txt` in memory. Like SHA-256 they are not sorted or grouped by: the sort goes to the shell's `CompareIDs`
+  with the column's key (and into folders.txt, where an older build hands it to the shell), so sorting by them needs
+  a comparison of rexplorer's own first.
+
+## Tags and notes
+
+`crates/core/src/tags.rs` is the format and the rules: `tags.txt` beside folders.txt, a `format=` line, then
+`stamp<TAB>tags<TAB>note<TAB>path` per item (the note's `\`, line breaks and tabs escaped, the path last), keyed by
+the lowercase path, limits checked on input and again on load (a line that breaks one is skipped), at most 20,000
+items (the oldest `stamp` goes). A change is a `Change` (`Set` or `Move`, which also moves every key below a folder).
+`crates/app/src/tags.rs` keeps the window's copy (`App.tags`): it reads the file again when its last write time
+differs from what the window last read or wrote (a listing shown, the window activated, a command, a search), and a
+change reads it again, replays the changes not written yet and the new one over it and writes it atomically, so two
+windows keep each other's changes, as folders.txt does. A file of a newer format is never written and the feature is
+read only; one that cannot be read keeps the changes in the window until a write works. Undo is `Op::Tags(Saved)`,
+put back by `list::undo_step` itself (no file is touched). Keys follow rexplorer's own renames (F2, Rename several,
+the renames and moves an undo did) and the shell's `SHCNE_RENAMEITEM` / `SHCNE_RENAMEFOLDER` of a folder a tab
+watches (`ChangeWatch::acknowledge_event`); the same move seen twice writes once. `tag:` in the search box is
+`query::Test::Tag`, answered from the `Tagged` copy (paths and tags, no notes) the window hands the query
+(`Query::with_tags`); the indexes cannot say it, so it is checked on each row they give, as the other filters are.
+
 ## Rules that keep the UI thread free
 
 1. Anything that can touch the disk, the network or a shell extension runs on a worker: folder enumeration, icons,
@@ -363,6 +496,8 @@ dialog) and `RexOptList` inside `RexFolderOptions` (`folder_options.rs`). The fi
    - The paste plan of a context menu, read only when the clipboard holds files (`list::show_menu`).
    - Small local checks: `std::path::Path::exists` in `source::prune_search`, `archive_view::shown` in
      `views::request`.
+   - tags.txt, read when it changed and written once per change (`tags.rs`, marked `shortcut:`), as folders.txt is
+     written.
 2. Workers return results with a mailbox and `PostMessageW`, never `SendMessageW`. A sent message would block the
    worker until the UI thread is free and can deadlock with a worker waiting on the UI. No posted message carries
    a pointer. The only sends that carry one (`WM_ACC_ITEMS`, a control's `WM_NOTIFY`) go through

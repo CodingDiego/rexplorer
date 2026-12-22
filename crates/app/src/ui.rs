@@ -74,7 +74,10 @@ pub(crate) unsafe fn create_children(app: *mut App) -> Result<()> {
     let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
     (*app).strip = tabs::create(hwnd, ID_TABS)?;
     let (back, forward, up, refresh) = (tip("tb.back", "Alt+Left"), tip("tb.forward", "Alt+Right"), tip("tb.up", "Alt+Up"), tip("tb.refresh", "F5"));
-    (*app).nav = toolbar::create(hwnd, ID_NAV, &[(0xE72B, CMD_BACK, &back), (0xE72A, CMD_FORWARD, &forward), (0xE74A, CMD_UP, &up), (0xE72C, CMD_REFRESH, &refresh)])?;
+    let stop = tip("tb.stop", "Esc");
+    (*app).nav = toolbar::create(hwnd, ID_NAV, &[(0xE72B, CMD_BACK, &back), (0xE72A, CMD_FORWARD, &forward), (0xE74A, CMD_UP, &up), (0xE72C, CMD_REFRESH, &refresh), (0xE711, CMD_STOP, &stop)])?;
+    // Shown in Refresh's place only while a load runs (nav::update_chrome).
+    toolbar::set_visible((*app).nav, CMD_STOP, false);
     let _ = SetWindowTextW((*app).nav, &HSTRING::from(tr("tb.nav_name"))); // the accessible name
     toolbar::set_group((*app).nav, &[CMD_BACK, CMD_FORWARD]);
     toolbar::set_hold((*app).nav, &[CMD_BACK, CMD_FORWARD]);
@@ -110,9 +113,7 @@ pub(crate) unsafe fn create_children(app: *mut App) -> Result<()> {
         Some(hinst),
         None,
     )?;
-    // wparam 1: the cue stays visible while the box has the focus and is empty.
-    let cue = HSTRING::from(tr("tb.search_cue"));
-    SendMessageW((*app).search, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(cue.as_ptr() as isize)));
+    // The prompt ("Search") is painted by `source::search_subclass` while the box is empty and unfocused.
     // Neither box has a label next to it, so screen readers would announce a nameless edit (#25).
     let _ = rexplorer_core::access::set_name((*app).search, tr("tb.search_cue"));
     let _ = rexplorer_core::access::set_name((*app).addr, tr("tb.address_name"));
@@ -126,32 +127,9 @@ pub(crate) unsafe fn create_children(app: *mut App) -> Result<()> {
     if (*app).session.show_sidebar {
         let _ = ShowWindow((*app).sidebar, SW_SHOW);
     }
-    let list_style = LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_EDITLABELS | LVS_SHAREIMAGELISTS;
-    (*app).list = CreateWindowExW(
-        WINDOW_EX_STYLE(0),
-        WC_LISTVIEWW,
-        PCWSTR::null(),
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(list_style),
-        0,
-        0,
-        0,
-        0,
-        Some(hwnd),
-        Some(HMENU(ID_LIST as *mut c_void)),
-        Some(hinst),
-        None,
-    )?;
-    // The profile's styles come from sync_list_style (after apply_theme: WM_THEMECHANGED replaces the state list).
-    let ex = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP;
-    SendMessageW((*app).list, LVM_SETEXTENDEDLISTVIEWSTYLE, Some(WPARAM(0)), Some(LPARAM(ex as isize)));
-    let _ = SetWindowSubclass((*app).list, Some(list::subclass), 1, app as usize);
-    let _ = rexplorer_core::access::set_name((*app).list, tr("tb.items_name"));
-    let header = HWND(SendMessageW((*app).list, LVM_GETHEADER, None, None).0 as *mut c_void);
-    // The header only reports a hot column (draw_header's hover fill) with HDS_HOTTRACK, which the ListView leaves off.
-    SetWindowLongPtrW(header, GWL_STYLE, GetWindowLongPtrW(header, GWL_STYLE) | HDS_HOTTRACK as isize);
-    let _ = SetWindowSubclass(header, Some(list::header_subclass), 1, app as usize);
-    list::register_drop(app);
+    (*app).list = create_list(app, ID_LIST, true)?;
     (*app).home = home::create(hwnd, ID_HOME)?;
+    (*app).usage = crate::usage::create(app, hwnd, ID_USAGE)?;
     list::register_folder_drops(app);
     panes::create_preview(app)?;
     if (*app).session.show_preview || (*app).session.show_details {
@@ -168,22 +146,45 @@ pub(crate) unsafe fn create_children(app: *mut App) -> Result<()> {
     Ok(())
 }
 
-/// The key handling of the search box and the address bar; the word-delete keys outermost.
-unsafe fn attach_edits(app: *mut App) {
-    let _ = SetWindowSubclass((*app).search, Some(source::search_subclass), 2, app as usize);
-    edit::attach((*app).search);
-    edit::attach((*app).addr);
+/// A file list: owner data, our subclasses, its accessible name and drop target. The second pane's is made the same
+/// way (`dual::set_on`), hidden until it is laid out.
+pub(crate) unsafe fn create_list(app: *mut App, id: usize, visible: bool) -> Result<HWND> {
+    let hinst: HINSTANCE = GetModuleHandleW(None)?.into();
+    let list_style = LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_EDITLABELS | LVS_SHAREIMAGELISTS;
+    let list = CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        WC_LISTVIEWW,
+        PCWSTR::null(),
+        WS_CHILD | if visible { WS_VISIBLE } else { WINDOW_STYLE(0) } | WS_TABSTOP | WINDOW_STYLE(list_style),
+        0,
+        0,
+        0,
+        0,
+        Some((*app).hwnd),
+        Some(HMENU(id as *mut c_void)),
+        Some(hinst),
+        None,
+    )?;
+    // The profile's styles come from sync_list_style (after apply_theme: WM_THEMECHANGED replaces the state list).
+    let ex = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_HEADERDRAGDROP;
+    SendMessageW(list, LVM_SETEXTENDEDLISTVIEWSTYLE, Some(WPARAM(0)), Some(LPARAM(ex as isize)));
+    let _ = SetWindowSubclass(list, Some(list::subclass), 1, app as usize);
+    let _ = rexplorer_core::access::set_name(list, tr("tb.items_name"));
+    let header = HWND(SendMessageW(list, LVM_GETHEADER, None, None).0 as *mut c_void);
+    // The header only reports a hot column (draw_header's hover fill) with HDS_HOTTRACK, which the ListView leaves off.
+    SetWindowLongPtrW(header, GWL_STYLE, GetWindowLongPtrW(header, GWL_STYLE) | HDS_HOTTRACK as isize);
+    let _ = SetWindowSubclass(header, Some(list::header_subclass), 1, app as usize);
+    list::register_drop(app, list);
+    Ok(list)
 }
 
-/// The two boxes' drop-downs of suggestions, after the first paint: loading the system's takes a tenth of the startup.
-/// Our key handling goes back on top of theirs, so Escape reaches the search box's first (it closes an open list).
-pub(crate) unsafe fn attach_drop_downs(app: *mut App) {
-    let _ = RemoveWindowSubclass((*app).search, Some(source::search_subclass), 2);
-    edit::detach((*app).search);
-    edit::detach((*app).addr);
-    let _ = edit::search_suggestions((*app).search, app);
-    let _ = edit::autocomplete((*app).addr);
-    attach_edits(app);
+/// The key handling of the search box and the address bar; the word-delete keys, then the suggestion list, outermost.
+unsafe fn attach_edits(app: *mut App) {
+    let _ = SetWindowSubclass((*app).search, Some(source::search_subclass), 2, app as usize);
+    for edit in [(*app).search, (*app).addr] {
+        edit::attach(edit);
+        suggest_list::attach(app, edit);
+    }
 }
 
 /// The list's extended styles that follow the profile: single click with its underlining, check boxes.
@@ -197,8 +198,15 @@ pub(crate) fn list_ex(p: &Profile) -> u32 {
 
 /// Sets the profile's extended list styles; the check boxes' state images come from our own dispinfo answers.
 pub(crate) unsafe fn sync_list_style(app: *mut App) {
+    sync_list_style_of(app, (*app).list);
+    if let Some(l) = crate::dual::other_list(app) {
+        sync_list_style_of(app, l);
+    }
+}
+
+/// `sync_list_style` for one list.
+pub(crate) unsafe fn sync_list_style_of(app: *mut App, list: HWND) {
     let p = &(*app).profile;
-    let list = (*app).list;
     // The control owns the state image list it holds even with LVS_SHAREIMAGELISTS: it destroys it when the check
     // box style is cleared or the theme changes. So each list we hand it is a fresh one, never kept on our side.
     SendMessageW(list, LVM_SETEXTENDEDLISTVIEWSTYLE, Some(WPARAM(LIST_EX_PROFILE as usize)), Some(LPARAM(list_ex(p) as isize)));
@@ -258,9 +266,13 @@ pub(crate) unsafe fn check_images(t: &Theme, dpi: i32) -> HIMAGELIST {
 
 pub(crate) unsafe fn apply_theme(app: *mut App) {
     let t = &(*app).theme;
+    theme::set_line_font(t);
     theme::set_menu_theme(t.dark);
     theme::apply_window((*app).hwnd, t);
     theme::apply_list((*app).list, t);
+    if let Some(l) = crate::dual::other_list(app) {
+        theme::apply_list(l, t);
+    }
     theme::apply_control((*app).addr, t);
     theme::apply_control((*app).search, t);
     tabs::set_theme((*app).strip, t);
@@ -270,6 +282,7 @@ pub(crate) unsafe fn apply_theme(app: *mut App) {
     toolbar::set_theme((*app).tools, t);
     toolbar::set_theme((*app).cmdbar, t);
     home::set_theme((*app).home, t);
+    crate::usage::set_theme((*app).usage, t);
     statusbar::set_theme((*app).status, t);
     preview_pane::set_theme((*app).panes.preview, t);
     // The preview's text Edit (its scroll bar) follows the theme too.
@@ -307,7 +320,7 @@ pub(crate) unsafe fn apply_font(app: *mut App) {
     let font = theme::ui_font(&(*app).theme, GetDpiForWindow((*app).hwnd));
     let a = &*app;
     // The two glyph toolbars take it for their tooltips.
-    for h in [a.list, a.addr, a.search, a.strip, a.crumbs, a.status, a.sidebar, a.cmdbar, a.home, a.nav, a.tools] {
+    for h in [a.list, a.addr, a.search, a.strip, a.crumbs, a.status, a.sidebar, a.cmdbar, a.home, a.usage, a.nav, a.tools].into_iter().chain(a.dual.as_ref().map(|d| d.list)) {
         SendMessageW(h, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
     }
     if !(*app).font.is_invalid() {
@@ -323,13 +336,18 @@ pub(crate) unsafe fn rescale(app: *mut App) {
     use windows::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RedrawWindow};
     apply_font(app);
     sync_list_style(app);
-    views::rebuild_tall(app);
-    if let Some(s) = nav::source(app) {
-        nav::set_columns(app, &s.columns());
-        nav::apply_layout(app);
-    }
-    views::apply(app);
-    list::refresh_group_band(app);
+    let rescale_list = |app: *mut App| {
+        views::rebuild_tall(app);
+        if let Some(s) = nav::source(app) {
+            nav::set_columns(app, &s.columns());
+            nav::apply_layout(app);
+        }
+        views::apply(app);
+        list::refresh_group_band(app);
+    };
+    rescale_list(app);
+    // Dual pane: the other list's rows, columns and remembered widths follow the new scale too.
+    crate::dual::lend(app, rescale_list);
     // Sidebar icons are made for one display scale.
     panes::refresh_sidebar(app);
     layout(app);
@@ -340,27 +358,39 @@ pub(crate) unsafe fn layout(app: *mut App) {
     let mut rc = RECT::default();
     let _ = GetClientRect((*app).hwnd, &mut rc);
     let dpi = GetDpiForWindow((*app).hwnd);
-    // Bar heights hold text, so they follow the Windows text size too; widths and glyphs stay at `dpi`.
-    let tdpi = theme::text_dpi(dpi);
     let (w, pad) = (rc.right, scale(PAD, dpi));
-    let th = tabs::height(tdpi);
+    // Bars hold one line of text: the measured line grows them, not their whitespace (theme::band). When the window
+    // is too short for a list header, two rows and a scroll bar under them, the bands keep only 4 px a side around
+    // their controls and the controls 2 px around their line.
+    let show_status = (*app).profile.show_status;
+    let sh = if show_status { statusbar::height(dpi) } else { 0 };
+    let (mut th, mut hh, mut nh) = (tabs::height(dpi), theme::band(HEADER_H, 16, dpi), theme::band(CONTROL_H, 8, dpi));
+    let need = theme::band(32, 8, dpi) + 2 * views::row_px(dpi) + windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CYHSCROLL, dpi);
+    if rc.bottom - sh - th - 2 * hh < need {
+        let line = theme::line(dpi);
+        nh = nh.min(line + scale(4, dpi));
+        hh = hh.min(nh + scale(8, dpi));
+        th = th.min(line + scale(8, dpi));
+    }
     let _ = MoveWindow((*app).strip, 0, 0, w, th, true);
 
-    // The header bar: 32 px controls centered in 44 px.
-    let (hh, nh) = (scale(HEADER_H, tdpi), scale(CONTROL_H, tdpi));
+    // The header bar: its controls centered in it.
     let y = th + (hh - nh) / 2;
     let nw = toolbar::width((*app).nav);
     let tw = toolbar::width((*app).tools);
     let _ = MoveWindow((*app).nav, pad, y, nw, nh, true);
     let _ = MoveWindow((*app).tools, (w - pad - tw).max(0), y, tw, nh, true);
     let cx = 2 * pad + nw;
-    // The search field keeps 220 px right of the path bar; the path bar gives way first on a narrow window.
-    let sw = scale(SEARCH_W, dpi).min((w - tw - 3 * pad - cx).max(0));
-    let cw = (w - tw - 3 * pad - sw - cx).max(0);
+    // The search field keeps 220 px right of the path bar; below 160 px of path bar it gives up to 92 of them, then
+    // the path bar gives way (its own overflow).
+    let room = (w - tw - 3 * pad - cx).max(0);
+    let sw = scale(SEARCH_W, dpi).min(room);
+    let sw = sw.min((room - scale(160, dpi)).max(scale(128, dpi))).min(room);
+    let cw = (room - sw).max(0);
     let _ = MoveWindow((*app).crumbs, cx, y, cw, nh, true);
     // A single-line Edit draws its text at the top, so size it to one line and center it in the field,
     // right of the breadcrumb's icon (8 + 16 + 4 px).
-    let eh = (*app).theme.font_size * tdpi as i32 / 72 * 4 / 3 + scale(4, dpi);
+    let eh = theme::line(dpi) + scale(2, dpi);
     let ex = scale(28, dpi);
     let _ = MoveWindow((*app).addr, cx + ex, y + (nh - eh) / 2, (cw - ex - 2 * pad).max(0), eh, true);
     // The search Edit sits in a rounded field the window paints, right of a magnifier glyph.
@@ -376,15 +406,39 @@ pub(crate) unsafe fn layout(app: *mut App) {
     // The command bar: a second 44 px row, its spacer pushing Preview to the right edge.
     let _ = MoveWindow((*app).cmdbar, pad, th + hh + (hh - nh) / 2, (w - 2 * pad).max(0), nh, true);
 
-    let show_status = (*app).profile.show_status;
-    let sh = if show_status { statusbar::height(tdpi) } else { 0 };
     let _ = ShowWindow((*app).status, if show_status { SW_SHOW } else { SW_HIDE });
     let _ = MoveWindow((*app).status, 0, rc.bottom - sh, w, sh, true);
+    let lists = [Some((*app).list), crate::dual::other_list(app)].map(|l| l.filter(|&l| IsWindowVisible(l).as_bool()));
+    let shown = lists.map(|l| l.and_then(|l| shown_focus_row(l)));
     panes::layout(app, th + 2 * hh, rc.bottom - sh, w);
+    nav::resize_defaults(app, (*app).list, (*app).active);
+    if let (Some(list), Some(tab)) = (crate::dual::other_list(app), crate::dual::other_tab(app)) {
+        nav::resize_defaults(app, list, tab);
+    }
+    // A focused (else first selected) row that was in view stays wholly in view after the resize.
+    for (l, i) in lists.into_iter().zip(shown) {
+        if let (Some(l), Some(i)) = (l, i) {
+            SendMessageW(l, LVM_ENSUREVISIBLE, Some(WPARAM(i as usize)), Some(LPARAM(0)));
+        }
+    }
 }
 
-/// The window keyboard focus goes to for the active tab: the Home page when it shows, else the list.
+/// The list's focused row (else its first selected one) when some of it is in view.
+unsafe fn shown_focus_row(list: HWND) -> Option<i32> {
+    let next = |flags: u32| SendMessageW(list, LVM_GETNEXTITEM, Some(WPARAM(usize::MAX)), Some(LPARAM(flags as isize))).0 as i32;
+    let i = Some(next(LVNI_FOCUSED)).filter(|&i| i >= 0).or_else(|| Some(next(LVNI_SELECTED)).filter(|&i| i >= 0))?;
+    let mut r = RECT { left: LVIR_BOUNDS as i32, ..Default::default() };
+    let mut c = RECT::default();
+    let _ = GetClientRect(list, &mut c);
+    let got = SendMessageW(list, LVM_GETITEMRECT, Some(WPARAM(i as usize)), Some(LPARAM(&mut r as *mut RECT as isize))).0 != 0;
+    (got && r.bottom > c.top && r.top < c.bottom).then_some(i)
+}
+
+/// The window keyboard focus goes to for the active tab: the Home page or Disk usage when it shows, else the list.
 pub(crate) unsafe fn view_hwnd(app: *mut App) -> HWND {
+    if IsWindowVisible((*app).usage).as_bool() {
+        return (*app).usage;
+    }
     if IsWindowVisible((*app).home).as_bool() { (*app).home } else { (*app).list }
 }
 
@@ -399,10 +453,11 @@ fn next_pane(at: Option<usize>, n: usize, back: bool) -> usize {
 
 /// The panes in F6 order; the crumbs, the left panes (sidebar, folder tree), the strip and the toolbars (navigation,
 /// tools, command bar) are left out when hidden.
-fn panes_in_order<T>(view: T, crumbs: Option<T>, addr: T, search: T, left: [Option<T>; 2], strip: Option<T>, bars: [Option<T>; 3]) -> Vec<T> {
+#[allow(clippy::too_many_arguments)] // one per pane, in the F6 order: a struct would only rename them
+fn panes_in_order<T>(view: T, second: Option<T>, crumbs: Option<T>, addr: T, search: T, left: [Option<T>; 2], strip: Option<T>, bars: [Option<T>; 3]) -> Vec<T> {
     let [nav, tools, cmds] = bars;
     let [side, tree] = left;
-    [Some(view), crumbs, Some(addr), Some(search), side, tree, strip, nav, tools, cmds].into_iter().flatten().collect()
+    [Some(view), second, crumbs, Some(addr), Some(search), side, tree, strip, nav, tools, cmds].into_iter().flatten().collect()
 }
 
 /// Moves the keyboard focus (F6, Tab) around the view, the breadcrumb, the address bar, the search box, the left
@@ -415,11 +470,21 @@ pub(crate) unsafe fn cycle_focus(app: *mut App, back: bool) {
     // The address Edit covers the breadcrumb while it is shown.
     let crumbs = shown((*app).crumbs).filter(|_| !IsWindowVisible((*app).addr).as_bool());
     let bars = [(*app).nav, (*app).tools, (*app).cmdbar].map(shown);
-    let panes = panes_in_order(view, crumbs, (*app).addr, (*app).search, left, shown((*app).strip), bars);
+    // Dual pane: the first pane's view, then the second's, whichever has the focus.
+    let (view, second) = match (crate::dual::other_list(app), crate::dual::on(app).map(|d| d.focused)) {
+        (Some(other), Some(crate::dual::Side::Second)) => (other, Some(view)),
+        (other, _) => (view, other),
+    };
+    let panes = panes_in_order(view, second, crumbs, (*app).addr, (*app).search, left, shown((*app).strip), bars);
     let focus = GetFocus();
     let at = panes.iter().position(|&h| h == focus || IsChild(h, focus).as_bool());
     let h = panes[next_pane(at, panes.len(), back)];
-    if h == (*app).addr {
+    if crate::dual::other_list(app) == Some(h) {
+        // The other pane becomes the focused one first: its Home page or Disk usage may show in its place.
+        if crate::dual::focus_list(app, h) {
+            let _ = SetFocus(Some(source::browser_hwnd(app).unwrap_or_else(|| view_hwnd(app))));
+        }
+    } else if h == (*app).addr {
         show_edit(app);
     } else {
         let _ = SetFocus(Some(h));
@@ -449,12 +514,18 @@ pub(crate) unsafe fn paint(app: *mut App) {
     let dc = BeginPaint(hwnd, &mut ps);
     let t = &(*app).theme;
     FillRect(dc, &ps.rcPaint, (*app).brushes.background);
+    crate::dual::paint(app, dc);
     let f = (*app).search_field;
     if f.right > f.left {
         let dpi = GetDpiForWindow(hwnd);
         theme::fill_round(dc, &f, t.surface, scale(8, dpi));
-        if t.contrast.is_some() {
-            theme::outline_round(dc, &f, t.text, scale(8, dpi), 1);
+        // A 1 px edge, the secondary text under the pointer, 2 px in the focus colour while the box has the focus.
+        let edge = RECT { right: f.right - 1, bottom: f.bottom - 1, ..f };
+        if GetFocus() == (*app).search {
+            theme::outline_round(dc, &edge, theme::focus_color(t, t.surface), scale(8, dpi), scale(2, dpi).max(1));
+        } else {
+            let hot = if (*app).search_hot { t.contrast.map_or(t.secondary_text, |c| c.hot) } else { theme::field_edge(t) };
+            theme::outline_round(dc, &edge, hot, scale(8, dpi), 1);
         }
         let glyphs = theme::icon_font(dpi, 16);
         let old = SelectObject(dc, glyphs.into());
@@ -467,9 +538,7 @@ pub(crate) unsafe fn paint(app: *mut App) {
         let _ = DeleteObject(glyphs.into());
     }
     let _ = EndPaint(hwnd, &ps);
-    if crate::instance::signal_painted(hwnd) {
-        SetTimer(Some(hwnd), crate::TIMER_DROP_DOWNS, 1, None);
-    }
+    crate::instance::signal_painted(hwnd);
 }
 
 // ---- address Edit over the breadcrumb ----------------------------------------------------------
@@ -566,8 +635,7 @@ const QUICK: usize = 0x1000;
 /// and returns the picked id, 0 when dismissed.
 pub(crate) unsafe fn popup(app: *mut App, entries: &[(usize, String)], checked: &[usize], x: i32, y: i32) -> usize {
     let Ok(menu) = CreatePopupMenu() else { return 0 };
-    let check = if checked.is_empty() { None } else { check_bitmap((*app).hwnd) };
-    for (pos, (id, text)) in entries.iter().enumerate() {
+    for (id, text) in entries {
         if *id == 0 {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         } else if *id == HEADING {
@@ -577,16 +645,10 @@ pub(crate) unsafe fn popup(app: *mut App, entries: &[(usize, String)], checked: 
             let h = HSTRING::from(text.as_str());
             let mark = if checked.contains(id) { MF_CHECKED } else { MF_UNCHECKED };
             let _ = AppendMenuW(menu, MF_STRING | mark, *id, PCWSTR(h.as_ptr()));
-            if let (true, Some(b)) = (mark == MF_CHECKED, check) {
-                set_check(menu, pos, b);
-            }
         }
     }
     let picked = track(menu, (*app).hwnd, x, y);
     let _ = DestroyMenu(menu);
-    if let Some(b) = check {
-        let _ = DeleteObject(b.into());
-    }
     picked
 }
 
@@ -665,12 +727,6 @@ pub(crate) unsafe fn build_menu(owner: HWND, entries: &[Entry], bitmaps: &mut Ve
             build_menu(owner, &e.sub, bitmaps).0 as usize
         };
         let _ = AppendMenuW(menu, flags, id, PCWSTR(text.as_ptr()));
-        if e.checked
-            && let Some(b) = check_bitmap(owner)
-        {
-            bitmaps.push(b);
-            set_check(menu, pos, b);
-        }
         if e.glyph != 0
             && let Some(b) = glyph_bitmap(owner, e.glyph) {
                 bitmaps.push(b);
@@ -692,18 +748,6 @@ pub(crate) unsafe fn pick_entries(app: *mut App, entries: &[Entry], x: i32, y: i
         let _ = DeleteObject(b.into());
     }
     picked.checked_sub(rexplorer_core::menu::OWN_FIRST as usize)
-}
-
-/// The check mark at Windows' text size, for menus: Windows draws its own at the system size whatever the text
-/// size. None at 100 %, where the system's mark is kept.
-unsafe fn check_bitmap(owner: HWND) -> Option<HBITMAP> {
-    (theme::text_scale() > 100).then(|| glyph_at(0xE73E, theme::text_dpi(GetDpiForWindow(owner)))).flatten()
-}
-
-/// Item `pos` of `menu` shows `bitmap` (a premultiplied DIB, so its alpha holds) for its check mark.
-unsafe fn set_check(menu: HMENU, pos: usize, bitmap: HBITMAP) {
-    let mii = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_CHECKMARKS, hbmpChecked: bitmap, ..Default::default() };
-    let _ = SetMenuItemInfoW(menu, pos as u32, true, &mii);
 }
 
 unsafe fn glyph_bitmap(owner: HWND, glyph: u16) -> Option<HBITMAP> {
@@ -835,8 +879,11 @@ pub(crate) unsafe fn more_menu(app: *mut App) {
         (CMD_SELECT_ALL as usize, hinted("menu.more.select_all", "Ctrl+A")),
         (CMD_SELECT_NONE as usize, tr("menu.more.select_none").to_string()),
         (CMD_INVERT as usize, hinted("menu.more.invert", "Ctrl+I")),
+        (CMD_KEEP_ONE as usize, tr("menu.more.keep_one").to_string()),
         (CMD_PROPERTIES as usize, hinted("menu.more.properties", "Alt+Enter")),
         (0, String::new()),
+        (CMD_FIND_DUPS as usize, tr("menu.more.find_dups").to_string()),
+        (CMD_DISK_USAGE as usize, tr("menu.more.disk_usage").to_string()),
         (CMD_FOLDER_TREE as usize, tr("menu.view.folder_tree").to_string()),
         (0, String::new()),
         (CMD_PIN as usize, hinted("menu.more.pin_home", "Ctrl+D")),
@@ -849,9 +896,41 @@ pub(crate) unsafe fn more_menu(app: *mut App) {
         (0, String::new()),
         (CMD_ABOUT as usize, tr("menu.more.about").to_string()),
     ];
+    // Left out where they cannot run, as a menu entry cannot be greyed here.
+    let (find, keep) = (crate::dups::can_start(app), crate::dups::showing(app));
+    entries.retain(|e| (e.0 != CMD_FIND_DUPS as usize || find) && (e.0 != CMD_KEEP_ONE as usize || keep));
+    // Only in dual mode, as a menu entry cannot be greyed here.
+    if crate::dual::on(app).is_some() {
+        let at = entries.iter().position(|e| e.0 == CMD_FOLDER_TREE as usize).unwrap_or(entries.len());
+        let pane = [
+            (CMD_COPY_TO_OTHER as usize, hinted("menu.more.copy_to_other", "Shift+F5")),
+            (CMD_MOVE_TO_OTHER as usize, hinted("menu.more.move_to_other", "Shift+F7")),
+            (CMD_SWAP_PANES as usize, tr("menu.more.swap_panes").to_string()),
+        ];
+        entries.splice(at..at, pane);
+    }
+    // Left out where it cannot run, as a menu entry cannot be greyed here.
+    if !crate::usage::can_start(app) {
+        entries.retain(|e| e.0 != CMD_DISK_USAGE as usize);
+    }
     // The open Recycle Bin's whole contents; left out elsewhere, as a menu entry cannot be greyed here.
     if list::bin_has_items(app) {
         entries.insert(4, (CMD_RESTORE_ALL as usize, tr("menu.more.restore_all").to_string()));
+    }
+    // Left out without two or more items it can rename, as an entry cannot be greyed here.
+    if list::several_to_rename(app).is_some() {
+        entries.insert(4, (CMD_RENAME_SEVERAL as usize, hinted("menu.more.rename_several", "Shift+F2")));
+    }
+    // Left out without a selected file in a file system folder, as an entry cannot be greyed here.
+    if crate::own_cols::can_copy(app) {
+        entries.insert(4, (CMD_COPY_SHA256 as usize, tr("menu.more.copy_sha256").to_string()));
+    }
+    // Left out without a selection that can carry tags (or, for Remove, has some), as an entry cannot be greyed here.
+    if crate::tags::selection(app).is_some() {
+        if crate::tags::can_remove(app) {
+            entries.insert(4, (CMD_REMOVE_TAGS as usize, tr("menu.more.remove_tags").to_string()));
+        }
+        entries.insert(4, (CMD_TAGS as usize, hinted("menu.more.tags", "Ctrl+Shift+T")));
     }
     // A menu entry cannot be greyed here: with nothing to undo it is left out.
     if (*app).undo.can_undo() {
@@ -1165,6 +1244,16 @@ pub(crate) unsafe fn about(app: *mut App) {
 
 // ---- palette, terminal, status -----------------------------------------------------------------
 
+/// The palette row that opens "Rename several" (no folder parses as this).
+const RENAME_SEVERAL: &str = "::rexplorer-rename-several";
+const COPY_SHA256: &str = "::rexplorer-copy-sha256";
+const TAGS: &str = "::rexplorer-tags";
+/// A palette entry that runs a command: this, then the command's id.
+const PALETTE_COMMAND: &str = "::rexplorer-command-";
+/// The dual pane's compare and sync commands the palette offers while dual pane is on.
+const PALETTE_DUAL: [(&str, u16); 4] =
+    [("menu.view.compare", CMD_COMPARE), ("menu.view.sync", CMD_SYNC), ("menu.view.differences_only", CMD_DIFFERENCES_ONLY), ("menu.view.compare_content", CMD_COMPARE_CONTENT)];
+
 pub(crate) unsafe fn open_palette(app: *mut App) {
     let a = &mut *app;
     // A recent place is its address, except a `::{GUID}` or `shell:` one, which is shown by the folder's name.
@@ -1174,6 +1263,27 @@ pub(crate) unsafe fn open_palette(app: *mut App) {
     if let Some(l) = listing(app) {
         c.extend(l.items.iter().filter(|i| i.is_folder()).map(|i| Candidate { text: i.display_name(), target: i.parsing_name() }));
     }
+    // The palette's commands: a `::` target shows no address beside it, and is no place to go.
+    if list::several_to_rename(app).is_some() {
+        c.insert(0, Candidate { text: tr("menu.more.rename_several").to_string(), target: RENAME_SEVERAL.into() });
+    }
+    if crate::dups::can_start(app) {
+        c.push(Candidate { text: tr("menu.more.find_dups").to_string(), target: crate::dups::PALETTE.to_string() });
+    }
+    if crate::own_cols::can_copy(app) {
+        c.push(Candidate { text: tr("menu.more.copy_sha256").to_string(), target: COPY_SHA256.into() });
+    }
+    if crate::tags::selection(app).is_some() {
+        c.push(Candidate { text: tr("menu.more.tags").to_string(), target: TAGS.into() });
+    }
+    if crate::usage::can_start(app) {
+        c.push(Candidate { text: tr("menu.more.disk_usage").to_string(), target: crate::usage::PALETTE.to_string() });
+    }
+    if crate::dual::on(app).is_some() {
+        for (key, cmd) in PALETTE_DUAL {
+            c.push(Candidate { text: tr(key).to_string(), target: format!("{PALETTE_COMMAND}{cmd}") });
+        }
+    }
     palette::close(a.palette);
     if let Ok(p) = palette::open(a.hwnd, ID_PALETTE, c, &a.theme, a.font) {
         a.palette = p;
@@ -1181,10 +1291,31 @@ pub(crate) unsafe fn open_palette(app: *mut App) {
 }
 
 pub(crate) unsafe fn on_palette(app: *mut App, hdr: &NMHDR) {
-    if hdr.code == palette::PN_PICK
-        && let Some(target) = palette::picked(hdr.hwndFrom) {
-            go(app, Target::Name(target), nav::History::Push);
-        }
+    let picked = if hdr.code == palette::PN_PICK { palette::picked(hdr.hwndFrom) } else { None };
+    if picked.as_deref() == Some(RENAME_SEVERAL) {
+        let _ = SetFocus(Some(ui::view_hwnd(app)));
+        return list::rename_several(app);
+    }
+    if picked.as_deref() == Some(COPY_SHA256) {
+        let _ = SetFocus(Some(ui::view_hwnd(app)));
+        return crate::own_cols::copy(app);
+    }
+    if picked.as_deref() == Some(TAGS) {
+        let _ = SetFocus(Some(ui::view_hwnd(app)));
+        return crate::tags::edit(app);
+    }
+    if let Some(cmd) = picked.as_deref().and_then(|p| p.strip_prefix(PALETTE_COMMAND)).and_then(|c| c.parse::<u16>().ok()) {
+        let _ = SetFocus(Some(ui::view_hwnd(app)));
+        let _ = PostMessageW(Some((*app).hwnd), WM_COMMAND, WPARAM(cmd as usize), LPARAM(0));
+        return;
+    }
+    if picked.as_deref() == Some(crate::dups::PALETTE) {
+        crate::dups::start(app, (*app).active, true);
+    } else if picked.as_deref() == Some(crate::usage::PALETTE) {
+        crate::usage::start(app, true);
+    } else if let Some(target) = picked {
+        go(app, Target::Name(target), nav::History::Push);
+    }
     let _ = SetFocus(Some(ui::view_hwnd(app)));
 }
 
@@ -1247,6 +1378,8 @@ pub(crate) unsafe fn sync_view_buttons(app: *mut App) {
         views::View::Icons => Some(1),
         _ => None,
     };
+    // In Disk usage they switch between its list (Details) and its map (Large icons).
+    let active = crate::usage::view_button(app).unwrap_or(active);
     statusbar::set_view_buttons((*app).status, !IsWindowVisible((*app).home).as_bool(), active);
 }
 
@@ -1267,8 +1400,11 @@ pub(crate) unsafe fn update_status(app: *mut App) {
         }
         None => (*app).profile.name.clone(),
     };
-    if cur(app).loading.is_some() {
-        return statusbar::set_text((*app).status, tr("status.loading"), &right);
+    if let Some(l) = &cur(app).loading {
+        // "Esc to stop" only where Esc stops it.
+        let slow = if nav::stoppable(cur(app)) { "status.loading_slow" } else { "status.loading_named" };
+        let left = if l.slow() { trf(slow, &[("name", &l.name)]) } else { tr("status.loading").to_string() };
+        return statusbar::set_text((*app).status, &left, &right);
     }
     let count = source(app).map_or(0, |s| s.len());
     let selected = SendMessageW((*app).list, LVM_GETSELECTEDCOUNT, None, None).0 as usize;
@@ -1281,13 +1417,32 @@ pub(crate) unsafe fn update_status(app: *mut App) {
     if matches!(source(app), Some(Source::Shell(l)) if crate::places::is_network(&l.folder.parsing_name)) {
         left = crate::places::status(&left, count);
     }
+    if let Some(Source::Usage(u)) = source(app) {
+        left = crate::usage::status(u);
+    }
+    if let Some(Source::Sftp(v)) = source(app)
+        && v.hidden > 0
+    {
+        left = format!("{left}  \u{b7}  {}", trf("status.sftp_hidden", &[("count", &v.hidden)]));
+    }
     if let Some(Source::Search(s)) = source(app) {
-        if s.running && s.rows.is_empty() {
+        if s.dups.is_some() {
+            left = crate::dups::status(&left, s);
+        } else if s.running && s.rows.is_empty() {
             left = tr("status.searching").to_string();
         } else {
             left.push_str("  \u{b7}  ");
             left.push_str(tr(if s.running { "status.search_running" } else { "status.search_done" }));
         }
+    }
+    if let Some(v) = crate::verify::status() {
+        left = format!("{left}  \u{b7}  {v}");
+    }
+    if let Some(c) = crate::compare_view::status(app) {
+        left = format!("{left}  \u{b7}  {c}");
+    }
+    if let Some(r) = crate::dual::report(app) {
+        left = format!("{left}  \u{b7}  {r}");
     }
     statusbar::set_text((*app).status, &left, &right);
 }
@@ -1407,11 +1562,21 @@ mod tests {
         assert_eq!(next_pane(Some(2), 3, true), 1);
         assert_eq!((next_pane(None, 3, false), next_pane(None, 3, true)), (0, 0));
         let bars = [Some("nav"), Some("tools"), Some("cmds")];
-        let order = panes_in_order("view", Some("crumbs"), "addr", "search", [Some("side"), Some("tree")], Some("strip"), bars);
+        let order = panes_in_order("view", None, Some("crumbs"), "addr", "search", [Some("side"), Some("tree")], Some("strip"), bars);
         assert_eq!(order, ["view", "crumbs", "addr", "search", "side", "tree", "strip", "nav", "tools", "cmds"]);
         let walked: Vec<_> = std::iter::successors(Some(0), |&i| Some(next_pane(Some(i), order.len(), false))).take(11).map(|i| order[i]).collect();
         assert_eq!(walked, ["view", "crumbs", "addr", "search", "side", "tree", "strip", "nav", "tools", "cmds", "view"]);
-        assert_eq!(panes_in_order("view", None, "addr", "search", [None, None], None, [None, Some("tools"), None]), ["view", "addr", "search", "tools"], "hidden panes are skipped");
-        assert_eq!(panes_in_order("view", None, "addr", "search", [None, Some("tree")], None, [None; 3]), ["view", "addr", "search", "tree"]);
+        assert_eq!(panes_in_order("view", None, None, "addr", "search", [None, None], None, [None, Some("tools"), None]), ["view", "addr", "search", "tools"], "hidden panes are skipped");
+        assert_eq!(panes_in_order("view", None, None, "addr", "search", [None, Some("tree")], None, [None; 3]), ["view", "addr", "search", "tree"]);
+    }
+
+    #[test]
+    fn f6_cycles_two_lists() {
+        // Dual pane: the first pane's list, then the second's, then the breadcrumb, whichever pane has the focus.
+        let order = panes_in_order("first", Some("second"), Some("crumbs"), "addr", "search", [None, None], None, [None; 3]);
+        assert_eq!(order, ["first", "second", "crumbs", "addr", "search"]);
+        let walked: Vec<_> = std::iter::successors(Some(0), |&i| Some(next_pane(Some(i), order.len(), false))).take(6).map(|i| order[i]).collect();
+        assert_eq!(walked, ["first", "second", "crumbs", "addr", "search", "first"]);
+        assert_eq!(order[next_pane(Some(1), order.len(), true)], "first", "Shift+F6 from the second list goes back to the first");
     }
 }

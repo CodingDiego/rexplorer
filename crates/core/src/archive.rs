@@ -29,6 +29,15 @@ impl Password {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    /// The text as UTF-8 in a buffer sized once, so growing it leaves no copy behind; the caller zeroes it.
+    pub fn utf8(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.0.len() * 3);
+        for c in char::decode_utf16(self.0.iter().copied()) {
+            out.extend_from_slice(c.unwrap_or(char::REPLACEMENT_CHARACTER).encode_utf8(&mut [0; 4]).as_bytes());
+        }
+        out
+    }
 }
 
 fn wipe<T: Default>(v: &mut [T]) {
@@ -171,7 +180,7 @@ fn norm(p: &Path) -> String {
 /// replaces the base with "C:x", and "a:s" writes a hidden stream); a step Windows reads as "." or ".." once it
 /// strips trailing dots and spaces (".. " is ".."); a name ending in a dot or a space (Windows writes another
 /// name); a DOS device name, with or without an extension (CON, com1.jpg, CONIN$).
-fn escapes(path: &str) -> bool {
+pub(crate) fn escapes(path: &str) -> bool {
     path.contains(':')
         // A line break in a folder name would add lines to the files that list places (recent.txt).
         || path.chars().any(char::is_control)

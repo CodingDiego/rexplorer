@@ -14,9 +14,12 @@ mod archive_view;
 mod breadcrumb;
 mod choose_details;
 mod commands;
+mod compare_view;
 mod connect;
 mod desktop;
 mod desktop_icons;
+mod dual;
+mod dups;
 mod edit;
 mod fit;
 mod folder_options;
@@ -27,23 +30,32 @@ mod keys;
 mod list;
 mod mailbox;
 mod nav;
+mod own_cols;
 mod palette;
 mod panes;
 mod places;
 mod preview_pane;
 mod row_icons;
+mod rename_dialog;
 mod rtl;
 mod session;
 mod shellwin;
 mod sidebar;
+mod sftp_view;
 mod source;
 mod statusbar;
+mod suggest_list;
+mod sync_dialog;
 #[allow(dead_code)] // parts of the API are for later steps
 mod tabs;
+mod tags;
+mod tags_dialog;
 mod theme;
 mod thumbs;
 mod toolbar;
 mod ui;
+mod usage;
+mod verify;
 mod views;
 mod watchdog;
 
@@ -72,7 +84,7 @@ use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetD
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{
     DefSubclassProc, SHFILEINFOW, SHGFI_PIDL, SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
-    RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW,
+    SetWindowSubclass, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, HSTRING, PCWSTR, PWSTR, Result, w};
@@ -133,8 +145,6 @@ pub(crate) const TIMER_SEARCH: usize = 9;
 const TIMER_CHANGE: usize = 11;
 /// A column was resized or dragged: read the header a moment later and remember it.
 const TIMER_COLUMNS: usize = 12;
-/// Once, after the first paint (`ui::attach_drop_downs`).
-const TIMER_DROP_DOWNS: usize = 14;
 /// After a text size change: the layout once more (see WM_SETTINGCHANGE).
 const TIMER_RELAYOUT: usize = 15;
 const ICON_UNKNOWN: i32 = i32::MIN;
@@ -152,6 +162,9 @@ const ID_SEARCH: usize = 109;
 const ID_SIDEBAR: usize = 110;
 const ID_CMDBAR: usize = 111;
 const ID_HOME: usize = 112;
+const ID_USAGE: usize = 113;
+/// The second pane's list (`dual.rs`). A control id far from the command numbers (1..119 and growing).
+const ID_LIST2: usize = 1101;
 
 const CMD_BACK: u16 = 1;
 const CMD_FORWARD: u16 = 2;
@@ -251,6 +264,35 @@ const CMD_RESTORE_ALL: u16 = 82;
 const CMD_COPY_ADDRESS: u16 = 83;
 /// The View menu's "Choose details...": the header menu's More... for keyboard users.
 const CMD_CHOOSE_DETAILS: u16 = 84;
+/// The nav bar's Stop, in Refresh's place while a load runs: gives the load up, as Esc does.
+const CMD_STOP: u16 = 85;
+/// The selection's "Rename several" dialog.
+const CMD_RENAME_SEVERAL: u16 = 86;
+/// More > Find duplicates (a file-system folder), and Select all but one in each set (its results).
+const CMD_FIND_DUPS: u16 = 87;
+const CMD_KEEP_ONE: u16 = 88;
+/// More > Disk usage: the treemap of what takes the space below the folder.
+const CMD_DISK_USAGE: u16 = 89;
+/// The selection's "Copy SHA-256" (its context menu, More, the palette).
+const CMD_COPY_SHA256: u16 = 93;
+/// Dual pane (`dual.rs`): on and off (F9), the panes trading places, the selection copied or moved into the other
+/// pane's folder (Shift+F5, Shift+F7), the focus into the other pane. Shift+F9 and Ctrl+F9 are kept for compare and sync.
+/// Clear of ID_ADDR (100), ID_STATUS (106) and ID_SEARCH (109), whose WM_COMMAND the window takes as its control's.
+const CMD_DUAL_PANE: u16 = 101;
+const CMD_SWAP_PANES: u16 = 102;
+const CMD_COPY_TO_OTHER: u16 = 103;
+const CMD_MOVE_TO_OTHER: u16 = 104;
+const CMD_FOCUS_OTHER_PANE: u16 = 105;
+/// The selection's "Tags and note..." dialog and "Remove tags and note" (its context menu, More, the palette).
+/// Dual pane's compare and sync (the coordinator's allotment 120-124).
+const CMD_COMPARE: u16 = 120;
+const CMD_SYNC: u16 = 121;
+const CMD_DIFFERENCES_ONLY: u16 = 122;
+const CMD_COMPARE_CONTENT: u16 = 123;
+/// The focused pane takes a tenth more of the width (the divider's keyboard way; F6 then widens the other).
+const CMD_WIDEN_PANE: u16 = 124;
+const CMD_TAGS: u16 = 115;
+const CMD_REMOVE_TAGS: u16 = 116;
 /// Two crashes this close together (seconds) send the folder to Windows Explorer instead of a third start.
 const CRASH_GUARD_SECS: u64 = 60;
 
@@ -258,7 +300,7 @@ const fn accel(flags: u8, key: VIRTUAL_KEY, cmd: u16) -> ACCEL {
     ACCEL { fVirt: ACCEL_VIRT_FLAGS(FVIRTKEY.0 | flags), key: key.0, cmd }
 }
 
-const ACCELS: [ACCEL; 47] = [
+const ACCELS: [ACCEL; 56] = [
     accel(FALT.0, VK_LEFT, CMD_BACK),
     accel(FALT.0, VK_RIGHT, CMD_FORWARD),
     accel(FALT.0, VK_UP, CMD_UP),
@@ -303,9 +345,18 @@ const ACCELS: [ACCEL; 47] = [
     accel(FCONTROL.0, VK_Z, CMD_UNDO),
     accel(FCONTROL.0, VK_Y, CMD_REDO),
     accel(FCONTROL.0 | FSHIFT.0, VK_C, CMD_COPY_PATH),
+    accel(FSHIFT.0, VK_F2, CMD_RENAME_SEVERAL),
+    accel(FCONTROL.0 | FSHIFT.0, VK_T, CMD_TAGS),
     accel(FCONTROL.0, VK_ADD, CMD_FIT_COLUMNS),
     accel(0, VK_TAB, CMD_FOCUS_NEXT),
     accel(FSHIFT.0, VK_TAB, CMD_FOCUS_PREV),
+    accel(0, VK_F9, CMD_DUAL_PANE),
+    accel(FSHIFT.0, VK_F5, CMD_COPY_TO_OTHER),
+    accel(FSHIFT.0, VK_F7, CMD_MOVE_TO_OTHER),
+    accel(FSHIFT.0, VK_F9, CMD_COMPARE),
+    accel(FCONTROL.0, VK_F9, CMD_SYNC),
+    accel(FCONTROL.0 | FSHIFT.0, VK_F9, CMD_DIFFERENCES_ONLY),
+    accel(FALT.0, VK_F9, CMD_WIDEN_PANE),
 ];
 
 pub(crate) struct App {
@@ -324,6 +375,8 @@ pub(crate) struct App {
     cmdbar: HWND,
     /// The Home page, shown in the list's place on Home and Quick Access.
     home: HWND,
+    /// Disk usage (`usage.rs`), shown in the list's place while the active tab shows it.
+    usage: HWND,
     /// After New > ...: start renaming the item that appears in this folder (parsing name, names before).
     new_item: Option<(String, std::collections::HashSet<String>)>,
     /// When Send to > Compressed folder armed `new_item`: only a zip made since then counts, and only for a few seconds.
@@ -337,6 +390,8 @@ pub(crate) struct App {
     fullscreen: Option<(WINDOWPLACEMENT, isize)>,
     /// The rounded field the window paints behind the search Edit.
     search_field: RECT,
+    /// The pointer is over the search box (its field's edge shows it).
+    search_hot: bool,
     /// Owned copy of the current folder's icon shown in the breadcrumb.
     crumb_icon: HICON,
     font: HFONT,
@@ -347,7 +402,6 @@ pub(crate) struct App {
     active: usize,
     generation: u64,
     active_menu: Option<ContextMenu>,
-    image_list_set: bool,
     session: session::Session,
     debounce: session::Debounce,
     /// Spaces the reloads that shell change notifications cause.
@@ -360,9 +414,8 @@ pub(crate) struct App {
     recent: Recent,
     /// The searches the user kept, newest first (`source::keep_search`).
     searches: Recent,
-    /// What the search box's drop-down offers: `searches`, or nothing with "Show recently used files" off. The drop-down
-    /// reads it on a thread of its own (`source::share_searches`).
-    search_items: rexplorer_core::suggest::Items,
+    /// The drop-down of suggestions under the address bar and the search box.
+    suggest: suggest_list::Suggest,
     panes: panes::Panes,
     views: views::Views,
     /// The embedded Explorer view of the active tab, when it is in browser mode.
@@ -371,8 +424,14 @@ pub(crate) struct App {
     browser_at: Option<Pidl>,
     /// Volume indexes for elevated searches, built once per drive.
     usn: source::UsnCache,
-    /// The list is empty and draws placeholder rows while the active tab loads (or searches with no results yet).
-    skeleton: bool,
+    /// The focused list's paint state: its skeleton, drop mark and faded row (`dual::PaneView`).
+    view: dual::PaneView,
+    /// The other pane, once dual mode was first turned on (`dual.rs`).
+    dual: Option<Box<dual::Dual>>,
+    /// Tags and notes (tags.txt): one per window, so both panes of dual pane show and change the same.
+    tags: tags::Store,
+    /// Handlers running for the window and its lists (`dual::Enter`): over one, a handler is pumping messages.
+    depth: u32,
     /// Which of the skeleton's two shades is showing.
     pulse: bool,
     /// A `--new-window` window: it saves no session, placement or recents, so the first window's stay.
@@ -381,10 +440,6 @@ pub(crate) struct App {
     restartable: bool,
     /// The clipboard's cut files (lowercased parsing names): their rows draw faded until the clipboard changes.
     cut: std::collections::HashSet<String>,
-    /// The row the item stage decided to fade, so its cells (sub-item stage) follow without asking the shell again.
-    dim_row: Option<usize>,
-    /// The folder row a drag would drop into: drawn as hovered (`list::set_drop_row`).
-    drop_row: Option<usize>,
     /// Undo and redo of the file operations made here (Ctrl+Z / Ctrl+Y).
     undo: rexplorer_core::undo::Log,
     /// Total and free bytes of This PC's drives, read by workers.
@@ -405,6 +460,10 @@ fn main() -> Result<()> {
     // Before the usage and argument-error boxes, so they speak the user's language too. Reads settings.ini only (a
     // missing or unreadable file means `system`); nothing may call `tr` before this line: the first call freezes English.
     rexplorer_core::i18n::init(&settings::dir(), &Settings::load().language, &system_language());
+    // ssh.exe started this exe to ask for a password or about a host key (only its child's environment says so).
+    if std::env::var_os(rexplorer_core::sftp::ASKPASS_ENV).is_some_and(|v| v == "1") {
+        std::process::exit(sftp_view::askpass());
+    }
     let args = match cli::parse(command_args()) {
         Ok(a) if a.help => return {
             info_box(&cli::usage(), MB_ICONINFORMATION);
@@ -570,12 +629,14 @@ fn main() -> Result<()> {
             sidebar: HWND::default(),
             cmdbar: HWND::default(),
             home: HWND::default(),
+            usage: HWND::default(),
             new_item: None,
             new_zip: None,
             renaming: None,
             edit_many: false,
             fullscreen: None,
             search_field: RECT::default(),
+            search_hot: false,
             crumb_icon: HICON::default(),
             font: HFONT::default(),
             theme,
@@ -585,7 +646,6 @@ fn main() -> Result<()> {
             active: 0,
             generation: 0,
             active_menu: None,
-            image_list_set: false,
             views: views::Views::new(views::View::parse(&session.view)),
             session,
             debounce: session::Debounce::new(Duration::from_secs(2)),
@@ -593,20 +653,21 @@ fn main() -> Result<()> {
             stale: false,
             change_armed: false,
             recent: Recent::load(dir.join("recent.txt")),
-            searches: Recent::load_capped(dir.join("searches.txt"), source::PAST_SEARCHES),
-            search_items: Default::default(),
+            searches: source::load_searches(dir.join("searches.txt")),
+            suggest: Default::default(),
             panes: panes::Panes::default(),
             browser: None,
             browser_at: None,
             usn: Default::default(),
-            skeleton: false,
+            view: Default::default(),
+            dual: None,
+            tags: tags::Store::default(),
+            depth: 0,
             pulse: false,
             secondary: args.new_window,
             // Never `--elevated`, nor a test run's scratch registry (the smoke script's, cargo test's): neither may come back.
             restartable: !args.elevated && std::env::var_os("REXPLORER_REG_BASE").is_none(),
             cut: Default::default(),
-            dim_row: None,
-            drop_row: None,
             undo: Default::default(),
             space: Default::default(),
         }));
@@ -635,7 +696,11 @@ fn main() -> Result<()> {
 
         // Before the first tab, which names the entry's first place.
         shellwin::start(hwnd);
-        open_startup_tabs(app, &args);
+        {
+            let _enter = dual::Enter::new(app);
+            open_startup_tabs(app, &args);
+            dual::start(app);
+        }
         if args.recover && crash::has_dumps() {
             let q = HSTRING::from(rexplorer_core::i18n::tr("dlg.crash.saved"));
             if MessageBoxW(Some(hwnd), PCWSTR(q.as_ptr()), w!("rexplorer"), MB_YESNO | MB_ICONINFORMATION | rtl::message_box()) == IDYES {
@@ -657,11 +722,22 @@ fn main() -> Result<()> {
             // search box's Enter / Escape keep their keys. Key messages go to the focus window, so their target
             // is the focus (and a key posted to one control is not taken for another).
             let focus = msg.hwnd;
-            // Esc while the address bar's suggestions show is theirs: it closes the list, and only the next one leaves the bar.
-            let addr = focus == (*app).addr && !(msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize && edit::suggestions_open());
+            // An open suggestion list takes the box's arrows, Tab and the first Esc; it sets the text Enter then reads.
+            if suggest_list::pre_translate(app, &msg) {
+                continue;
+            }
+            // Esc gives up a load that can be stopped from wherever the keyboard is in the window's own bars and panes,
+            // before one of them takes it to move the focus. A menu, a list or an in-place edit open over them is
+            // another window, and keeps its Esc.
+            let bars = [(*app).list, (*app).sidebar, (*app).crumbs, (*app).strip, (*app).nav, (*app).search, (*app).addr];
+            let in_tree = (*app).panes.tree.as_ref().is_some_and(|t| focus == t.hwnd() || IsChild(t.hwnd(), focus).as_bool());
+            if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize && (bars.contains(&focus) || in_tree) && nav::stop_loading(app) {
+                continue;
+            }
+            let addr = focus == (*app).addr;
             // Enter on a Home filter pill picks the pill, not the entry selected before.
             let home = focus == (*app).home && !(msg.message == WM_KEYDOWN && msg.wParam.0 == VK_RETURN.0 as usize && home::on_pill(focus));
-            let ours = focus == (*app).list || home || addr || focus == hwnd || pane_accel(app, &msg, focus);
+            let ours = focus == (*app).list || dual::other_list(app) == Some(focus) || home || addr || focus == (*app).usage || focus == hwnd || pane_accel(app, &msg, focus);
             // Timed too: an accelerator sends its WM_COMMAND from inside TranslateAcceleratorW, not through dispatch.
             if ours && watchdog::timed(&msg, || TranslateAcceleratorW(hwnd, accel_table, &msg)) != 0 {
                 continue;
@@ -673,6 +749,7 @@ fn main() -> Result<()> {
         // process keeps it (and its dialog) until it ends; a reference nothing lets go of, at most a minute after the
         // last window of the process closed. Sign-out never gets here (WM_ENDSESSION ends the process).
         drop(_instance);
+        sftp_view::shutdown();
         let waited = rexplorer_core::process_ref::linger(process_ref, LINGER_IDLE);
         if waited >= Duration::from_secs(1) {
             crash::log(&format!("exit: waited {} s for the shell's work after the window closed", waited.as_secs()));
@@ -825,7 +902,12 @@ unsafe fn open_startup_tabs(app: *mut App, args: &cli::Args) {
             nav::new_tab(app, nav::Target::Name(name), false, None);
         }
         nav::switch_tab(app, active.min((*app).tabs.len() - 1));
-    } else if !nav::open_args(app, args) {
+        return nav::apply_search(app, args);
+    }
+    // The saved tabs are not reopened: dual pane still comes back (`dual::start`) on the tabs opened now, except in a
+    // window opened beside the main one.
+    (*app).session.split = (*app).session.split.filter(|_| !args.new_window).map(|_| usize::MAX);
+    if !nav::open_args(app, args) {
         nav::new_tab(app, nav::Target::Name((*app).profile.start.clone()), true, None);
     }
     nav::apply_search(app, args);
@@ -857,8 +939,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     if app.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
+    let _enter = dual::Enter::new(app);
+    // The funnel is lent to the other pane (`dual::lend`): nothing the user or a worker sends may act on it meanwhile.
+    if dual::lent(app) {
+        match msg {
+            WM_TIMER => {
+                SetTimer(Some(hwnd), wparam.0, 50, None);
+                return LRESULT(0);
+            }
+            WM_SIZE => {
+                SetTimer(Some(hwnd), TIMER_RELAYOUT, 50, None);
+                return LRESULT(0);
+            }
+            WM_SETFOCUS | WM_APPCOMMAND | WM_COPYDATA | WM_LBUTTONDOWN | WM_CONTEXTMENU => return LRESULT(0),
+            WM_NOTIFY if !rexplorer_core::access::own_send(hwnd, WM_NOTIFY, lparam) => {}
+            WM_NOTIFY => return LRESULT(0),
+            m if (WM_APP..0xC000).contains(&m) && ![WM_SHELL_CHANGE, WM_SHELL_GONE, views::WM_THUMB_DONE, row_icons::WM_ROW_ICON, watchdog::WM_HEARTBEAT].contains(&m) => {
+                dual::defer(app, msg, wparam, lparam);
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+    }
     match msg {
+        WM_MOVE => suggest_list::close(app),
         WM_SIZE => {
+            suggest_list::close(app);
             ui::layout(app);
             if wparam.0 as u32 != SIZE_MINIMIZED && std::mem::take(&mut (*app).stale) {
                 arm_change(app, 1);
@@ -868,8 +974,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_ACTIVATE => {
             // Pins change in Explorer: activation re-reads the sidebar if it is over 5 s old, else it polls every 30 s
             // while the window is active (drives are announced by WM_DEVICECHANGE).
-            if (wparam.0 & 0xFFFF) as u32 != WA_INACTIVE {
+            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                suggest_list::close(app);
+            } else {
                 SetTimer(Some(hwnd), TIMER_SIDEBAR, if panes::sidebar_stale(app) { 1 } else { 30_000 }, None);
+                // Another window may have tagged something meanwhile.
+                tags::fresh(app);
             }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
@@ -896,10 +1006,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_COMMAND => {
             let (id, code) = (wparam.0 & 0xFFFF, (wparam.0 >> 16) & 0xFFFF);
             if id == ID_ADDR {
+                if code == EN_KILLFOCUS as usize || code == EN_SETFOCUS as usize {
+                    breadcrumb::set_edit_focus((*app).crumbs, code == EN_SETFOCUS as usize);
+                }
                 if code == EN_KILLFOCUS as usize {
                     ui::hide_edit(app);
                 }
             } else if id == ID_SEARCH {
+                // The field's focus edge and the prompt (shown only while the box is empty and unfocused).
+                if code == EN_SETFOCUS as usize || code == EN_KILLFOCUS as usize {
+                    let _ = InvalidateRect(Some(hwnd), Some(&(*app).search_field as *const RECT), true);
+                    let _ = InvalidateRect(Some((*app).search), None, true);
+                }
                 if code == EN_CHANGE as usize {
                     SetTimer(Some(hwnd), TIMER_SEARCH, (*app).profile.search_delay_ms, None);
                 }
@@ -943,6 +1061,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
             let setting = (msg == WM_SETTINGCHANGE && lparam.0 != 0).then(|| PCWSTR(lparam.0 as *const u16).to_string().ok()).flatten();
             if theme::is_color_change(msg, wparam.0, setting.as_deref()) {
+                suggest_list::close(app);
                 ui::refresh_theme(app);
             }
             // Text size has no setting name of its own here: re-read it on every broadcast (one registry read).
@@ -1024,6 +1143,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 source::on_search_batch(app, b);
             }
         }
+        dups::WM_DUPS => {
+            if let Some(r) = dups::DUPS.take(hwnd) {
+                dups::on_report(app, r);
+            }
+        }
         source::WM_BROWSER_NAV => {
             if let Some(p) = source::BROWSER_NAV.take(hwnd) {
                 source::on_browser_nav(app, p);
@@ -1034,6 +1158,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 message(hwnd, &e);
             }
         }
+        dual::WM_SYNC_DONE => {
+            if let Some(d) = dual::SYNC_DONE.take(hwnd) {
+                dual::on_sync_done(app, d);
+            }
+        }
+        sftp_view::WM_SFTP_COPIED => {
+            if let Some(paths) = sftp_view::COPIED.take(hwnd) {
+                sftp_view::on_copied(hwnd, paths);
+            }
+        }
+        sftp_view::WM_SFTP_CHANGED => {
+            if let Some(url) = sftp_view::CHANGED.take(hwnd)
+                && sftp_view::mark_changed(app, &url)
+                && !(*app).change_armed
+            {
+                arm_change(app, 1);
+            }
+        }
+        compare_view::WM_COMPARE_DONE => {
+            if let Some(d) = compare_view::DONE.take(hwnd) {
+                compare_view::on_done(app, d);
+            }
+        }
+        compare_view::WM_COMPARE_CHECK => compare_view::on_check(app, wparam.0),
         source::WM_ARCHIVE_PASSWORD => {
             if let Some(a) = source::ARCHIVE_PASSWORD.take(hwnd) {
                 source::on_archive_password(app, a);
@@ -1059,6 +1207,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         views::WM_THUMB_DONE => views::on_thumb_done(app),
         row_icons::WM_ROW_ICON => source::on_row_icon(app),
+        panes::WM_REMOTE_COPY => panes::on_remote_copy(app),
+        own_cols::WM_OWN_VALUE => own_cols::on_value(app),
+        verify::WM_VERIFY => verify::on_report(app),
         views::WM_ICONS_EXPORTED => views::on_icons_exported(app),
         watchdog::WM_HEARTBEAT => watchdog::beat(),
         WM_SETCURSOR => {
@@ -1072,7 +1223,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_LBUTTONUP | WM_CAPTURECHANGED => panes::end_drag(app),
         WM_SHELL_CHANGE => {
             // A change in a tab we are not showing only marks that tab; it reloads when shown.
-            let items = ChangeWatch::acknowledge(wparam, lparam);
+            let (event, items) = ChangeWatch::acknowledge_event(wparam, lparam);
+            tags::on_change(app, event, &items);
             views::forget_changed(app, &items);
             if nav::mark_changed(app, &items) {
                 if IsIconic(hwnd).as_bool() {
@@ -1084,7 +1236,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_SHELL_GONE => {
             // Only the tabs on the removed folder: the rest of its parent's changes are not theirs.
-            let items = ChangeWatch::acknowledge(wparam, lparam);
+            let (event, items) = ChangeWatch::acknowledge_event(wparam, lparam);
+            tags::on_change(app, event, &items);
             if nav::mark_gone(app, &items) && !(*app).change_armed {
                 arm_change(app, 150);
             }
@@ -1096,19 +1249,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             match wparam.0 {
                 TIMER_REFRESH => nav::refresh(app),
-                // Armed for the tab and folder active then: a clean one shown since has nothing to catch up on.
-                TIMER_CHANGE if !nav::cur(app).dirty => {}
                 TIMER_CHANGE => {
-                    let (now, tab) = (Instant::now(), nav::cur(app));
-                    // One change reload at a time (F5 and the rest still restart one): a change during it reloads once more after.
-                    if tab.pending != 0 && tab.loading.is_none() {
-                        arm_change(app, 500);
-                    } else if (*app).change_gate.should_save(now) {
-                        // Covers an in-app rename or new item whose own follow-up reload is still pending.
-                        let _ = KillTimer(Some(hwnd), TIMER_REFRESH);
-                        nav::refresh(app);
-                    } else {
-                        arm_change(app, (*app).change_gate.remaining(now).as_millis() as u32);
+                    // The other pane's folder too: a change there (a copy into it) shows without a tab switch.
+                    let tabs = &(*app).tabs;
+                    let other = dual::other_tab(app).filter(|&t| tabs.get(t).is_some_and(|t| t.dirty));
+                    change_reload(app, true);
+                    if other.is_some() {
+                        dual::lend(app, |app| change_reload(app, false));
                     }
                 }
                 TIMER_STATUS => ui::update_status(app),
@@ -1121,14 +1268,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     ui::layout(app);
                 }
                 TIMER_TREE_SYNC => panes::sync_tree(app),
-                TIMER_SKELETON => nav::on_skeleton_timer(app),
-                TIMER_PULSE => nav::on_pulse_timer(app),
+                TIMER_SKELETON => {
+                    nav::on_skeleton_timer(app);
+                    dual::lend(app, |app| nav::on_skeleton_timer(app));
+                }
+                TIMER_PULSE => {
+                    nav::on_pulse_timer(app);
+                    dual::lend(app, |app| nav::on_pulse_timer(app));
+                }
                 TIMER_SEARCH => source::on_search_timer(app),
                 TIMER_RELAYOUT => ui::layout(app),
-                TIMER_DROP_DOWNS => {
-                    let _ = KillTimer(Some(hwnd), TIMER_DROP_DOWNS);
-                    ui::attach_drop_downs(app);
-                }
                 TIMER_SIDEBAR if GetActiveWindow() == hwnd => {
                     if IsWindowVisible((*app).sidebar).as_bool() && !IsIconic(hwnd).as_bool() {
                         panes::refresh_sidebar(app);
@@ -1146,6 +1295,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         WM_DPICHANGED => {
+            suggest_list::close(app);
             let r = &*(lparam.0 as *const RECT);
             let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
             ui::rescale(app);
@@ -1159,6 +1309,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         // Sign-out and shutdown end the process after this, without a WM_DESTROY.
         WM_ENDSESSION if wparam.0 != 0 => {
+            nav::flush_columns(app);
             if !(*app).secondary {
                 save_placement(hwnd, (*app).fullscreen.map(|f| f.0));
             }
@@ -1166,6 +1317,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_DESTROY => {
             let _op = watchdog::op("close the window (save placement and session)");
+            // A copy to the other pane stops before its next item; what it did stays.
+            dual::SYNC_STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+            nav::flush_columns(app);
             // First: from here on no program may find the window at a folder.
             shellwin::stop();
             shellwin::SHOW_ITEM.forget(hwnd);
@@ -1181,10 +1335,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             (*app).browser = None;
             let _ = windows::Win32::System::DataExchange::RemoveClipboardFormatListener(hwnd);
-            for w in [(*app).list, (*app).sidebar, (*app).crumbs, (*app).strip, (*app).home] {
+            for w in [(*app).list, (*app).sidebar, (*app).crumbs, (*app).strip, (*app).home].into_iter().chain((*app).dual.as_ref().map(|d| d.list)) {
                 rexplorer_core::dragdrop::unregister(w);
             }
             views::destroy(app);
+            panes::end_remote(app);
+            if let Some(d) = (*app).dual.as_deref_mut() {
+                views::destroy_views(&mut d.views);
+            }
             let _ = std::fs::remove_dir_all(archive_view::session_dir());
             rexplorer_core::archive::forget_passwords();
             (*app).panes.tree = None;
@@ -1196,9 +1354,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             source::SEARCH_BATCH.forget(hwnd);
             source::BROWSER_NAV.forget(hwnd);
             source::WORKER_ERROR.forget(hwnd);
+            sftp_view::COPIED.forget(hwnd);
+            sftp_view::CHANGED.forget(hwnd);
             source::ARCHIVE_PASSWORD.forget(hwnd);
             panes::SIDEBAR_ROWS.forget(hwnd);
             panes::TREE_SELECT.forget(hwnd);
+            own_cols::DONE.forget(hwnd);
+            verify::VERIFY.forget(hwnd);
             // The shell asks for a window's properties to be cleared before it goes.
             let _ = rexplorer_core::jumplist::set_window_app_id(hwnd, true);
             PostQuitMessage(0);
@@ -1206,6 +1368,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
     }
     LRESULT(0)
+}
+
+/// TIMER_CHANGE for the focused pane's tab (or, lent, the other's): reloads it when a change marked it.
+unsafe fn change_reload(app: *mut App, focused: bool) {
+    let hwnd = (*app).hwnd;
+    let (now, tab) = (Instant::now(), nav::cur(app));
+    // Armed for the tab and folder active then: a clean one shown since has nothing to catch up on.
+    if !tab.dirty {
+        return;
+    }
+    // One change reload at a time (F5 and the rest still restart one): a change during it reloads once more after.
+    if tab.pending != 0 && tab.loading.is_none() {
+        arm_change(app, 500);
+    } else if !focused || (*app).change_gate.should_save(now) {
+        // Covers an in-app rename or new item whose own follow-up reload is still pending.
+        if focused {
+            let _ = KillTimer(Some(hwnd), TIMER_REFRESH);
+        }
+        nav::refresh(app);
+    } else {
+        arm_change(app, (*app).change_gate.remaining(now).as_millis() as u32);
+    }
 }
 
 /// Arms TIMER_CHANGE for `ms` and records it, so a notification can tell it is already pending.
@@ -1220,7 +1404,7 @@ unsafe fn on_notify(app: *mut App, lparam: LPARAM) -> LRESULT {
     // anything else here is the list's (comctl32's own notifications).
     if !rexplorer_core::access::own_send((*app).hwnd, WM_NOTIFY, lparam) {
         let hdr = &*(lparam.0 as *const NMHDR);
-        return if hdr.hwndFrom == (*app).list { list::on_notify(app, lparam) } else { LRESULT(0) };
+        return if hdr.hwndFrom == (*app).list || dual::other_list(app) == Some(hdr.hwndFrom) { list::on_notify(app, lparam) } else { LRESULT(0) };
     }
     let hdr = &*(lparam.0 as *const NMHDR);
     let from = hdr.hwndFrom;
@@ -1285,9 +1469,34 @@ unsafe fn on_notify(app: *mut App, lparam: LPARAM) -> LRESULT {
 
 // ---- commands ----------------------------------------------------------------------------------
 
+/// Enter in the address bar on `text`, typed there or taken from its suggestions. `exact`: a name the shell listed in
+/// the typed folder (`suggest::Origin::Path`), which is that path as it is, `%` and all; typed text is expanded first.
+pub(crate) unsafe fn enter_address(app: *mut App, text: &str, exact: bool) {
+    let current = nav::source(app).map(|s| s.editing_name()).unwrap_or_default();
+    let searching = matches!(nav::source(app), Some(source::Source::Search(_)));
+    if address_refreshes(text, &current, searching) {
+        nav::refresh(app);
+    } else {
+        let typed = if exact { text.to_string() } else { nav::expand_env(text.trim(), |n| std::env::var(n).ok()) };
+        // A program, a file or a link typed here starts; anything else is a place to go to.
+        if !address_run::run_typed(app, &typed) {
+            go(app, nav::Target::Name(typed), nav::History::Push);
+        }
+    }
+    let _ = SetFocus(Some(ui::view_hwnd(app)));
+}
+
 unsafe fn on_command(app: *mut App, cmd: u16) {
+    // Gate 3: a command acts on the pane the keyboard is in; none while a focus change waits on a pump.
+    if !dual::command_gate(app, matches!(cmd, CMD_PALETTE | CMD_DUAL_PANE | CMD_NEW_WINDOW | CMD_TOGGLE_SIDEBAR | CMD_FOLDER_TREE | CMD_TOGGLE_PREVIEW | CMD_TOGGLE_DETAILS | CMD_FULLSCREEN | CMD_ABOUT)) {
+        let _ = MessageBeep(MB_OK);
+        return;
+    }
     let addr = (*app).addr;
     let list = (*app).list;
+    if usage::command(app, cmd) {
+        return;
+    }
     match cmd {
         CMD_BACK => nav::go_back(app),
         CMD_FORWARD => nav::go_forward(app),
@@ -1306,19 +1515,7 @@ unsafe fn on_command(app: *mut App, cmd: u16) {
         }
         CMD_ENTER => {
             if GetFocus() == addr {
-                let text = window_text(addr);
-                let current = nav::source(app).map(|s| s.editing_name()).unwrap_or_default();
-                let searching = matches!(nav::source(app), Some(source::Source::Search(_)));
-                if address_refreshes(&text, &current, searching) {
-                    nav::refresh(app);
-                } else {
-                    let typed = nav::expand_env(text.trim(), |n| std::env::var(n).ok());
-                    // A program, a file or a link typed here starts; anything else is a place to go to.
-                    if !address_run::run_typed(app, &typed) {
-                        go(app, nav::Target::Name(typed), nav::History::Push);
-                    }
-                }
-                let _ = SetFocus(Some(ui::view_hwnd(app)));
+                enter_address(app, &window_text(addr), false);
             } else {
                 let i = SendMessageW(list, LVM_GETNEXTITEM, Some(WPARAM(usize::MAX)), Some(LPARAM(LVNI_FOCUSED as isize))).0;
                 if i >= 0 {
@@ -1330,11 +1527,14 @@ unsafe fn on_command(app: *mut App, cmd: u16) {
             if GetFocus() == addr {
                 // Losing focus hides the Edit and restores its text. An Esc that closes the suggestions never gets here.
                 let _ = SetFocus(Some(ui::view_hwnd(app)));
+            } else if !nav::stop_loading(app) && !source::cancel_search(app) && !verify::stop() && !compare_view::escape(app) {
+                list::cancel_cut(app);
             } else {
-                if !source::cancel_search(app) {
-                    list::cancel_cut(app);
-                }
+                ui::update_status(app);
             }
+        }
+        CMD_STOP => {
+            nav::stop_loading(app);
         }
         CMD_PROPERTIES => {
             if list::selected_indices(list).is_empty() {
@@ -1367,6 +1567,33 @@ unsafe fn on_command(app: *mut App, cmd: u16) {
         CMD_FILE_EXTS => folder_options::flip(app, |p| p.show_extensions = !p.show_extensions),
         CMD_HIDDEN => folder_options::flip(app, |p| p.show_hidden = !p.show_hidden),
         CMD_CHOOSE_DETAILS => commands::more_columns(app),
+        CMD_RENAME_SEVERAL => list::rename_several(app),
+        CMD_FIND_DUPS => dups::start(app, (*app).active, true),
+        CMD_KEEP_ONE => dups::select_all_but_one(app),
+        CMD_DISK_USAGE => usage::start(app, true),
+        CMD_COPY_SHA256 => own_cols::copy(app),
+        CMD_DUAL_PANE => {
+            if !dual::set_on(app, dual::on(app).is_none()) {
+                let _ = MessageBeep(MB_OK);
+            }
+        }
+        CMD_SWAP_PANES | CMD_FOCUS_OTHER_PANE | CMD_COPY_TO_OTHER | CMD_MOVE_TO_OTHER | CMD_COMPARE | CMD_SYNC | CMD_DIFFERENCES_ONLY | CMD_COMPARE_CONTENT | CMD_WIDEN_PANE => {
+            let done = match cmd {
+                CMD_SWAP_PANES => dual::swap_panes(app),
+                CMD_FOCUS_OTHER_PANE => dual::focus_other(app),
+                CMD_COMPARE => compare_view::toggle(app),
+                CMD_SYNC => sync_dialog::open(app),
+                CMD_DIFFERENCES_ONLY => compare_view::toggle_differences(app),
+                CMD_COMPARE_CONTENT => compare_view::toggle_content(app),
+                CMD_WIDEN_PANE => dual::widen(app),
+                _ => dual::to_other(app, cmd == CMD_MOVE_TO_OTHER),
+            };
+            if !done {
+                let _ = MessageBeep(MB_OK);
+            }
+        }
+        CMD_TAGS => tags::edit(app),
+        CMD_REMOVE_TAGS => tags::remove(app),
         CMD_NEW_WINDOW => {
             if !instance::open_new_window(&cur(app).name) {
                 let _ = MessageBeep(MB_OK);

@@ -68,10 +68,14 @@ impl Scroll {
     /// does not fit) and the position kept in range. Showing a bar shrinks the client area and sends WM_SIZE again;
     /// that second pass changes nothing.
     pub unsafe fn fit(&mut self, hwnd: HWND, content: (i32, i32)) {
+        self.fit_page(hwnd, content, 0);
+    }
+
+    pub unsafe fn fit_page(&mut self, hwnd: HWND, content: (i32, i32), fixed: i32) {
         for (bar, len) in [(SB_VERT, content.1), (SB_HORZ, content.0)] {
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            let (page, pos) = if bar == SB_VERT { (rc.bottom, self.y) } else { (rc.right, self.x) };
+            let (page, pos) = if bar == SB_VERT { ((rc.bottom - fixed).max(1), self.y) } else { (rc.right, self.x) };
             let si = SCROLLINFO { cbSize: size_of::<SCROLLINFO>() as u32, fMask: SIF_RANGE | SIF_PAGE | SIF_POS, nMin: 0, nMax: len - 1, nPage: page.max(0) as u32, nPos: pos, ..Default::default() };
             let now = SetScrollInfo(hwnd, bar, &si, true);
             if bar == SB_VERT {
@@ -121,6 +125,10 @@ impl Scroll {
     /// Scrolls just far enough to show `child` (the control that took the keyboard focus). True when the content
     /// moved.
     pub unsafe fn reveal(&mut self, hwnd: HWND, child: HWND) -> bool {
+        self.reveal_page(hwnd, child, 0, 0)
+    }
+
+    pub unsafe fn reveal_page(&mut self, hwnd: HWND, child: HWND, top: i32, bottom: i32) -> bool {
         if child.0.is_null() || !IsChild(hwnd, child).as_bool() {
             return false;
         }
@@ -131,7 +139,7 @@ impl Scroll {
         let mut p = [POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.bottom }];
         MapWindowPoints(None, Some(hwnd), &mut p);
         let (left, right) = (p[0].x.min(p[1].x), p[0].x.max(p[1].x));
-        let (dx, dy) = (shift(left, right, rc.right), shift(p[0].y, p[1].y, rc.bottom));
+        let (dx, dy) = (shift(left, right, rc.right), shift(p[0].y - top, p[1].y - top, rc.bottom - top - bottom));
         let moved_x = dx != 0 && self.set(hwnd, SB_HORZ, self.x + dx);
         let moved_y = dy != 0 && self.set(hwnd, SB_VERT, self.y + dy);
         moved_x || moved_y

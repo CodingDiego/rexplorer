@@ -114,6 +114,7 @@ fn hit(item: &ShellItem, attrs: u32, query: &Query) -> bool {
     query.matches_lazy(
         &item.display_name(),
         || item.file_name(),
+        || item.parsing_name(),
         || folder,
         || item.size(),
         || item.property_time(&PKEY_DATE_MODIFIED).and_then(local_day),

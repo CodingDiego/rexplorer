@@ -19,6 +19,14 @@ pub struct Session {
     pub show_details: bool,
     pub tree_width: i32,
     pub preview_width: i32,
+    /// Dual pane: the saved tab the other pane shows (`split=`); None for one pane.
+    pub split: Option<usize>,
+    /// The focused (active) tab is in the second pane (`split_focus=second`).
+    pub split_focus_second: bool,
+    /// The second pane's share in thousandths (`split_ratio=`, 100 to 900).
+    pub split_ratio: u16,
+    /// A folder compare also reads files of equal size and time (`compare_rules=content=1`).
+    pub compare_content: bool,
     /// What each folder remembers, most recent first; kept in folders.txt beside session.txt.
     pub folders: Vec<(String, FolderView)>,
     /// session.txt's; see `rexplorer_core::settings::loaded_format`.
@@ -27,6 +35,11 @@ pub struct Session {
     pub extra: Vec<(String, String)>,
     /// The lines of a folders.txt from a newer format that this build does not read, its `format=` line first.
     pub folders_extra: Vec<String>,
+    /// The folders this window remembered or forgot since it last wrote folders.txt: only these go over what other
+    /// windows wrote meanwhile (`merge_folders`).
+    pub touched: Vec<String>,
+    /// Reset Folders since the last write: what other windows wrote before it goes too.
+    pub cleared: bool,
 }
 
 /// One folder's remembered view, sort, grouping and columns.
@@ -58,12 +71,42 @@ impl Session {
     pub fn remember(&mut self, key: &str, fv: FolderView) {
         self.folders.retain(|(k, _)| !k.eq_ignore_ascii_case(key));
         self.folders.insert(0, (key.to_string(), fv));
-        // The oldest folder goes, never a default.
-        while self.folders.len() > MAX_FOLDERS {
-            let Some(i) = self.folders.iter().rposition(|(k, _)| !k.starts_with('*')) else { break };
-            self.folders.remove(i);
-        }
+        self.touched.push(key.to_string());
+        cap(&mut self.folders);
     }
+
+    /// Forgets the folders `drop` picks.
+    pub fn forget(&mut self, drop: impl Fn(&str) -> bool) {
+        let (gone, kept) = std::mem::take(&mut self.folders).into_iter().partition(|(k, _)| drop(k));
+        self.folders = kept;
+        self.touched.extend(gone.into_iter().map(|(k, _): (String, FolderView)| k));
+    }
+
+    /// Reset Folders: every folder and both defaults, here and, at the next write, in folders.txt.
+    pub fn reset_folders(&mut self) {
+        (self.folders, self.touched, self.cleared) = (Vec::new(), Vec::new(), true);
+    }
+}
+
+/// The oldest folder goes past the cap, never a default.
+fn cap(f: &mut Vec<(String, FolderView)>) {
+    while f.len() > MAX_FOLDERS {
+        let Some(i) = f.iter().rposition(|(k, _)| !k.starts_with('*')) else { break };
+        f.remove(i);
+    }
+}
+
+/// What folders.txt holds after this window writes: the `touched` folders as `mine` has them (gone where `mine` no
+/// longer has them), most recent first, then what is on `disk` (written by every window) for the rest; nothing of
+/// `disk` after a Reset Folders (`cleared`).
+pub fn merge_folders(disk: Vec<(String, FolderView)>, mine: &[(String, FolderView)], touched: &[String], cleared: bool) -> Vec<(String, FolderView)> {
+    let is_touched = |k: &str| touched.iter().any(|t| t.eq_ignore_ascii_case(k));
+    let mut out: Vec<(String, FolderView)> = mine.iter().filter(|(k, _)| is_touched(k)).cloned().collect();
+    if !cleared {
+        out.extend(disk.into_iter().filter(|(k, _)| !is_touched(k)));
+    }
+    cap(&mut out);
+    out
 }
 
 /// A `format=` line, then one folder per line, tab-separated, the name last (paths may hold anything but a tab or
@@ -71,8 +114,7 @@ impl Session {
 /// `extra` (from [`parse_folders`]) goes last, and its own `format=` line replaces this build's.
 pub fn format_folders(f: &[(String, FolderView)], extra: &[String]) -> String {
     let mut out = if extra.is_empty() { format!("format={FORMAT}\n") } else { String::new() };
-    let clean = |t: &str| !t.contains(['\t', '\r', '\n']);
-    for (key, v) in f.iter().filter(|(k, v)| !k.is_empty() && clean(k) && clean(&v.view) && crate::connect::redact(k) == *k).take(MAX_FOLDERS) {
+    for (key, v) in f.iter().filter(|(k, v)| writable(k) && !v.view.contains(['\t', '\r', '\n'])).take(MAX_FOLDERS) {
         let cols: Vec<String> = v.cols.iter().take(MAX_COLS).map(|(i, w)| format!("{i}:{w}")).collect();
         let group = v.group.map_or("-".to_string(), |g| g.to_string());
         out.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\n", v.view, v.sort.0, v.sort.1 as u8, group, cols.join(","), key));
@@ -82,6 +124,11 @@ pub fn format_folders(f: &[(String, FolderView)], extra: &[String]) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Whether `format_folders` writes a folder named `key`: not one with a tab or line break, nor an FTP name with a password.
+fn writable(key: &str) -> bool {
+    !key.is_empty() && !key.contains(['\t', '\r', '\n']) && crate::connect::redact(key) == key
 }
 
 /// Reads `format_folders` text: the folders, and the lines to keep. A line that is too long, short or has a bad number
@@ -146,10 +193,16 @@ impl Default for Session {
             show_details: false,
             tree_width: 220,
             preview_width: 360,
+            split: None,
+            split_focus_second: false,
+            split_ratio: 500,
+            compare_content: false,
             folders: Vec::new(),
             format: FORMAT,
             extra: Vec::new(),
             folders_extra: Vec::new(),
+            touched: Vec::new(),
+            cleared: false,
         }
     }
 }
@@ -182,6 +235,10 @@ pub fn parse(text: &str) -> Session {
             "details" => s.show_details = v.trim() != "0",
             "tree_width" => s.tree_width = v.trim().parse().unwrap_or(s.tree_width),
             "preview_width" => s.preview_width = v.trim().parse().unwrap_or(s.preview_width),
+            "split" => s.split = v.trim().parse().ok(),
+            "split_focus" => s.split_focus_second = v.trim() == "second",
+            "split_ratio" => s.split_ratio = v.trim().parse().unwrap_or(s.split_ratio),
+            "compare_rules" => s.compare_content = v.split(';').any(|r| r.trim() == "content=1"),
             _ => s.extra.push((k.to_string(), v.to_string())),
         }
     }
@@ -192,6 +249,9 @@ pub fn parse(text: &str) -> Session {
     s.format = loaded_format(version);
     s.show_details &= !s.show_preview;
     s.active = s.active.min(s.tabs.len().saturating_sub(1));
+    // A split naming the active tab, or no saved tab, is one pane.
+    s.split = s.split.filter(|&t| t < s.tabs.len() && t != s.active);
+    s.split_ratio = s.split_ratio.clamp(100, 900);
     s.tree_width = s.tree_width.clamp(120, 1200);
     s.preview_width = s.preview_width.clamp(120, 1200);
     s
@@ -211,6 +271,16 @@ pub fn format(s: &Session) -> String {
         "active={}\nview={}\ntree={}\nsidebar={}\npreview={}\ndetails={}\ntree_width={}\npreview_width={}\n",
         active, s.view, s.show_tree as u8, s.show_sidebar as u8, s.show_preview as u8, s.show_details as u8, s.tree_width, s.preview_width
     ));
+    // The other pane's tab among those written (none when it was skipped or is the active one).
+    if let Some(split) = s.split.and_then(|t| kept.iter().position(|&i| i == t)).filter(|&n| n != active) {
+        out.push_str(&format!("split={split}\nsplit_focus={}\n", if s.split_focus_second { "second" } else { "first" }));
+    }
+    if s.split.is_some() || s.split_ratio != 500 {
+        out.push_str(&format!("split_ratio={}\n", s.split_ratio));
+    }
+    if s.compare_content {
+        out.push_str("compare_rules=content=1\n");
+    }
     for (k, v) in &s.extra {
         out.push_str(&format!("{k}={v}\n"));
     }
@@ -245,13 +315,40 @@ pub fn load() -> Session {
     s
 }
 
-pub fn save(s: &Session) {
+pub fn save(s: &mut Session) {
     let p = path();
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     let _ = save_to(&p, s);
-    let _ = rexplorer_core::settings::write_atomic(&folders_path(), format_folders(&s.folders, &s.folders_extra));
+    save_folders(s);
+}
+
+/// Writes folders.txt as read again now (other windows write it too) with this window's changes over it, and takes
+/// the result as this window's. Nothing changed, nothing written; a file that cannot be read is not written over.
+pub fn save_folders(s: &mut Session) {
+    save_folders_to(&folders_path(), s);
+}
+
+fn save_folders_to(p: &Path, s: &mut Session) {
+    if s.touched.is_empty() && !s.cleared {
+        return;
+    }
+    let (disk, extra) = match std::fs::read_to_string(p) {
+        Ok(t) => parse_folders(&t),
+        // Damaged (not UTF-8): written over, as a start that cannot read it starts without it.
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData) => Default::default(),
+        Err(_) => return,
+    };
+    let merged = merge_folders(disk, &s.folders, &s.touched, s.cleared);
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if rexplorer_core::settings::write_atomic(p, format_folders(&merged, &extra)).is_ok() {
+        // A folder the file cannot hold stays this window's for the session, as before it was written.
+        s.touched.retain(|k| !writable(k));
+        (s.folders, s.folders_extra, s.cleared) = (merged, extra, false);
+    }
 }
 
 pub fn load_from(p: &Path) -> Session {
@@ -337,6 +434,60 @@ mod tests {
         assert_eq!(s.folders.len(), MAX_FOLDERS);
         assert!(stored(&s, DEFAULT_GENERAL).is_some(), "the oldest entry was the default, and stayed");
         assert!(stored(&s, "C:\\f0").is_none(), "an old folder went instead");
+    }
+
+    #[test]
+    fn a_window_writes_only_what_it_changed_over_what_the_others_wrote() {
+        let f = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), fv(v, (0, false), None, &[]))).collect::<Vec<_>>();
+        let keys = |v: &[(String, FolderView)]| v.iter().map(|(k, f)| format!("{k}={}", f.view)).collect::<Vec<_>>().join(" ");
+        // This window read A and B at start; another window since wrote B as list and C.
+        let mut s = Session { folders: f(&[("C:\\a", "icons"), ("C:\\b", "icons")]), ..Session::default() };
+        let disk = f(&[("C:\\c", "tiles"), ("C:\\b", "list"), ("C:\\a", "icons")]);
+        s.remember("c:\\A", fv("details", (0, false), None, &[]));
+        assert_eq!(keys(&merge_folders(disk.clone(), &s.folders, &s.touched, false)), "c:\\A=details C:\\c=tiles C:\\b=list", "B stays the other window's");
+        // A forgotten folder goes from the file too; one only the other window has stays.
+        s.forget(|k| k.eq_ignore_ascii_case("C:\\b"));
+        assert_eq!(keys(&merge_folders(disk.clone(), &s.folders, &s.touched, false)), "c:\\A=details C:\\c=tiles");
+        // Nothing touched: the file as it is.
+        assert_eq!(merge_folders(disk.clone(), &[], &[], false), disk);
+        // Reset Folders drops what the others wrote before it; a folder remembered after it stays.
+        s.reset_folders();
+        assert!(merge_folders(disk.clone(), &s.folders, &s.touched, s.cleared).is_empty());
+        s.remember("C:\\d", fv("list", (0, false), None, &[]));
+        assert_eq!(keys(&merge_folders(disk, &s.folders, &s.touched, s.cleared)), "C:\\d=list");
+        // The cap still holds, and a default outlives the oldest folders.
+        let many: Vec<_> = (0..MAX_FOLDERS).map(|i| (format!("C:\\f{i}"), fv("icons", (0, false), None, &[]))).collect();
+        let mut s = Session::default();
+        s.remember(DEFAULT_GENERAL, fv("tiles", (0, false), None, &[]));
+        let out = merge_folders(many, &s.folders, &s.touched, false);
+        assert_eq!((out.len(), out[0].0.as_str(), out.last().map(|l| l.0.as_str())), (MAX_FOLDERS, DEFAULT_GENERAL, Some("C:\\f498")));
+    }
+
+    #[test]
+    fn save_folders_rereads_the_file_and_skips_when_nothing_changed() {
+        let dir = std::env::temp_dir().join(format!("rexplorer-merge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("folders.txt");
+        std::fs::write(&p, format_folders(&[("C:\\other".to_string(), fv("tiles", (0, false), None, &[]))], &[])).unwrap();
+        let mut s = Session::default();
+        save_folders_to(&p, &mut s);
+        assert!(std::fs::read_to_string(&p).unwrap().contains("C:\\other"), "nothing touched, nothing written");
+        s.remember("C:\\mine", fv("list", (0, false), None, &[]));
+        save_folders_to(&p, &mut s);
+        let back = parse_folders(&std::fs::read_to_string(&p).unwrap()).0;
+        assert_eq!(back.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["C:\\mine", "C:\\other"]);
+        assert_eq!((s.folders, s.touched.len()), (back, 0), "the window takes the merged list");
+        // A damaged file (not UTF-8) is written over; an FTP name with a password stays in memory, not on disk.
+        std::fs::write(&p, b"\xff\xfe junk").unwrap();
+        let mut s = Session::default();
+        s.remember("ftp://u:pw@h/x", fv("icons", (0, false), None, &[]));
+        s.remember("C:\\mine", fv("list", (0, false), None, &[]));
+        save_folders_to(&p, &mut s);
+        save_folders_to(&p, &mut s);
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(parse_folders(&text).0.len(), 1, "{text}");
+        assert!(!text.contains("pw") && s.folders.iter().any(|(k, _)| k == "ftp://u:pw@h/x"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -625,4 +776,74 @@ mod tests {
         }
         assert!(parsed > 500, "the valid lines must reach the caps: {parsed}");
     }
+
+    #[test]
+    fn an_own_column_in_folders_txt_reads_both_ways() {
+        use crate::nav::{chosen_columns, extra_wanted};
+        let own = crate::own_cols::Own::Sha256.index();
+        // This build writes the column's key like a shell column's.
+        let mine = [("C:\\x".to_string(), fv("details", (0, false), None, &[(0, 300), (own, 480), (3, 0)]))];
+        let text = format_folders(&mine, &[]);
+        assert_eq!(text, format!("format={FORMAT}\ndetails\t0\t0\t-\t0:300,{own}:480,3:0\tC:\\x\n"));
+        // An older build reads it with this same parser: the line and the column's key stay, and it writes them back.
+        let (read, extra) = parse_folders(&text);
+        assert_eq!((&read[..], extra.len()), (&mine[..], 0));
+        assert_eq!(format_folders(&read, &extra), text);
+        // Its folder offers no column with that key (asked for it, the shell answers nothing: own_cols' tests), so
+        // its header leaves the column out and keeps the rest in order.
+        let shell = [0, 1, 2, 3];
+        assert_eq!(extra_wanted(&shell, &read[0].1.cols), [own]);
+        assert_eq!(chosen_columns(&shell, &read[0].1.cols), [0, 3]);
+        // This build offers it in a file system folder, at its place.
+        let offered: Vec<u32> = shell.iter().copied().chain(crate::own_cols::offered("C:\\x").iter().map(|c| c.index)).collect();
+        assert_eq!(chosen_columns(&offered, &read[0].1.cols), [0, own, 3]);
+        assert_eq!(extra_wanted(&offered, &read[0].1.cols), Vec::<u32>::new(), "never asked of the shell");
+        // An older build's file, with no own column, reads in this build as it always did.
+        let old = format!("format={FORMAT}\nicons\t3\t1\t2\t0:300,3:0\tD:\\y\n");
+        assert_eq!(parse_folders(&old).0, [("D:\\y".to_string(), fv("icons", (3, true), Some(2), &[(0, 300), (3, 0)]))]);
+    }
+
+    #[test]
+    fn split_round_trips() {
+        let s = Session { tabs: vec!["C:\\a".into(), "C:\\b".into(), "C:\\c".into()], active: 2, split: Some(0), split_focus_second: true, split_ratio: 650, ..Session::default() };
+        let back = parse(&format(&s));
+        assert_eq!((back.active, back.split, back.split_focus_second, back.split_ratio), (2, Some(0), true, 650));
+        assert!(back.extra.is_empty());
+        // One pane writes no split, and keeps the ratio for the next time.
+        let one = parse(&format(&Session { split: None, ..s }));
+        assert_eq!((one.split, one.split_ratio), (None, 650));
+    }
+
+    #[test]
+    fn compare_content_round_trips() {
+        let on = parse(&format(&Session { compare_content: true, ..Session::default() }));
+        assert!(on.compare_content && on.extra.is_empty());
+        assert!(!parse(&format(&Session::default())).compare_content);
+        assert!(!format(&Session::default()).contains("compare_rules"), "nothing written for the default");
+        assert!(parse("compare_rules=subfolders=1;content=1;tolerance=2\n").compare_content);
+    }
+
+    #[test]
+    fn split_out_of_range_is_single() {
+        let s = parse("tab=a\ntab=b\nactive=1\nsplit=5\nsplit_ratio=5000\n");
+        assert_eq!((s.split, s.split_ratio), (None, 900));
+        assert_eq!(parse("tab=a\ntab=b\nactive=1\nsplit=1\n").split, None, "the active tab is no other pane");
+        assert_eq!(parse("tab=a\ntab=b\nactive=1\nsplit=x\n").split, None);
+        assert_eq!(parse("tab=a\ntab=b\nactive=1\nsplit=0\n").split, Some(0));
+    }
+
+    #[test]
+    fn older_build_keeps_split_as_extra() {
+        // An older build reads the split keys as unknown lines and writes them back: this build finds the split again.
+        let old = Session {
+            tabs: vec!["a".into(), "b".into()],
+            active: 1,
+            extra: vec![("split".into(), "0".into()), ("split_focus".into(), "second".into()), ("split_ratio".into(), "300".into())],
+            ..Session::default()
+        };
+        let text = format(&old);
+        let back = parse(&text);
+        assert_eq!((back.split, back.split_focus_second, back.split_ratio), (Some(0), true, 300));
+    }
+
 }

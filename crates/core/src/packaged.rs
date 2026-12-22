@@ -116,7 +116,7 @@ pub fn parse_manifest(xml: &str, out: &mut Vec<Registration>) {
     }
 }
 
-fn reg_string(key: &str, value: &str) -> Option<String> {
+pub(crate) fn reg_string(key: &str, value: &str) -> Option<String> {
     let (k, v) = (HSTRING::from(key), HSTRING::from(value));
     let mut cb = 0u32;
     unsafe { RegGetValueW(HKEY_CURRENT_USER, &k, &v, RRF_RT_REG_SZ, None, None, Some(&mut cb)) }.ok().ok()?;

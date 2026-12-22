@@ -53,7 +53,13 @@ impl ChangeWatch {
     /// Call from the message handler: releases the notification payload and returns copies of the items it names
     /// (empty for events that name none).
     pub fn acknowledge(wparam: WPARAM, lparam: LPARAM) -> Vec<Pidl> {
+        Self::acknowledge_event(wparam, lparam).1
+    }
+
+    /// `acknowledge`, with the event (`SHCNE_*`): for a rename the items are the old name, then the new one.
+    pub fn acknowledge_event(wparam: WPARAM, lparam: LPARAM) -> (u32, Vec<Pidl>) {
         let mut items = Vec::new();
+        let mut kind = 0;
         unsafe {
             let (mut pidls, mut event) = (std::ptr::null_mut(), 0);
             let lock = SHChangeNotification_Lock(HANDLE(wparam.0 as *mut _), lparam.0 as u32, Some(&mut pidls), Some(&mut event));
@@ -71,10 +77,11 @@ impl ChangeWatch {
                         }
                     }
                 }
+                kind = event as u32;
                 let _ = SHChangeNotification_Unlock(lock);
             }
         }
-        items
+        (kind, items)
     }
 }
 

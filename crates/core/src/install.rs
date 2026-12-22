@@ -689,6 +689,18 @@ fn uninstall_in(dir: &Path, reg_base: &str, links: Option<&(PathBuf, PathBuf)>) 
     Ok(summary.join("\n"))
 }
 
+/// The pid in the name of a folder one run keeps in %TEMP% until it exits: `rexplorer-show-<pid>` (members shown from
+/// archives) and `rexplorer-sftp-<pid>-<16 hex digits>` (files fetched from a server). No other name gives one.
+pub fn run_pid(name: &str) -> Option<u32> {
+    // Digits only: `parse` alone also takes a sign.
+    let pid = |s: &str| s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse().ok())?;
+    if let Some(shown) = name.strip_prefix("rexplorer-show-") {
+        return pid(shown);
+    }
+    let (run, nonce) = name.strip_prefix("rexplorer-sftp-")?.split_once('-')?;
+    (nonce.len() == 16 && nonce.bytes().all(|b| b.is_ascii_hexdigit())).then(|| pid(run))?
+}
+
 fn process_alive(pid: u32) -> bool {
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     // SAFETY: plain handle open and close; a pid that no longer exists fails the open.
@@ -745,8 +757,8 @@ pub fn cleanup_old() {
         if name.starts_with("rexplorer-") && name.ends_with(".old") {
             let _ = std::fs::remove_file(e.path());
         }
-        // archive_view::session_dir() of an instance that crashed or was killed: its exit cleanup never ran.
-        if let Some(pid) = name.strip_prefix("rexplorer-show-").and_then(|p| p.parse::<u32>().ok())
+        // A folder of an instance that crashed or was killed: its exit cleanup never ran.
+        if let Some(pid) = run_pid(&name)
             && !process_alive(pid)
         {
             let _ = std::fs::remove_dir_all(e.path());
@@ -812,6 +824,15 @@ mod tests {
     impl Drop for Scratch {
         fn drop(&mut self) {
             self.clean();
+        }
+    }
+
+    #[test]
+    fn only_a_run_s_own_temp_folders_name_its_pid() {
+        assert_eq!(run_pid("rexplorer-show-42"), Some(42));
+        assert_eq!(run_pid("rexplorer-sftp-42-0123456789abcdef"), Some(42));
+        for other in ["rexplorer-sftp-exit-42", "rexplorer-sftp-42", "rexplorer-sftp-42-xyz", "rexplorer-sftp-+42-0123456789abcdef", "rexplorer-show-42-1", "rexplorer-sftp-test"] {
+            assert_eq!(run_pid(other), None, "{other}");
         }
     }
 

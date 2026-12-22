@@ -59,7 +59,9 @@ const ID_NO_THUMBS: i32 = 138;
 const ID_FULL_PATH: i32 = 139;
 const ID_TIPS: i32 = 140;
 const ID_WIN_E_WINDOW: i32 = 141;
-const ID_CLOUD: i32 = 142;
+const ID_EXPAND: i32 = 142;
+const ID_VERIFY: i32 = 143;
+const ID_CLOUD: i32 = 144;
 
 const PAGES: [&str; 3] = ["fo.page_general", "fo.page_view", "fo.page_search"];
 const TAB: (i32, i32, i32, i32) = (12, 12, 72, 28);
@@ -67,13 +69,12 @@ const TAB: (i32, i32, i32, i32) = (12, 12, 72, 28);
 const CLIENT: (i32, i32) = (520, 600);
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_CLIPCHILDREN.0);
 const PAGE: (i32, i32, i32, i32) = (12, 40, 496, 510);
-const BUTTON: (i32, i32) = (84, 26);
 const ROW: i32 = 24;
 const DROP_ROWS: i32 = 7;
 const COMBO_ROW: i32 = 28;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Kind {
+pub(crate) enum Kind {
     Header,
     Label,
     Hint,
@@ -98,7 +99,7 @@ const fn c(page: usize, kind: Kind, id: i32, text: &'static str, x: i32, y: i32,
     Ctl { page, kind, id, text, r: (x, y, w, h) }
 }
 
-const RESTORE: (i32, i32, i32, i32) = (364, 352, 120, 26);
+const RESTORE: (i32, i32, i32, i32) = (324, 436, 160, 32);
 
 const CTLS: [Ctl; 38] = [
     c(0, Kind::Label, -1, "fo.open_to", 12, 12, 180, 26),
@@ -118,7 +119,7 @@ const CTLS: [Ctl; 38] = [
     c(0, Kind::Check, ID_RESTORE_TABS, "fo.restore_tabs", 24, 352, 296, ROW),
     c(0, Kind::Check, ID_WIN_E_WINDOW, "fo.win_e_window", 24, 376, 296, ROW),
     c(0, Kind::Check, ID_UPDATES, "fo.check_updates", 24, 400, 296, ROW),
-    c(0, Kind::Push, ID_RESTORE, "fo.restore_defaults", RESTORE.0, RESTORE.1, RESTORE.2, RESTORE.3),
+    c(0, Kind::Push, ID_RESTORE, "fo.restore_defaults", RESTORE.0, 436, RESTORE.2, RESTORE.3),
     c(1, Kind::Header, -1, "fo.folder_views", 12, 12, 472, 20),
     c(1, Kind::Hint, -1, "fo.folder_views_hint", 24, 36, 448, 40),
     c(1, Kind::Push, ID_APPLY_FOLDERS, "fo.apply_folders", 24, 80, 210, 26),
@@ -138,7 +139,7 @@ const CTLS: [Ctl; 38] = [
     c(2, Kind::Check, ID_ARCHIVES, "fo.include_archives", 24, 60, 448, ROW),
     // Two rows: its label is longer than the page is wide.
     c(2, Kind::Check, ID_CONTENTS, "fo.search_contents", 24, 84, 448, 2 * ROW),
-    c(2, Kind::Push, ID_RESTORE + 2, "fo.restore_defaults", RESTORE.0, RESTORE.1, RESTORE.2, RESTORE.3),
+    c(2, Kind::Push, ID_RESTORE + 2, "fo.restore_defaults", RESTORE.0, 196, RESTORE.2, RESTORE.3),
     c(2, Kind::Hint, -1, "fo.elevated_hint", 24, 144, 448, 40),
 ];
 
@@ -201,14 +202,14 @@ fn line_color(t: &Theme) -> u32 {
     if t.contrast.is_some() { t.text } else { theme::blend(t.surface, t.text, 0.14) }
 }
 
-struct Fonts {
-    ui: HFONT,
-    glyphs: HFONT,
+pub(crate) struct Fonts {
+    pub ui: HFONT,
+    pub glyphs: HFONT,
 }
 
 /// A check box or radio and its label inside `r`, on a `bg` backdrop.
 #[allow(clippy::too_many_arguments)] // a Win32 draw helper; a params struct would only be built at its two call sites
-unsafe fn draw_option(dc: HDC, r: &RECT, kind: Kind, on: bool, enabled: bool, focus: bool, label: &str, t: &Theme, f: &Fonts, dpi: i32, bg: u32) {
+pub(crate) unsafe fn draw_option(dc: HDC, r: &RECT, kind: Kind, on: bool, enabled: bool, focus: bool, label: &str, t: &Theme, f: &Fonts, dpi: i32, bg: u32) {
     let g = 16 * dpi / 96;
     let gy = r.top + (r.bottom - r.top - g) / 2;
     let fade = |c: u32| match t.contrast {
@@ -224,7 +225,7 @@ unsafe fn draw_option(dc: HDC, r: &RECT, kind: Kind, on: bool, enabled: bool, fo
     } else if on {
         theme::fill_round(dc, &b, fade(t.accent), 4 * dpi / 96);
         let mut gr = b;
-        text(dc, f.glyphs, theme::on_selection(t, 0x00FF_FFFF), "\u{E73E}", &mut gr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        text(dc, f.glyphs, theme::on_accent(t), "\u{E73E}", &mut gr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     } else {
         field(dc, &b, fade(t.secondary_text), bg, 4 * dpi / 96);
     }
@@ -294,6 +295,9 @@ fn list_rows() -> Vec<Row> {
         row(Kind::Check, 1, ID_COMPACT, "fo.compact"),
         row(Kind::Check, 1, ID_FULL_PATH, "fo.full_path"),
         row(Kind::Check, 1, ID_TIPS, "fo.item_tips"),
+        row(Kind::Check, 1, ID_VERIFY, "fo.verify_copies"),
+        row(Kind::Header, 0, -1, "fo.nav_pane"),
+        row(Kind::Check, 1, ID_EXPAND, "fo.expand_to_folder"),
     ]
 }
 
@@ -511,6 +515,8 @@ struct State {
     dirty: bool,
     ready: bool,
     done: bool,
+    /// Restore defaults was pressed on the View page: `expand_to_folder` follows Explorer's setting again.
+    expand_restored: bool,
     /// Where the content is scrolled to: a work area smaller than the dialog shows part of it.
     scroll: crate::fit::Scroll,
 }
@@ -526,14 +532,57 @@ unsafe fn extent(hwnd: HWND, dpi: i32) -> (i32, i32) {
     ((CLIENT.0 * dpi / 96).max(rc.right), (CLIENT.1 * dpi / 96).max(rc.bottom))
 }
 
+struct Frame {
+    top: i32,
+    bottom: i32,
+    buttons: [(i32, i32, i32, i32); 3],
+}
+
+unsafe fn frame(hwnd: HWND, st: &State) -> Frame {
+    let mut rc = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rc);
+    let dpi = GetDpiForWindow(hwnd);
+    let d = |n: i32| n * dpi as i32 / 96;
+    let (pad, gap, h) = (d(12), d(8), theme::band(32, 10, dpi));
+    let dc = GetDC(Some(hwnd));
+    let widths = ["fo.ok", "fo.cancel", "fo.apply"].map(|k| d(96).max(text_width(dc, st.fonts.ui, loc(k)) + d(24)));
+    ReleaseDC(Some(hwnd), dc);
+    let mut buttons = [(0, 0, 0, 0); 3];
+    let (mut x, mut y) = (rc.right - pad, rc.bottom - pad - h);
+    for i in (0..3).rev() {
+        let w = widths[i].min((rc.right - 2 * pad).max(1));
+        if i != 2 && x - w < pad {
+            x = rc.right - pad;
+            y -= h + gap;
+        }
+        buttons[i] = (x - w, y, w, h);
+        x -= w + gap;
+    }
+    let top = page_origin(dpi_of(hwnd)).1;
+    if y - pad < top + ROW * dpi_of(hwnd) / 96 {
+        let shift = CLIENT.1 * dpi_of(hwnd) / 96 - rc.bottom - st.scroll.y;
+        for b in &mut buttons { b.1 += shift; }
+        return Frame { top: 0, bottom: 0, buttons };
+    }
+    Frame { top, bottom: rc.bottom - y + pad, buttons }
+}
+
+unsafe fn fit_page(hwnd: HWND, st: &mut State) {
+    let dpi = dpi_of(hwnd);
+    let f = frame(hwnd, st);
+    let end = CTLS.iter().filter(|c| c.page == st.page).map(|c| c.r.1 + c.r.3).max().unwrap_or(0);
+    let height = if f.top == 0 { CLIENT.1 } else { end + 16 };
+    st.scroll.fit_page(hwnd, (CLIENT.0 * dpi / 96, height * dpi / 96), f.top + f.bottom);
+}
+
 unsafe fn place(hwnd: HWND, st: &State) {
     let dpi = dpi_of(hwnd);
-    let (sx, sy) = (st.scroll.x, st.scroll.y);
-    let (cw, ch) = extent(hwnd, dpi);
-    let rc = RECT { left: -sx, top: -sy, right: cw - sx, bottom: ch - sy };
+    let f = frame(hwnd, st);
+    let mut client = RECT::default();
+    let _ = GetClientRect(hwnd, &mut client);
     let s = |v: i32| v * dpi / 96;
     let (ox, oy) = page_origin(dpi);
-    let (ox, oy) = (ox - sx, oy - sy);
+    let (ox, oy) = (ox - st.scroll.x, oy - st.scroll.y);
     let eh = st.theme.font_size * dpi / 72 * 4 / 3 + s(4);
     for (i, ctl) in CTLS.iter().enumerate() {
         let h = st.hw[i];
@@ -547,12 +596,23 @@ unsafe fn place(hwnd: HWND, st: &State) {
             Kind::Combo => MoveWindow(h, x, y, w, hh + DROP_ROWS * s(COMBO_ROW), true),
             _ => MoveWindow(h, x, y, w, hh, true),
         };
+        // The child keeps its full rect for keyboard navigation, clipped to the scrolling page.
+        let mut r = RECT::default();
+        let _ = GetWindowRect(h, &mut r);
+        let mut origin = POINT::default();
+        let _ = ClientToScreen(hwnd, &mut origin);
+        let y = r.top - origin.y;
+        let height = r.bottom - r.top;
+        let top = (f.top - y).clamp(0, height);
+        let bottom = (client.bottom - f.bottom - y).clamp(top, height);
+        let region = if top == 0 && bottom == height { HRGN::default() } else { CreateRectRgn(0, top, r.right - r.left, bottom) };
+        if SetWindowRgn(h, Some(region), true) == 0 && !region.is_invalid() {
+            let _ = DeleteObject(region.into());
+        }
     }
-    let (bw, bh) = (s(BUTTON.0), s(BUTTON.1));
-    let by = rc.bottom - s(12) - bh;
-    let _ = MoveWindow(st.apply, rc.right - s(12) - bw, by, bw, bh, true);
-    let _ = MoveWindow(st.cancel, rc.right - s(12) - 2 * bw - s(8), by, bw, bh, true);
-    let _ = MoveWindow(st.ok, rc.right - s(12) - 3 * bw - s(16), by, bw, bh, true);
+    for (h, (x, y, w, height)) in [st.ok, st.cancel, st.apply].into_iter().zip(f.buttons) {
+        let _ = MoveWindow(h, x, y, w, height, true);
+    }
 }
 
 unsafe fn create_children(hwnd: HWND, st: &mut State) {
@@ -653,6 +713,9 @@ unsafe fn show_page(st: &mut State, page: usize) {
         }
     }
     let parent = GetParent(st.ok).unwrap_or_default();
+    st.scroll.y = 0;
+    fit_page(parent, st);
+    place(parent, st);
     let _ = InvalidateRect(Some(parent), None, true);
     if let Some(i) = CTLS.iter().position(|c| c.page == page && !matches!(c.kind, Kind::Header | Kind::Label | Kind::Hint) && (c.kind != Kind::Push)) {
         let _ = SetFocus(Some(st.hw[i]));
@@ -734,6 +797,8 @@ unsafe fn load(st: &mut State, p: &Profile, page: Option<usize>) {
             (ID_COMPACT, p.compact_view),
             (ID_FULL_PATH, p.full_path_title),
             (ID_TIPS, p.item_tips),
+            (ID_VERIFY, p.verify_copies),
+            (ID_EXPAND, expand_to_folder(p)),
         ] {
             set_on(st, id, on);
         }
@@ -785,6 +850,8 @@ unsafe fn profile_of(st: &State, base: &Profile) -> Profile {
         compact_view: get_on(st, ID_COMPACT),
         full_path_title: get_on(st, ID_FULL_PATH),
         item_tips: get_on(st, ID_TIPS),
+        verify_copies: get_on(st, ID_VERIFY),
+        expand_to_folder: expand_choice(base.expand_to_folder, st.expand_restored, rexplorer_core::import_explorer::expand_to_open_folder(), get_on(st, ID_EXPAND)),
         search_delay_ms: delay(ID_SEARCH_DELAY, base.search_delay_ms, 50, 5000),
         hover_preview_ms: delay(ID_HOVER_DELAY, base.hover_preview_ms, 200, 10000),
         search_system: get_on(st, ID_SYSTEM),
@@ -792,6 +859,17 @@ unsafe fn profile_of(st: &State, base: &Profile) -> Profile {
         search_contents: get_on(st, ID_CONTENTS),
         ..base.clone()
     }
+}
+
+/// Whether the folder tree expands to the open folder: the profile's choice, else Explorer's.
+fn expand_to_folder(p: &Profile) -> bool {
+    p.expand_to_folder.unwrap_or_else(rexplorer_core::import_explorer::expand_to_open_folder)
+}
+
+/// The profile's `expand_to_folder` once the box reads `on`: unset follows Explorer's own setting (`explorer`), and
+/// stays unset while the box agrees with it. `restored`: Restore defaults was pressed, which unsets it.
+fn expand_choice(old: Option<bool>, restored: bool, explorer: bool, on: bool) -> Option<bool> {
+    if (old.is_none() || restored) && on == explorer { None } else { Some(on) }
 }
 
 /// The underline choices only matter while single click is on.
@@ -829,12 +907,14 @@ unsafe fn draw_push(st: &State, di: &DRAWITEMSTRUCT) {
     let disabled = di.itemState.0 & ODS_DISABLED.0 != 0;
     let outside = if CTLS[at(id)].id == id { t.surface } else { t.background };
     let pressed = di.itemState.0 & ODS_SELECTED.0 != 0;
-    let (border, fill) = if primary {
-        let a = if pressed { theme::blend(t.accent, 0, 0.2) } else { t.accent };
+    // The keyboard focus shows once the keyboard is in use (ODS_NOFOCUSRECT clear).
+    let focus = di.itemState.0 & ODS_FOCUS.0 != 0 && di.itemState.0 & 0x0200 /* ODS_NOFOCUSRECT */ == 0;
+    let radius = 6 * dpi / 96;
+    let (border, fill) = if primary && !disabled {
+        let a = theme::primary_fill(t, false, pressed);
         (a, a)
     } else {
-        let f = if pressed { theme::pressed(t) } else { t.background };
-        (if di.itemState.0 & ODS_FOCUS.0 != 0 { t.accent } else { theme::blend(t.surface, t.text, 0.3) }, f)
+        (if disabled { theme::disabled_ink(t) } else { theme::field_edge(t) }, if pressed { theme::pressed(t) } else { t.background })
     };
     let dc = di.hDC;
     solid(dc, &di.rcItem, outside);
@@ -844,12 +924,18 @@ unsafe fn draw_push(st: &State, di: &DRAWITEMSTRUCT) {
     let mut r = di.rcItem;
     // One pixel in: the outline includes its right and bottom edge.
     let inner = RECT { right: r.right - 1, bottom: r.bottom - 1, ..r };
-    if let Some(c) = theme::contrast_button(dc, &inner, t, pressed, di.itemState.0 & ODS_FOCUS.0 != 0, disabled, 4 * dpi / 96) {
+    if let Some(c) = theme::contrast_button(dc, &inner, t, pressed, focus, disabled, radius) {
         text(dc, st.fonts.ui, c, &label, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         return;
     }
-    field(dc, &di.rcItem, if disabled { line_color(t) } else { border }, fill, 4 * dpi / 96);
-    let color = if primary && !disabled { 0x00FF_FFFF } else if disabled { theme::blend(t.surface, t.text, 0.4) } else { t.text };
+    field(dc, &di.rcItem, border, fill, radius);
+    if focus && primary && !disabled {
+        let k = (2 * dpi / 96).max(1);
+        theme::outline_round(dc, &RECT { left: inner.left + k, top: inner.top + k, right: inner.right - k, bottom: inner.bottom - k }, theme::on_accent(t), (radius - k).max(0), k);
+    } else if focus {
+        theme::focus_ring(dc, &inner, t, fill, radius, dpi as u32);
+    }
+    let color = if primary && !disabled { theme::on_accent(t) } else if disabled { theme::disabled_ink(t) } else { t.text };
     text(dc, st.fonts.ui, color, &label, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
@@ -903,7 +989,11 @@ unsafe fn paint_background(hwnd: HWND, dc: HDC, st: &State) {
     let rc = RECT { left: 0, top: 0, right: cw, bottom: ch };
     solid(dc, &rc, t.background);
     let line = line_color(t);
-    let page = pos(PAGE, dpi);
+    let mut page = pos(PAGE, dpi);
+    let f = frame(hwnd, st);
+    let mut client = RECT::default();
+    let _ = GetClientRect(hwnd, &mut client);
+    if f.top != 0 { page.bottom = client.bottom - f.bottom; }
     solid(dc, &page, line);
     solid(dc, &RECT { left: page.left + 1, top: page.top + 1, right: page.right - 1, bottom: page.bottom - 1 }, t.surface);
     for (i, name) in PAGES.iter().enumerate() {
@@ -920,6 +1010,8 @@ unsafe fn paint_background(hwnd: HWND, dc: HDC, st: &State) {
         }
     }
     let (ox, oy) = page_origin(dpi);
+    let oy = oy - if f.top == 0 { 0 } else { st.scroll.y };
+    let _ = IntersectClipRect(dc, page.left + 1, page.top + 1, page.right - 1, page.bottom - 1);
     for ctl in CTLS.iter().filter(|c| c.page == st.page) {
         let mut r = pos(ctl.r, dpi);
         r = RECT { left: r.left + ox, top: r.top + oy, right: r.right + ox, bottom: r.bottom + oy };
@@ -962,8 +1054,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     match msg {
         WM_SIZE => {
             if !st.ok.0.is_null() {
-                let dpi = dpi_of(hwnd);
-                st.scroll.fit(hwnd, (CLIENT.0 * dpi / 96, CLIENT.1 * dpi / 96));
+                fit_page(hwnd, st);
                 place(hwnd, st);
             }
             LRESULT(0)
@@ -1010,14 +1101,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let old = SelectObject(mem, bmp.into());
             crate::rtl::match_dc(mem, dc);
             paint_background(hwnd, mem, st);
-            let _ = BitBlt(dc, 0, 0, rc.right, rc.bottom, Some(mem), st.scroll.x, st.scroll.y, SRCCOPY);
+            let sy = if frame(hwnd, st).top == 0 { st.scroll.y } else { 0 };
+            let _ = BitBlt(dc, 0, 0, rc.right, rc.bottom, Some(mem), st.scroll.x, sy, SRCCOPY);
             SelectObject(mem, old);
             let _ = DeleteObject(bmp.into());
             let _ = DeleteDC(mem);
             LRESULT(1)
         }
         WM_LBUTTONDOWN => {
-            let (x, y) = (lparam.0 as i16 as i32 + st.scroll.x, (lparam.0 >> 16) as i16 as i32 + st.scroll.y);
+            let (x, y) = (lparam.0 as i16 as i32 + st.scroll.x, (lparam.0 >> 16) as i16 as i32 + if frame(hwnd, st).top == 0 { st.scroll.y } else { 0 });
             let dpi = dpi_of(hwnd);
             if let Some(i) = (0..PAGES.len()).find(|&i| {
                 let r = tab_rect(i, dpi);
@@ -1078,7 +1170,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     if nav::listing(st.app).is_some_and(nav::is_home) {
                         nav::refresh(st.app);
                     }
-                    source::share_searches(st.app);
                     // A disabled window cannot keep the focus: hand it on first or the dialog loses its keyboard.
                     // WM_NEXTDLGCTL would do nothing: this is a plain window, not DefDlgProc's.
                     if let Ok(next) = GetNextDlgTabItem(hwnd, Some(st.hw[i]), false) {
@@ -1105,6 +1196,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 x if (ID_RESTORE..ID_RESTORE + 3).contains(&x) => {
                     load(st, &Profile::default_profile(), Some((x - ID_RESTORE) as usize));
+                    st.expand_restored |= x - ID_RESTORE == 1;
                     sync_enabled(st);
                     mark_dirty(st);
                     let _ = InvalidateRect(Some(hwnd), None, true);
@@ -1231,6 +1323,7 @@ unsafe fn dialog(app: *mut App) {
         dirty: false,
         ready: false,
         done: false,
+        expand_restored: false,
         scroll: Default::default(),
     });
     let mut pr = RECT::default();
@@ -1266,9 +1359,6 @@ unsafe fn dialog(app: *mut App) {
         load(&mut st, &p, None);
         sync_enabled(&st);
         // The WM_SIZE of creation came before the controls: the scroll range and the first layout are set here.
-        let content_dpi = dpi_of(hwnd);
-        st.scroll.fit(hwnd, (CLIENT.0 * content_dpi / 96, CLIENT.1 * content_dpi / 96));
-        place(hwnd, &st);
         show_page(&mut st, 0);
         st.ready = true;
         let _ = EnableWindow(parent, false);
@@ -1284,7 +1374,8 @@ unsafe fn dialog(app: *mut App) {
                 DispatchMessageW(&msg);
             }
             // Tab can move the focus to a control scrolled out of view.
-            if msg.message == WM_KEYDOWN && st.scroll.reveal(hwnd, GetFocus()) {
+            let frame = frame(hwnd, &st);
+            if msg.message == WM_KEYDOWN && (frame.top == 0 || st.hw.contains(&GetFocus())) && st.scroll.reveal_page(hwnd, GetFocus(), frame.top, frame.bottom) {
                 place(hwnd, &st);
                 let _ = InvalidateRect(Some(hwnd), None, true);
             }
@@ -1333,6 +1424,8 @@ unsafe fn apply_profile(app: *mut App, new: Profile) {
         ("never_thumbnails", b(old.never_thumbnails), b(new.never_thumbnails)),
         ("full_path_title", b(old.full_path_title), b(new.full_path_title)),
         ("item_tips", b(old.item_tips), b(new.item_tips)),
+        ("verify_copies", b(old.verify_copies), b(new.verify_copies)),
+        ("expand_to_folder", old.expand_to_folder.map_or(String::new(), b), new.expand_to_folder.map_or(String::new(), b)),
         ("search_system", b(old.search_system), b(new.search_system)),
         ("search_archives", b(old.search_archives), b(new.search_archives)),
         ("search_contents", b(old.search_contents), b(new.search_contents)),
@@ -1345,7 +1438,6 @@ unsafe fn apply_profile(app: *mut App, new: Profile) {
         }
     }
     sync(&new);
-    source::share_searches(app);
     if new.check_updates && !old.check_updates {
         check_updates((*app).hwnd);
     }
@@ -1390,7 +1482,7 @@ unsafe fn folder_view(app: *mut App) -> Option<(nav::FolderKind, session::Folder
 /// default of folders of type `kind` (pictures or general), and what the folders of that type remember is forgotten.
 unsafe fn apply_to_folders(app: *mut App, kind: nav::FolderKind, fv: session::FolderView) {
     let roots = nav::pictures_roots();
-    (*app).session.folders.retain(|(k, _)| k.starts_with('*') || nav::is_downloads(k) || !(ui::is_fs_path(k) && nav::kind_of(k, &roots) == kind));
+    (*app).session.forget(|k| !k.starts_with('*') && !nav::is_downloads(k) && ui::is_fs_path(k) && nav::kind_of(k, &roots) == kind);
     (*app).session.remember(kind.key(), fv);
     nav::session_changed(app);
 }
@@ -1398,8 +1490,9 @@ unsafe fn apply_to_folders(app: *mut App, kind: nav::FolderKind, fv: session::Fo
 /// "Reset Folders": every remembered folder view and both defaults are forgotten; the active folder opens by the built-in
 /// rules again.
 unsafe fn reset_folders(app: *mut App) {
-    (*app).session.folders.clear();
+    (*app).session.reset_folders();
     nav::session_changed(app);
+    nav::cur(app).forget_view = true;
     nav::refresh(app);
 }
 
@@ -1488,6 +1581,20 @@ mod tests {
         let old = SelectObject(dc, font.into());
         theme::draw_text(dc, label, r, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
         SelectObject(dc, old);
+    }
+
+    #[test]
+    fn expand_to_folder_is_written_only_when_it_differs_from_explorer() {
+        assert_eq!(expand_choice(None, false, false, false), None);
+        assert_eq!(expand_choice(None, false, true, true), None);
+        assert_eq!(expand_choice(None, false, false, true), Some(true));
+        assert_eq!(expand_choice(None, false, true, false), Some(false));
+        assert_eq!(expand_choice(Some(true), false, true, true), Some(true), "once chosen, kept");
+        assert_eq!(expand_choice(Some(true), false, false, false), Some(false));
+        // Restore defaults: the box shows Explorer's setting, and the key goes, so it follows Explorer's again.
+        assert_eq!(expand_choice(Some(true), true, false, false), None);
+        assert_eq!(expand_choice(Some(false), true, true, true), None);
+        assert_eq!(expand_choice(Some(true), true, false, true), Some(true), "then ticked again: chosen");
     }
 
     #[test]

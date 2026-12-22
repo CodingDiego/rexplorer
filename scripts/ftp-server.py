@@ -1,5 +1,6 @@
 """Read-only passive FTP server on 127.0.0.1 for scripts\ftp-check.ps1 (#36). Standard library only.
-usage: ftp-server.py <root> <port> <user> <password> <logfile>"""
+usage: ftp-server.py <root> <port> <user> <password> <logfile>
+A file whose name starts with "slow-" is sent 6 s after its RETR, for a copy given up while it waits."""
 import os, socket, socketserver, sys, threading, time
 
 ROOT, PORT, USER, PASSWORD, LOG = os.path.abspath(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
@@ -113,6 +114,8 @@ class Handler(socketserver.StreamRequestHandler):
                     continue
                 self.reply("150 sending")
                 conn = self.data()
+                if os.path.basename(real).startswith("slow-"):
+                    time.sleep(6)
                 with open(real, "rb") as f:
                     f.seek(self.rest)
                     conn.sendall(f.read())

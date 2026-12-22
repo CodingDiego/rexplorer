@@ -1,0 +1,7 @@
+# One ed25519 host key, OpenSSH's defaults for the rest.
+HostKey /etc/ssh/ssh_host_ed25519_key
+PasswordAuthentication yes
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+PermitRootLogin no
+Subsystem sftp internal-sftp

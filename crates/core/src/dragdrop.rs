@@ -214,6 +214,27 @@ pub fn clipboard_paths() -> Vec<String> {
     unsafe { OleGetClipboard() }.map(|d| hdrop_paths(&d)).unwrap_or_default()
 }
 
+/// The clipboard's file list for a Paste. Another program can hold the clipboard open for a moment (a clipboard
+/// history, a manager), and the read then finds nothing: while CF_HDROP is offered it is read again, and None says it
+/// never worked, so a paste is never dropped in silence. Items with no file (only a "Shell IDList Array": a phone, an
+/// FTP listing) give an empty list: the shell's Paste handles those.
+pub fn clipboard_paths_for_paste() -> Option<Vec<String>> {
+    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    read_again(clipboard_paths, || unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32) }.is_ok())
+}
+
+/// `read` up to 10 times 30 ms apart while it finds nothing and `offered` says there is something.
+pub fn read_again(read: impl Fn() -> Vec<String>, offered: impl Fn() -> bool) -> Option<Vec<String>> {
+    for _ in 0..10 {
+        let paths = read();
+        if !paths.is_empty() || !offered() {
+            return Some(paths);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    None
+}
+
 /// Opens the clipboard for `owner`, retrying once: a clipboard manager may hold it for a moment.
 fn open_clipboard(owner: HWND) -> bool {
     unsafe {

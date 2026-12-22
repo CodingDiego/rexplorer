@@ -1,0 +1,453 @@
+//! Tags and notes on file system items (crates\core\src\tags.rs has the file's format and its rules): this window's copy
+//! of tags.txt, the commands "Tags and note..." and "Remove tags and note", their Undo, and the entries following an item
+//! renamed or moved (by rexplorer, or seen by a shell change notification of a folder a tab shows).
+//!
+//! The file lives beside folders.txt and is kept as folders.txt is: read when it changed since this window last read or
+//! wrote it (a listing shown, the window activated, a command), and written once per change, read again first with
+//! this window's changes replayed over it, so two windows never undo each other. A cell reads memory only.
+//! shortcut: the file is read and written on the UI thread, as folders.txt is; it is small (20,000 items at most) and in
+//! the profile folder. Move it to a worker if a profile on a slow share makes that felt.
+
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use super::*;
+use crate::own_cols::Own;
+use rexplorer_core::i18n::tr;
+use rexplorer_core::tags::{self, Change, Parsed, Saved, Tagged, Tags};
+use rexplorer_core::undo::Op;
+
+#[derive(Default)]
+pub(crate) struct Store {
+    tags: Tags,
+    // A watched rename can be the first half of an editor saving via a backup.
+    recent: Vec<(std::time::Instant, String, String, tags::Entry)>,
+    /// Changes not written yet (the file could not be read or written): replayed over it at the next write.
+    pending: Vec<Change>,
+    /// tags.txt is from a newer rexplorer: nothing of it is shown and nothing is written to it.
+    newer: bool,
+    /// The file's last write time when this window last read or wrote it (Some(None): not there); None: never read.
+    seen: Option<Option<SystemTime>>,
+}
+
+/// Why a change was not saved.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Refused {
+    Newer,
+    /// The file could not be read or written: the change stays in this window and goes with the next write.
+    Unsaved,
+}
+
+pub(crate) fn file() -> PathBuf {
+    crate::session::folders_path().with_file_name("tags.txt")
+}
+
+fn modified(p: &Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+enum Disk {
+    Read(Tags),
+    Newer,
+    /// Refused or locked: left alone.
+    Unreadable,
+}
+
+fn read(p: &Path) -> Disk {
+    match std::fs::read(p) {
+        Ok(b) => match Tags::parse(&b) {
+            Parsed::Items(t) => Disk::Read(t),
+            Parsed::Newer(_) => Disk::Newer,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Disk::Read(Tags::default()),
+        Err(_) => Disk::Unreadable,
+    }
+}
+
+/// Serialize read/modify/write across processes. Only a short wait on the UI thread.
+fn lock_store(p: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    if let Some(dir) = p.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let open = || std::fs::OpenOptions::new().create(true).truncate(false).write(true).share_mode(0).open(p.with_extension("lock"));
+    for _ in 0..10 {
+        match open() {
+            // ERROR_SHARING_VIOLATION: another window holds it for its own write.
+            Err(e) if e.raw_os_error() == Some(32) => std::thread::sleep(std::time::Duration::from_millis(3)),
+            result => return result,
+        }
+    }
+    open()
+}
+
+impl Store {
+    pub(crate) fn get(&self, path: &str) -> Option<&tags::Entry> {
+        self.tags.get(path)
+    }
+
+    /// The `tag:` search's copy of the tags (no notes).
+    pub(crate) fn tagged(&self) -> Tagged {
+        self.tags.tagged()
+    }
+
+    /// A cell of the Tags or Note column for `path`: the tags, or the note's first line.
+    pub(crate) fn cell(&self, own: Own, path: &str) -> String {
+        let Some(e) = self.tags.get(path) else { return String::new() };
+        match own {
+            Own::Tags => e.tags.join(", "),
+            Own::Note => e.note.lines().next().unwrap_or_default().to_string(),
+            Own::Sha256 | Own::Compare => String::new(),
+        }
+    }
+
+    /// Reads the file again when it changed since this window read or wrote it; whether what is shown changed.
+    pub(crate) fn fresh(&mut self) -> bool {
+        self.fresh_at(&file())
+    }
+
+    fn fresh_at(&mut self, p: &Path) -> bool {
+        let m = modified(p);
+        if self.seen == Some(m) {
+            return false;
+        }
+        match read(p) {
+            Disk::Read(mut t) => {
+                let at = now();
+                for c in &self.pending {
+                    t.apply(c, at);
+                }
+                (self.tags, self.newer, self.seen) = (t, false, Some(m));
+                true
+            }
+            Disk::Newer => {
+                (self.tags, self.newer, self.seen) = (Tags::default(), true, Some(m));
+                true
+            }
+            Disk::Unreadable => false,
+        }
+    }
+
+    /// Applies `changes` and writes the file: read again first, the changes not written yet and these replayed over it.
+    /// Ok(whether anything changed); nothing changed, nothing written.
+    pub(crate) fn commit(&mut self, changes: Vec<Change>) -> std::result::Result<bool, Refused> {
+        self.commit_at(&file(), changes)
+    }
+
+    fn commit_at(&mut self, p: &Path, changes: Vec<Change>) -> std::result::Result<bool, Refused> {
+        let _lock = match lock_store(p) {
+            Ok(lock) => lock,
+            Err(_) => {
+                for c in &changes {
+                    self.tags.apply(c, now());
+                }
+                self.pending.extend(changes);
+                return Err(Refused::Unsaved);
+            }
+        };
+        let at = now();
+        let mut base = match read(p) {
+            Disk::Read(t) => t,
+            Disk::Newer => {
+                (self.tags, self.newer, self.seen) = (Tags::default(), true, Some(modified(p)));
+                return Err(Refused::Newer);
+            }
+            Disk::Unreadable => {
+                let mut changed = false;
+                for c in &changes {
+                    changed |= self.tags.apply(c, at);
+                }
+                if changed {
+                    self.pending.extend(changes);
+                }
+                return if changed { Err(Refused::Unsaved) } else { Ok(false) };
+            }
+        };
+        self.newer = false;
+        let mut changed = false;
+        for c in self.pending.iter().chain(&changes) {
+            changed |= base.apply(c, at);
+        }
+        if !changed {
+            // Already so on disk (another window wrote it, or the same move came twice): nothing to write.
+            (self.tags, self.seen) = (base, Some(modified(p)));
+            self.pending.clear();
+            return Ok(false);
+        }
+        self.pending.extend(changes);
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let written = rexplorer_core::settings::write_atomic(p, base.format()).is_ok();
+        self.tags = base;
+        if written {
+            self.pending.clear();
+            self.seen = Some(modified(p));
+            Ok(true)
+        } else {
+            Err(Refused::Unsaved)
+        }
+    }
+}
+
+unsafe fn store<'a>(app: *mut App) -> &'a mut Store {
+    &mut (*app).tags
+}
+
+/// Redraws the cells from the store: both lists of dual pane, which may show the same files.
+unsafe fn repaint(app: *mut App) {
+    for list in std::iter::once((*app).list).chain(crate::dual::other_list(app)) {
+        let _ = InvalidateRect(Some(list), None, false);
+    }
+}
+
+/// The window was activated or a listing shown: the file read again if another window wrote it, the list redrawn then.
+pub(crate) unsafe fn fresh(app: *mut App) {
+    if store(app).fresh() {
+        repaint(app);
+    }
+}
+
+/// SFGAO_FILESYSTEM: a search result inside an archive has a path-like name without it.
+const SFGAO_FILESYSTEM: u32 = 0x4000_0000;
+
+/// The selected items that can carry tags: file system items of a real folder (not This PC's drives, not a zip's
+/// members: one check of the folder, as `list::selected_paths` does) or of search results (not the Recycle Bin's).
+/// None when nothing is selected or one of them cannot.
+pub(crate) unsafe fn selection(app: *mut App) -> Option<Vec<String>> {
+    let rows = crate::list::selected_indices((*app).list);
+    if rows.is_empty() || cur(app).loading.is_some() {
+        return None;
+    }
+    let paths: Vec<String> = match crate::nav::source(app)? {
+        Source::Shell(l) if !nav::is_home(l) && Path::new(&l.folder.parsing_name).is_dir() => rows.iter().filter_map(|&i| l.items.get(i)).map(|it| it.parsing_name()).collect(),
+        Source::Search(s) => rows.iter().filter_map(|&i| s.rows.get(i)).filter(|r| r.item.attributes(SFGAO_FILESYSTEM) != 0).map(|r| r.item.parsing_name()).collect(),
+        _ => return None,
+    };
+    (paths.len() == rows.len() && paths.iter().all(|p| tags::path_ok(p) && !rexplorer_core::menu::in_recycle_bin(p))).then_some(paths)
+}
+
+/// Whether "Remove tags and note" has something to remove in the selection.
+pub(crate) unsafe fn can_remove(app: *mut App) -> bool {
+    selection(app).is_some_and(|ps| ps.iter().any(|p| store(app).get(p).is_some()))
+}
+
+/// Saves `changes`, recorded for Undo as one entry; the list redrawn. Says why when they could not be saved.
+unsafe fn change(app: *mut App, changes: Vec<Change>) {
+    let paths: Vec<String> = changes.iter().filter_map(|c| if let Change::Set { path, .. } = c { Some(path.clone()) } else { None }).collect();
+    let before = store(app).tags.saved(&paths);
+    match store(app).commit(changes) {
+        Ok(false) => {}
+        Ok(true) => (*app).undo.record(Op::Tags(before)),
+        Err(Refused::Unsaved) => {
+            (*app).undo.record(Op::Tags(before));
+            message((*app).hwnd, tr("err.tags_unsaved"));
+        }
+        Err(Refused::Newer) => message((*app).hwnd, tr("dlg.tags.status.newer")),
+    }
+    repaint(app);
+}
+
+/// Ctrl+Shift+T and the menus' "Tags and note...": the dialog for the selection, its changes saved as one Undo entry.
+pub(crate) unsafe fn edit(app: *mut App) {
+    let Some(paths) = selection(app) else {
+        let _ = MessageBeep(MB_OK);
+        return;
+    };
+    store(app).fresh();
+    let s = store(app);
+    let items: Vec<crate::tags_dialog::Item> = s.tags.saved(&paths).0;
+    let (used, read_only) = (s.tags.all_tags(), s.newer);
+    let Some(changes) = crate::tags_dialog::run((*app).hwnd, &(*app).theme, items, used, read_only) else { return };
+    if !changes.is_empty() {
+        change(app, changes);
+    }
+}
+
+/// "Remove tags and note" on the selection, as one Undo entry.
+pub(crate) unsafe fn remove(app: *mut App) {
+    let Some(paths) = selection(app) else {
+        let _ = MessageBeep(MB_OK);
+        return;
+    };
+    store(app).fresh();
+    let changes: Vec<Change> = paths.into_iter().filter(|p| store(app).get(p).is_some()).map(|path| Change::Set { path, tags: Vec::new(), note: String::new() }).collect();
+    if changes.is_empty() {
+        let _ = MessageBeep(MB_OK);
+        return;
+    }
+    change(app, changes);
+}
+
+/// Undo (or Redo) of a tags entry: puts `saved` back; what it replaced, for the opposite stack (empty when refused).
+pub(crate) unsafe fn put_back(app: *mut App, saved: &Saved) -> Vec<Op> {
+    let paths: Vec<String> = saved.0.iter().map(|(p, ..)| p.clone()).collect();
+    let before = store(app).tags.saved(&paths);
+    let done = match store(app).commit(saved.changes()) {
+        Ok(_) => vec![Op::Tags(before)],
+        Err(Refused::Unsaved) => {
+            message((*app).hwnd, tr("err.tags_unsaved"));
+            vec![Op::Tags(before)]
+        }
+        Err(Refused::Newer) => {
+            message((*app).hwnd, tr("dlg.tags.status.newer"));
+            Vec::new()
+        }
+    };
+    repaint(app);
+    done
+}
+
+/// Items rexplorer renamed or moved (from, to): their entries, and those below a folder, follow. Quiet: the rename
+/// itself is what the person did, and a failed write is tried again with the next change.
+pub(crate) unsafe fn moved(app: *mut App, pairs: &[(String, String)]) {
+    // Most renames touch nothing tagged: one look at the file's time, and no read of it then.
+    store(app).fresh();
+    let s = store(app);
+    let changes: Vec<Change> = pairs
+        .iter()
+        .filter(|(f, t)| tags::path_ok(f) && tags::path_ok(t) && s.tags.any_at_or_below(f))
+        .map(|(from, to)| Change::Move { from: from.clone(), to: to.clone() })
+        .collect();
+    if !changes.is_empty() && store(app).commit(changes).is_ok_and(|c| c) {
+        repaint(app);
+    }
+}
+
+/// The renames and moves among undo operations just done.
+pub(crate) fn moves_of(ops: &[Op]) -> Vec<(String, String)> {
+    ops.iter()
+        .flat_map(|op| match op {
+            Op::Rename { from, to, .. } => vec![(from.clone(), to.clone())],
+            Op::Moved(v) => v.iter().map(|(f, t, _)| (f.clone(), t.clone())).collect(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+/// WM_SHELL_CHANGE / WM_SHELL_GONE: a rename (or a move within a volume, which the shell reports as one) of an item, or
+/// of a folder, in a folder a tab watches.
+pub(crate) unsafe fn on_change(app: *mut App, event: u32, items: &[rexplorer_core::com::Pidl]) {
+    use windows::Win32::UI::Shell::{SHCNE_RENAMEFOLDER, SHCNE_RENAMEITEM, SHGetNameFromIDList, SIGDN_DESKTOPABSOLUTEPARSING};
+    let s = store(app);
+    if event & (SHCNE_RENAMEITEM.0 | SHCNE_RENAMEFOLDER.0) != 0 && let [old, new] = items {
+        let name = |p: &rexplorer_core::com::Pidl| SHGetNameFromIDList(p.as_ptr(), SIGDN_DESKTOPABSOLUTEPARSING).ok().map(|s| rexplorer_core::com::take_cotaskmem_string(s));
+        if let (Some(from), Some(to)) = (name(old), name(new)) {
+            s.fresh();
+            let tracked = event & SHCNE_RENAMEITEM.0 != 0 && s.get(&from).is_some() && !from.eq_ignore_ascii_case(&to);
+            moved(app, &[(from.clone(), to.clone())]);
+            if tracked && let Some(entry) = store(app).get(&to).cloned() {
+                store(app).recent.push((std::time::Instant::now(), from, to, entry));
+            }
+        }
+    }
+    if !store(app).recent.is_empty() && store(app).recover_saves(&file()) {
+        repaint(app);
+    }
+}
+
+impl Store {
+    fn recover_saves(&mut self, file: &Path) -> bool {
+        self.fresh_at(file);
+        let mut back = Vec::new();
+        self.recent.retain(|(when, original, backup, entry)| {
+            if when.elapsed().as_secs() >= 10 || self.tags.get(backup) != Some(entry) || self.tags.get(original).is_some() {
+                return false;
+            }
+            // A normal rename, even if a new file takes the former name, keeps its tags.
+            if matches!(Path::new(backup).try_exists(), Ok(false)) && Path::new(original).is_file() {
+                back.push(Change::Move { from: backup.clone(), to: original.clone() });
+                return false;
+            }
+            true
+        });
+        !back.is_empty() && self.commit_at(file, back).is_ok_and(|changed| changed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rexplorer-tags-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d.join("tags.txt")
+    }
+
+    fn set(path: &str, tag: &str) -> Change {
+        Change::Set { path: path.into(), tags: vec![tag.into()], note: String::new() }
+    }
+
+    #[test]
+    fn two_windows_keep_each_others_changes() {
+        let p = temp("two");
+        let (mut a, mut b) = (Store::default(), Store::default());
+        a.fresh_at(&p);
+        b.fresh_at(&p);
+        assert_eq!(a.commit_at(&p, vec![set("C:\\a.txt", "from-a")]), Ok(true));
+        // B has not read A's write: its own change goes over the file read again, A's stays.
+        assert_eq!(b.commit_at(&p, vec![set("C:\\b.txt", "from-b")]), Ok(true));
+        let disk = match Tags::parse(&std::fs::read(&p).unwrap()) {
+            Parsed::Items(t) => t,
+            Parsed::Newer(_) => panic!(),
+        };
+        assert!(disk.get("C:\\a.txt").is_some() && disk.get("C:\\b.txt").is_some());
+        // A sees B's at its next look, not before.
+        assert!(a.get("C:\\b.txt").is_none());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(a.fresh_at(&p));
+        assert!(a.get("C:\\b.txt").is_some());
+        assert!(!a.fresh_at(&p), "unchanged since: not read again");
+        // The same move seen twice (rexplorer's own rename, then the shell's notification): one write.
+        let mv = || vec![Change::Move { from: "C:\\a.txt".into(), to: "C:\\c.txt".into() }];
+        assert_eq!(a.commit_at(&p, mv()), Ok(true));
+        let after = std::fs::read(&p).unwrap();
+        assert_eq!(b.commit_at(&p, mv()), Ok(false));
+        assert_eq!(std::fs::read(&p).unwrap(), after);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn a_save_by_replacement_preserves_the_original_tag() {
+        let p = temp("save");
+        let original = p.with_file_name("doc.txt").display().to_string();
+        let backup = p.with_file_name("backup.tmp").display().to_string();
+        let mut s = Store::default();
+        std::fs::write(&backup, b"prior").unwrap();
+        s.commit_at(&p, vec![set(&backup, "kept")]).unwrap();
+        s.recent.push((std::time::Instant::now(), original.clone(), backup.clone(), s.get(&backup).unwrap().clone()));
+        assert!(!s.recover_saves(&p));
+        std::fs::write(&original, b"saved").unwrap();
+        std::fs::remove_file(&backup).unwrap();
+        assert!(s.recover_saves(&p));
+        assert_eq!(s.get(&original).unwrap().tags, ["kept"]);
+        assert!(s.get(&backup).is_none());
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn a_newer_file_is_left_alone() {
+        let p = temp("newer");
+        let text = "format=9\nwhatever a newer build writes\n";
+        std::fs::write(&p, text).unwrap();
+        let mut s = Store::default();
+        s.fresh_at(&p);
+        assert!(s.newer && s.tags.is_empty());
+        assert_eq!(s.commit_at(&p, vec![set("C:\\a.txt", "x")]), Err(Refused::Newer));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn moves_come_from_renames_and_moves_undone() {
+        let id = (1, [0; 16]);
+        let ops = [Op::Rename { from: "C:\\a".into(), to: "C:\\b".into(), id }, Op::Moved(vec![("C:\\x".into(), "D:\\x".into(), id)]), Op::Created(vec![])];
+        assert_eq!(moves_of(&ops), [("C:\\a".to_string(), "C:\\b".to_string()), ("C:\\x".to_string(), "D:\\x".to_string())]);
+    }
+}

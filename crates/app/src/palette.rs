@@ -33,8 +33,9 @@ pub struct NmPalette {
 const MAX_ROWS: usize = 10;
 const WIDTH: i32 = 560;
 const TOP_GAP: i32 = 80;
-const EDIT_AREA: i32 = 44;
-const EDIT_H: i32 = 28;
+/// The search field (32 high) with 8 around it.
+const EDIT_AREA: i32 = 48;
+const FIELD_H: i32 = 32;
 const ROW_H: i32 = 32;
 const PAD: i32 = 12;
 const RADIUS: i32 = 12;
@@ -132,6 +133,8 @@ struct State {
     font: HFONT,
     colors: [u32; 5], // surface, text, secondary, selection, text on the selection
     contrast: bool,
+    /// For the field's edge and the selection mark.
+    theme: rexplorer_core::settings::Theme,
     brush: HBRUSH,
     id: usize,
     dpi: u32,
@@ -189,6 +192,7 @@ pub fn open(parent: HWND, id: usize, candidates: Vec<Candidate>, t: &Theme, font
             font,
             colors: [t.surface, t.text, t.secondary_text, t.selection, theme::on_selection(t, t.text)],
             contrast: t.contrast.is_some(),
+            theme: t.clone(),
             brush: CreateSolidBrush(COLORREF(t.surface)),
             id,
             dpi,
@@ -303,16 +307,19 @@ unsafe fn refresh(hwnd: HWND, st: *mut State) {
 
 unsafe fn on_create(hwnd: HWND, st: *mut State) -> bool {
     let dpi = (*st).dpi;
-    let pad = sc(TEXT_X, dpi);
+    // In its field: 8 out, 12 in, the magnifier's 20 px slot and 8 before the text; one line high, centred.
+    let [field, _] = field_parts((*st).width, dpi);
+    let eh = (*st).theme.font_size * dpi as i32 / 72 * 4 / 3 + sc(4, dpi);
+    let left = field.left + sc(12 + 20 + 8, dpi);
     let Ok(edit) = CreateWindowExW(
         crate::rtl::reading(),
         w!("EDIT"),
         PCWSTR::null(),
         WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-        pad,
-        sc((EDIT_AREA - EDIT_H) / 2, dpi),
-        (*st).width - 2 * pad,
-        sc(EDIT_H, dpi),
+        left,
+        field.top + (field.bottom - field.top - eh) / 2,
+        (field.right - sc(12, dpi) - left).max(0),
+        eh,
         Some(hwnd),
         Some(HMENU(ID_EDIT as *mut c_void)),
         None,
@@ -354,6 +361,12 @@ unsafe fn selection_changed(hwnd: HWND, st: *mut State) {
     if !(*st).model.results().is_empty() {
         access::event(EVENT_OBJECT_SELECTION, hwnd, Some((*st).model.selected()));
     }
+}
+
+/// The search field and its magnifier's slot, in client coordinates of a popup `cw` wide.
+fn field_parts(cw: i32, dpi: u32) -> [RECT; 2] {
+    let field = RECT { left: sc(8, dpi), top: sc(8, dpi), right: cw - sc(8, dpi), bottom: sc(8 + FIELD_H, dpi) };
+    [field, RECT { left: field.left + sc(12, dpi), right: field.left + sc(32, dpi), ..field }]
 }
 
 /// A row as painted, in client coordinates.
@@ -538,26 +551,49 @@ unsafe fn paint(hwnd: HWND, st: *mut State) {
     SetBkMode(mem, TRANSPARENT);
 
     fill(mem, &rc, bg);
-    // Rows are pills inset like the Edit's text, so names line up with what is typed.
+    // The search field: an 8 px rounded edge, 2 px in the focus colour (the typing is always here), the magnifier.
+    let [field, lens] = field_parts(cw, s.dpi);
+    theme::outline_round(mem, &RECT { right: field.right - 1, bottom: field.bottom - 1, ..field }, theme::focus_color(&s.theme, bg), sc(8, s.dpi), sc(2, s.dpi).max(1));
+    let glyphs = theme::icon_font(s.dpi, theme::glyph_px());
+    SelectObject(mem, glyphs.into());
+    SetTextColor(mem, COLORREF(secondary));
+    theme::draw_text(mem, "\u{E721}", &mut lens.clone(), DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+    SelectObject(mem, font);
+    let _ = DeleteObject(glyphs.into());
+    // Rows: 8 px in from the popup, text 12 in from the row, the selection marked by a stripe besides its fill.
     let pad = sc(TEXT_X, s.dpi);
     for (i, &ci) in s.model.results().iter().enumerate() {
         let row = row_rect(i, cw, s.dpi);
-        if i == s.model.selected() {
+        let selected = i == s.model.selected();
+        if selected {
             theme::fill_round(mem, &row, sel, sc(6, s.dpi));
+            let h = sc(16, s.dpi);
+            let top = row.top + (row.bottom - row.top - h) / 2;
+            theme::fill_round(mem, &RECT { left: row.left + sc(3, s.dpi), top, right: row.left + sc(6, s.dpi), bottom: top + h }, theme::on_selection(&s.theme, s.theme.accent), 1);
         }
         let c = &s.model.cands[ci];
         let flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
-        let mut name = RECT { left: pad, right: cw - pad, ..row };
-        let selected = i == s.model.selected();
-        SetTextColor(mem, COLORREF(if selected { on_sel } else { text }));
-        let mut measure = name;
+        let usable = cw - 2 * pad;
+        let target = detail(c);
+        let mut measure = RECT { left: 0, right: usable, ..row };
         theme::draw_text(mem, &c.text, &mut measure, flags | DT_CALCRECT);
+        // With a detail the name gets at most 55 %; the detail the rest after a 12 px gap, if 64 px are left.
+        let name_w = (measure.right - measure.left).min(if target.is_some() { usable * 55 / 100 } else { usable });
+        let mut name = RECT { left: pad, right: pad + name_w, ..row };
+        SetTextColor(mem, COLORREF(if selected { on_sel } else { text }));
         theme::draw_text(mem, &c.text, &mut name, flags | DT_END_ELLIPSIS);
-        let left = pad + (measure.right - measure.left) + pad;
-        if let Some(target) = detail(c).filter(|_| left < cw - pad) {
+        let left = pad + name_w + sc(12, s.dpi);
+        if let Some(target) = target.filter(|_| cw - pad - left >= sc(64, s.dpi)) {
+            let room = cw - pad - left;
+            let fitted = crate::list::fit_path(&target, |t: &str| {
+                let w: Vec<u16> = t.encode_utf16().collect();
+                let mut size = windows::Win32::Foundation::SIZE::default();
+                let _ = windows::Win32::Graphics::Gdi::GetTextExtentPoint32W(mem, &w, &mut size);
+                size.cx <= room
+            });
             let mut tr = RECT { left, right: cw - pad, ..row };
             SetTextColor(mem, COLORREF(if selected && s.contrast { on_sel } else { secondary }));
-            theme::draw_text(mem, &target, &mut tr, flags | DT_RIGHT | DT_PATH_ELLIPSIS);
+            theme::draw_text(mem, &fitted, &mut tr, flags | DT_RIGHT);
         }
     }
     if s.contrast {
@@ -614,17 +650,17 @@ mod tests {
         assert_eq!(m.results().len(), 3);
         m.limit(0);
         assert_eq!(m.results().len(), 1, "never none");
-        // 96 DPI: the edit area is 44 px, a row 32, the bottom gap 6.
-        assert_eq!([(0, 44 + 6 + 320), (0, 44 + 6 + 100), (500, 520), (900, 800)].map(|(y, bottom)| rows_that_fit(y, bottom, 96)), [10, 3, 0, 0]);
+        // 96 DPI: the edit area is 48 px, a row 32, the bottom gap 6.
+        assert_eq!([(0, 48 + 6 + 320), (0, 48 + 6 + 100), (500, 520), (900, 800)].map(|(y, bottom)| rows_that_fit(y, bottom, 96)), [10, 3, 0, 0]);
     }
 
     #[test]
     fn hit_test_scales() {
-        assert_eq!(row_at(43, 3, 96), None);
-        assert_eq!(row_at(44, 3, 96), Some(0));
-        assert_eq!(row_at(44 + 64, 3, 96), Some(2));
-        assert_eq!(row_at(44 + 96, 3, 96), None);
-        assert_eq!(row_at(88 + 128, 3, 192), Some(2));
+        assert_eq!(row_at(47, 3, 96), None);
+        assert_eq!(row_at(48, 3, 96), Some(0));
+        assert_eq!(row_at(48 + 64, 3, 96), Some(2));
+        assert_eq!(row_at(48 + 96, 3, 96), None);
+        assert_eq!(row_at(96 + 128, 3, 192), Some(2));
     }
 
     /// Opening a palette takes the foreground, which deactivates (and so closes) another open palette: one at a time.

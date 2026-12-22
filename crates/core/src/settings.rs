@@ -164,12 +164,12 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
 }
 
 impl Theme {
-    /// Selection is the accent at 18% over the surface; border is the background 8% toward the text.
-    fn palette(name: &str, dark: bool, [background, surface, text, secondary_text, accent]: [&str; 5]) -> Theme {
+    /// A built-in palette, every color given: #RRGGBB for background, surface, text, secondary_text, accent,
+    /// selection and border.
+    fn palette(name: &str, dark: bool, colors: [&str; 7]) -> Theme {
         // Cannot fail: the strings are the #RRGGBB literals in `light`/`dark` below, parsed by the palettes test.
         #[allow(clippy::unwrap_used)]
-        let c = |s| parse_color(s).unwrap();
-        let (background, surface, text, accent) = (c(background), c(surface), c(text), c(accent));
+        let [background, surface, text, secondary_text, accent, selection, border] = colors.map(|s| parse_color(s).unwrap());
         Theme {
             name: name.into(),
             dark,
@@ -177,10 +177,10 @@ impl Theme {
             background,
             surface,
             text,
-            secondary_text: c(secondary_text),
+            secondary_text,
             accent,
-            selection: mix(surface, accent, 0.18),
-            border: mix(background, text, 0.08),
+            selection,
+            border,
             icon_theme: None,
             font: "Segoe UI Variable Text".into(),
             font_size: 10,
@@ -191,11 +191,32 @@ impl Theme {
     }
 
     pub fn light() -> Theme {
-        Theme::palette("light", false, ["#F5F5F7", "#FFFFFF", "#1D1D1F", "#6E6E73", "#0A84FF"])
+        Theme::palette("light", false, ["#F1F3F6", "#FFFFFF", "#192332", "#596270", "#005FB8", "#D9EAFF", "#D5DBE3"])
     }
 
     pub fn dark() -> Theme {
-        Theme::palette("dark", true, ["#1E1E1E", "#262626", "#F2F2F7", "#98989D", "#0A84FF"])
+        Theme::palette("dark", true, ["#202328", "#282C32", "#F2F5FA", "#AEB9C8", "#67BCFF", "#233E57", "#3B424C"])
+    }
+
+    /// The built-in theme files 1.2.1 wrote (light, dark): selection the accent at 18% over the surface, border the
+    /// background 8% toward the text.
+    fn stock_1_2_1() -> [String; 2] {
+        let old = |name: &str, dark: bool, [b, s, t, st, a]: [&str; 5]| {
+            #[allow(clippy::unwrap_used)]
+            let c = |x| parse_color(x).unwrap();
+            let (sel, border) = (mix(c(s), c(a), 0.18), mix(c(b), c(t), 0.08));
+            Theme::palette(name, dark, [b, s, t, st, a, &format_color(sel), &format_color(border)]).to_ini()
+        };
+        [
+            old("light", false, ["#F5F5F7", "#FFFFFF", "#1D1D1F", "#6E6E73", "#0A84FF"]),
+            old("dark", true, ["#1E1E1E", "#262626", "#F2F2F7", "#98989D", "#0A84FF"]),
+        ]
+    }
+
+    /// A built-in theme file exactly as 1.2.1 wrote it (line endings aside): nothing edited, added or removed.
+    fn is_1_2_1_default(text: &str) -> bool {
+        let text = text.replace("\r\n", "\n");
+        Theme::stock_1_2_1().contains(&text)
     }
 
     /// A theme file written by an earlier version with its built-in values unchanged (no `surface` key).
@@ -330,6 +351,8 @@ pub struct Profile {
     pub search_contents: bool,
     /// Opt-in: once a day, ask GitHub for the latest release; its notice can install it (see `update`).
     pub check_updates: bool,
+    /// After a Paste that copies files, read each copy back and say whether any differs from its source (off by default).
+    pub verify_copies: bool,
     /// The folder tree opens the way to the current folder. None (the key absent): follow Explorer's own option.
     pub expand_to_folder: Option<bool>,
     pub bookmarks: Vec<(String, String)>,
@@ -371,6 +394,7 @@ impl Profile {
             search_archives: false,
             search_contents: false,
             check_updates: false,
+            verify_copies: false,
             expand_to_folder: None,
             // The sidebar's Favorites come from Quick Access with the shell's names; bookmarks are the user's own.
             bookmarks: Vec::new(),
@@ -410,6 +434,7 @@ impl Profile {
             ("search_archives".to_string(), self.search_archives.to_string()),
             ("search_contents".to_string(), self.search_contents.to_string()),
             ("check_updates".to_string(), self.check_updates.to_string()),
+            ("verify_copies".to_string(), self.verify_copies.to_string()),
         ];
         k.extend(self.expand_to_folder.map(|v| ("expand_to_folder".to_string(), v.to_string())));
         k.extend(self.bookmarks.iter().map(|(l, t)| (format!("bookmark.{l}"), t.clone())));
@@ -452,6 +477,7 @@ impl Profile {
                 "search_archives" => p.search_archives = parse_bool(v).unwrap_or(p.search_archives),
                 "search_contents" => p.search_contents = parse_bool(v).unwrap_or(p.search_contents),
                 "check_updates" => p.check_updates = parse_bool(v).unwrap_or(p.check_updates),
+                "verify_copies" => p.verify_copies = parse_bool(v).unwrap_or(p.verify_copies),
                 "expand_to_folder" => p.expand_to_folder = parse_bool(v),
                 _ => match k.strip_prefix("bookmark.") {
                     Some(label) => p.bookmarks.push((label.to_string(), v.clone())),
@@ -701,7 +727,7 @@ impl Settings {
         let _ = std::fs::create_dir_all(dir.join("lang"));
         for t in &d.themes {
             let p = theme_path(dir, &t.name);
-            if std::fs::read_to_string(&p).is_ok_and(|text| Theme::is_legacy_default(&text)) {
+            if std::fs::read_to_string(&p).is_ok_and(|text| Theme::is_legacy_default(&text) || Theme::is_1_2_1_default(&text)) {
                 let _ = write_atomic(&p, t.to_ini());
             }
             write_new(p, t.to_ini());
@@ -869,6 +895,7 @@ dark=false").contrast, None);
             search_archives: true,
             search_contents: true,
             check_updates: true,
+            verify_copies: true,
             expand_to_folder: Some(true),
             bookmarks: vec![("Repos".into(), r"C:\Users\x\My Repos".into())],
             ..Profile::default_profile()
@@ -907,14 +934,9 @@ dark=false").contrast, None);
     #[test]
     fn palettes() {
         let (l, d) = (Theme::light(), Theme::dark());
-        assert_eq!(format_color(l.background), "#F5F5F7");
-        assert_eq!(format_color(l.surface), "#FFFFFF");
-        assert_eq!(format_color(d.surface), "#262626");
-        assert_eq!(format_color(d.text), "#F2F2F7");
-        // #0A84FF at 18% over #FFFFFF and over #262626; borders 8% toward the text.
-        assert_eq!(format_color(l.selection), "#D3E9FF");
-        assert_eq!(format_color(d.selection), "#21374D");
-        assert_eq!(format_color(l.border), "#E4E4E6");
+        let all = |t: &Theme| [t.background, t.surface, t.text, t.secondary_text, t.accent, t.selection, t.border].map(format_color);
+        assert_eq!(all(&l), ["#F1F3F6", "#FFFFFF", "#192332", "#596270", "#005FB8", "#D9EAFF", "#D5DBE3"]);
+        assert_eq!(all(&d), ["#202328", "#282C32", "#F2F5FA", "#AEB9C8", "#67BCFF", "#233E57", "#3B424C"]);
         assert_eq!(l.font_size, 10);
         // A partial file keeps the built-in surface; one that sets only a background uses it for the surface.
         assert_eq!(Theme::from_ini("x", "[theme]\ndark=false\naccent=#010203\n").surface, l.surface);
@@ -937,6 +959,51 @@ dark=false").contrast, None);
         // The edited one is only stamped with the format.
         assert_eq!(std::fs::read_to_string(d.join("themes/light.ini")).unwrap(), edited.replace("[theme]\n", "[theme]\nformat=1\n"));
         cleanup("legacy");
+    }
+
+    #[test]
+    fn stock_1_2_1_files_get_the_new_palette_and_edited_ones_stay() {
+        let d = tmp("stock121");
+        std::fs::create_dir_all(d.join("themes")).unwrap();
+        let [light, dark] = Theme::stock_1_2_1();
+        assert!(light.contains("background=#F5F5F7\n") && light.contains("selection=#D3E9FF\n") && light.contains("border=#E4E4E6\n"), "{light}");
+        assert!(dark.contains("selection=#21374D\n"), "{dark}");
+        // Unedited (CRLF too) is migrated; a changed value, a comment, an extra key or a missing key is not.
+        std::fs::write(d.join("themes/light.ini"), light.replace('\n', "\r\n")).unwrap();
+        std::fs::write(d.join("themes/dark.ini"), &dark).unwrap();
+        let kept = [
+            ("edited", light.replace("#0A84FF", "#FF0000")),
+            ("comment", light.replace("[theme]\n", "[theme]\n; mine\n")),
+            ("extra", light.replace("font_size=10\n", "font_size=10\nwallpaper=x\n")),
+            ("partial", light.replace("border=#E4E4E6\n", "")),
+            ("bigger", light.replace("font_size=10", "font_size=12")),
+        ];
+        for (n, text) in &kept {
+            std::fs::write(d.join(format!("themes/{n}.ini")), text).unwrap();
+        }
+        Settings::ensure_files(&d);
+        let s = Settings::load_from(&d);
+        assert_eq!((s.theme("light"), s.theme("dark")), (&Theme::light(), &Theme::dark()));
+        for (n, text) in &kept {
+            assert_eq!(&std::fs::read_to_string(d.join(format!("themes/{n}.ini"))).unwrap(), text, "{n} untouched");
+        }
+        cleanup("stock121");
+    }
+
+    #[test]
+    fn a_persons_theme_keys_always_win() {
+        let mine = "[theme]\ndark=false\nmica=false\nbackground=#010101\nsurface=#020202\ntext=#030303\nsecondary_text=#040404\n\
+                    accent=#050505\nselection=#060606\nborder=#070707\nfont=Comic Sans MS\nfont_size=14\n";
+        let t = Theme::from_ini("mine", mine);
+        assert_eq!(
+            [t.background, t.surface, t.text, t.secondary_text, t.accent, t.selection, t.border],
+            [0x010101, 0x020202, 0x030303, 0x040404, 0x050505, 0x060606, 0x070707]
+        );
+        assert_eq!((t.mica, t.font.as_str(), t.font_size), (false, "Comic Sans MS", 14));
+        // One key set: that key wins, the rest come from the built-in it names.
+        let one = Theme::from_ini("one", "[theme]\ndark=true\naccent=#ABCDEF\n");
+        assert_eq!(one.accent, parse_color("#ABCDEF").unwrap());
+        assert_eq!((one.background, one.selection, one.border), (Theme::dark().background, Theme::dark().selection, Theme::dark().border));
     }
 
     /// settings.ini as 0.1.0 through 0.1.4 wrote it on a first run (their writers are identical).
@@ -965,9 +1032,11 @@ dark=false").contrast, None);
         assert!(text.starts_with("[general]\nformat=1\n"), "{text}");
         assert_eq!(Settings::from_ini(&text), s);
 
-        assert_eq!(Theme::from_ini("dark", DARK_0_1), Theme::dark());
+        // Their colors are 1.2.1's built-ins, kept as written (ensure_files replaces an unedited one).
+        let [stock_light, stock_dark] = Theme::stock_1_2_1();
+        assert_eq!(Theme::from_ini("dark", DARK_0_1).to_ini(), stock_dark);
         let light = Theme::from_ini("light", LIGHT_0_1);
-        assert_eq!(light, Theme { icon_theme: Some("fluent".into()), ..Theme::light() });
+        assert_eq!(light, Theme { icon_theme: Some("fluent".into()), ..Theme::from_ini("light", &stock_light) });
         assert!(light.to_ini().starts_with("[theme]\nformat=1\n"));
         assert_eq!(Theme::from_ini("light", &light.to_ini()), light);
     }

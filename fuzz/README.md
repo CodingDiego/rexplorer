@@ -12,6 +12,7 @@ the workspace never sees libfuzzer-sys. It needs nightly and `cargo install carg
 | `command_line` | the command line and the hand-off payload (fields split on U+001F) |
 | `search_query` | the search box syntax (`crates/core/src/query.rs`) |
 | `update_response` | the update check's JSON body and version strings |
+| `sftp_reply` | an SFTP server's reply packets and the names it lists (`crates/core/src/sftp.rs`) |
 
 Seed corpora are in `corpus/<target>/`, built from the fixtures and tests in the repo. Runs read them and write
 new finds to the ignored `work/<target>/` (libFuzzer writes to the first corpus folder), so the tracked seeds stay
@@ -38,7 +39,7 @@ cargo +nightly fuzz list --fuzz-dir fuzz
 New-Item -ItemType Directory -Force fuzz/work/ini_file | Out-Null
 cargo +nightly fuzz run ini_file fuzz/work/ini_file fuzz/corpus/ini_file --fuzz-dir fuzz --sanitizer none -- -max_total_time=120
 # every target, unattended, ten minutes each
-foreach ($t in 'ini_file','language_file','session_files','archive_member','command_line','search_query','update_response') {
+foreach ($t in 'ini_file','language_file','session_files','archive_member','command_line','search_query','update_response','sftp_reply') {
     New-Item -ItemType Directory -Force fuzz/work/$t | Out-Null
     cargo +nightly fuzz run $t fuzz/work/$t fuzz/corpus/$t --fuzz-dir fuzz --sanitizer none -- -max_total_time=600 -max_len=65536
 }

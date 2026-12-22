@@ -6,6 +6,144 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 
 ## Unreleased
 
+- Folder options keeps its tabs and actions in view while the page scrolls. Connect adapts to translated labels.
+  Long filenames in Details keep the extension visible when space allows.
+- Duplicate searches read growing files to the end. Delete checks each affected set again for changed size or
+  modification time, including the copy you keep. Stopped searches flag incomplete sets.
+- Undo of a sync or a copy to the other pane leaves skipped files and merged folders alone.
+- Sync no longer deletes an older file before copying the newer one where the Recycle Bin cannot take it (a
+  network or removable drive, a very long path, a drive whose Recycle Bin is off or smaller than the file): the
+  newer file replaces it in place, so a copy that fails or is stopped leaves the older file. Names that differ only by letters Windows keeps apart (the Kelvin sign and K) are
+  no longer treated as one file by Compare.
+- Rename several stays responsive whatever is typed: New name and Replace take 255 characters, a new name stops
+  growing once it is too long, a regular expression too large to match quickly is refused, and a preview that would
+  take longer than two seconds stops and says so instead of holding the window.
+- Files fetched from an SFTP server to open, preview or copy go to a folder made for that run, for your account
+  only, and are removed when rexplorer closes.
+- Tags follow moves to the opposite pane and survive an editor replacing a file while its folder is watched.
+- SFTP uploads preserve earlier recovery files. Copy reports skipped links and conflicting Windows filenames.
+
+- A new look, measured from the text: the bars, rows and headings are as tall as their text needs at any text size
+  and display scale, so 225% text no longer squeezes the file list. The sidebar and side panes give way before the
+  list does, Home's tiles keep their size, and a short window keeps its selected row in view.
+- Keyboard focus is always visible: a two-pixel outline inside the focused tab, button, breadcrumb, row or tile, and
+  around the search box and the address bar while you type in them. A selected row also has a short accent mark at
+  its start, so selection and focus no longer look alike.
+- New built-in colors, with stronger text and outlined fields and buttons: Connect, Rename several, Tags and the
+  dialogs' buttons show where to type and which button is the default. A `light.ini` or `dark.ini` nobody edited gets
+  the new colors; your own theme keeps every color it sets. Contrast themes keep the system colors.
+- Many tabs no longer push the current tab, its close button or + out of sight: tabs shrink to a minimum width, and
+  an All tabs button lists the rest.
+- The search box keeps its "Search" prompt until you type, also while the window is narrow. Search results show the
+  end of each folder path ("C:\...\Project\Atlas") instead of cutting it off.
+- Column headings are semibold, line up with the names under them and show the sort arrow after the title. The
+  current folder in the breadcrumb is bold, the active tab is bold with an accent line, and the palette shows its
+  search field and fits each result's folder.
+- Menus use Windows' own check marks again, at the size Windows draws them.
+- The app icon has hand-placed 20 and 24 pixel versions, so the title bar and taskbar stay sharp at 125% and 150%.
+- A new app icon: a ribbon folded into an R, blue with a teal face, in place of the crab. It is still rexplorer's
+  own drawing, made by `scripts/make-icon.py`, in the same eight sizes.
+- Tags and a note on files and folders: Ctrl+Shift+T (or Tags and note... in the right-click menu, More and the
+  palette) sets comma-separated tags on the selection, and a note on one item; Remove tags and note takes them off,
+  and Ctrl+Z undoes both. Details can show them in two columns, Tags and Note, off by default, and `tag:work` (or
+  `tag:` for any tag) in the search box finds tagged items. Nothing is written into the files: rexplorer keeps them in
+  `tags.txt` in its settings folder, shared by every window, and they follow an item rexplorer renames (F2, Rename
+  several, Undo), and usually one renamed by another program in a folder a tab shows.
+- Details has a SHA-256 column, off by default (the column menu or Choose Details, in folders of your disks): each
+  file's digest, read in the background for the rows on screen and kept while the file's size and date stay the same.
+  Copy SHA-256 (right-click a file, More, or the palette) puts the selected files' digests on the clipboard.
+- Folder options > View has "Verify copies after Paste", off by default: rexplorer does the Paste of copied files
+  itself and then reads every copy back, comparing it with its source; a message names any copy that differs, could
+  not be read or was skipped. Moves are not verified.
+- What a folder remembers (view, sort, grouping, columns, their order and widths) is kept by every window: a window
+  opened with Ctrl+N now remembers its folders too, and a window writes only the folders it changed, so two windows
+  no longer undo each other. A column resized just before a tab switch stays with its own folder. Reset Folders shows
+  the open folder in its default view and columns at once. A folder opened in another view and then switched to Details shows
+  the column widths and order it remembers.
+- Extract all to... opens its folder dialog on the archive's own folder, not on the profile folder.
+- Large icons, the other icon views and Tiles show the cloud mark Details shows: a white check on a green disc on a
+  file kept "always on this device" (white over any picture, in any theme), a blue cloud on an online-only one.
+- Folder options > View has "Expand to open folder" (under Navigation pane): the folder tree opens the way to the
+  current folder. Left as is, it follows Explorer's own option, as before; Restore defaults makes it follow it again.
+- A folder that is slow to open, such as a share that does not answer, can be given up: Esc (from the list, the
+  sidebar or the folder tree, the breadcrumb, the tabs, the navigation buttons, the search box or the address bar),
+  or Stop, which
+  stands in Refresh's place while a folder loads, leaves the tab on the folder it was on, and no error box or
+  sign-in comes when Windows gives up later, nor from a tab closed meanwhile. A Back or Forward given up, one or
+  several, keeps the whole history. A second into the wait the status bar names the place and says Esc stops it,
+  and a screen reader reads that line; a new window's or tab's first load, which has no folder to go back to, is
+  named without offering Esc.
+- The preview pane shows the text files and pictures of an FTP folder, as it shows local ones. The file is read
+  through Windows' own FTP folder on a worker, up to 32 MB, as for archive members (a file larger than that, even
+  one that grew since it was listed, is not shown). The copy is made for this run under a name of rexplorer's own,
+  in a folder only you can open, and nothing can write over it while it is shown; F5 copies it again, and a copy
+  given up (the selection moved, the pane closed) is never shown or kept. Windows' FTP folder answers a listing from
+  its own cache for some seconds, in Explorer too, so an F5 pressed right after a file changed on the server can
+  still show the old text; a later F5 shows the new one.
+- The suggestion lists under the address bar and the search box are rexplorer's own instead of Windows': they
+  follow the theme (dark rows in the dark theme, system colors in a contrast theme), grow with the Windows text size,
+  line up right to left, and list past searches newest first. Tab puts the highlighted suggestion in the box without
+  leaving it; a screen reader hears "Suggestions" and each row's position. The address bar offers what it did:
+  the names in the typed folder, the browsing history (local places under their paths), the addresses typed in
+  Explorer and the Run list, read without holding up typing. A suggestion taken opens what it showed, exactly (a
+  folder named with `%` is not read as a variable), only while the box and its text are as they were, and the
+  pointer over a row never makes Enter take it. Nothing holding a password is offered, read out or kept as a past
+  search, and past searches kept with one are dropped.
+- Rename several (Shift+F2, More, the palette, or the right-click menu of two or more items): new names from a
+  pattern with `{name}`, `{ext}`, a counter `{n}` (start, step, digits), `{date}` and `{parent}`, then find and
+  replace (plain or a regular expression with `$1` groups, match case or not) and a change of case. Every old name
+  shows beside its new one before anything changes; names that would clash, exist already, hold a character Windows
+  refuses, are reserved (CON, NUL...), end in a dot or space or grow too long are shown on their row and stop OK. The
+  renames, swaps and chains included, are one Ctrl+Z.
+- More > Find duplicates (also in the Ctrl+P palette) lists the files below the current folder that have the same
+  contents, in sets, the set that wastes the most space first, in the current tab (Back returns to the folder). Each set
+  shows as soon as it is confirmed, while the search goes on. Files are compared by size, then by the SHA-256 of their
+  first 64 KB, then of the whole file, up to four at a time; hard links count once; empty
+  files, links, junctions and cloud files that are not on this PC are left out, so nothing is downloaded. The status
+  bar shows the progress, then how many sets and files there are and how much space deleting the extra copies frees.
+  More > Select all but one in each set keeps the first by path of each set; nothing is deleted until you press Delete.
+- More > Disk usage (also in the Ctrl+P palette) shows what takes the space below a folder as a treemap you can zoom
+  into, filled in as the sizes are read on a worker, with Esc to stop. Every item is reachable by keyboard (arrows,
+  Home, End, type-ahead, Enter, Backspace) and read by screen readers with its size, share and position; Details shows
+  the same level as a list sorted by size. The item's shell menu (Open, Delete, Properties) and "Open in file list" work
+  on the map.
+- Dual pane (F9, or View > Dual pane): a second file list beside the first, each showing one tab of the one tab
+  strip. The other pane's tab is outlined in the strip and a screen reader hears "(other pane)" after its name; each
+  list is read as "First pane: folder" or "Second pane: folder". F6 moves between the lists, and the window's title,
+  address bar and commands follow the list that has the focus. Shift+F5 copies and Shift+F7 moves the selection into
+  the other pane's folder through Windows' own copy engine (its progress, Replace or Skip, and errors); one Ctrl+Z
+  undoes it. With "Verify copies after Paste" on, a Shift+F5 copy is verified as a Paste is. Columns, the SHA-256
+  column, Duplicates, Disk usage, Rename several and Tags and note each work on the list you use them in. More > Swap panes trades their places. A window too narrow for two lists side by side stacks them;
+  right to left, the first pane is on the right. Dual pane comes back at the next start; when the tabs are reopened,
+  each pane gets its tab back and the focus is where it was.
+- SFTP: type `sftp://user@host:port/folder` in the address bar to browse a server's folders in a tab, sort them,
+  open and preview files (through a temporary copy, never uploaded back), copy out, paste in, rename, delete and make
+  new folders. It uses the OpenSSH Client that ships with Windows (an optional feature; rexplorer says how to add it
+  when it is missing), so your `~\.ssh\config`, keys and agent work as they do in a terminal. A new server's key is
+  shown with its SHA-256 fingerprint and asked about; a changed key is refused. Passwords are asked each time and
+  never kept, and an address with a password in it is refused. Names Windows cannot use are left out and counted in
+  the status bar. Connect to server offers FTP or SFTP (the port follows the choice; SFTP has no password field),
+  and an SFTP folder has its own right-click menu with what it supports. Pasting over a file on a server never
+  loses both copies: the old one is replaced in one step where the server allows it, else put back when the new one
+  cannot take its name. Closing the window during a transfer ends it, and ssh.exe with it, within seconds. In dual
+  pane an SFTP folder can be shown in either list; Shift+F5 and Shift+F7 say they do not work with one (Ctrl+C and
+  Ctrl+V do), and a Paste, rename or delete is shown in the list it was made in even if you moved to the other.
+- Paste (Ctrl+V in a folder or on the desktop) no longer does nothing when another program holds the clipboard for a
+  moment: it reads it again for a third of a second, then says the clipboard is busy.
+- Compare folders in dual pane (Shift+F9, or View > Compare folders): both lists get a Compare column saying, for
+  each row against the other pane, "Only here", "Newer here", "Older here", "Different", "Same" or "Clash", a tint
+  per state (none in a contrast theme, where the words carry it), a line in the info tip with both sides' size and
+  time, and a count in the status bar. Subfolders are compared too and a folder that differs somewhere below is
+  "Different". Differences only (Ctrl+Shift+F9) hides the same rows in both lists; Compare file contents reads files
+  of equal size and time and compares their bytes. A reload of either folder compares again; Esc or another folder
+  in either pane ends it. Both lists are in Details while a compare shows and get their own view back after.
+- Sync (Ctrl+F9, or View > Sync...): a dialog shows, for first to second, second to first or both ways, what will be
+  copied, what will be replaced and what is skipped and why; Run does it with Windows' copy engine. A file replaced
+  goes to the Recycle Bin first, so one Ctrl+Z undoes the whole sync, a stopped one included. Nothing that is only on
+  one side is deleted, and a file against a folder or two names that differ only in case are never synced.
+- The divider between the two lists can be dragged, and Alt+F9 widens the list you are in by a tenth (F6, then
+  Alt+F9, widens the other); each list keeps at least 160 px, and the position comes back at the next start.
+
 ## 1.3.0 - 2026-12-21
 
 Changes since 1.2.1.
