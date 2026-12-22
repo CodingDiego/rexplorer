@@ -6,6 +6,7 @@ pub use crate::dragdrop::parse_dropfiles as drop_files;
 pub use crate::i18n::fuzz_check as language_file;
 pub use crate::query::fuzz_check as search_query;
 pub use crate::settings::fuzz_check as ini_file;
+pub use crate::sftp::fuzz_check as sftp_reply;
 pub use crate::update::fuzz_check as update_response;
 
 pub struct Rng(u64);

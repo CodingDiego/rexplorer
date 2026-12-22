@@ -86,6 +86,7 @@ const LOADS_PROP: PCWSTR = w!("rexplorer.loads");
 const LOAD_TICK_PROP: PCWSTR = w!("rexplorer.loadtick");
 const SLOWEST_PROP: PCWSTR = w!("rexplorer.slowest");
 const SLOWEST_MSG_PROP: PCWSTR = w!("rexplorer.slowestmsg");
+const HASHED_PROP: PCWSTR = w!("rexplorer.hashed");
 
 fn set_prop(hwnd: HWND, name: PCWSTR, v: usize) {
     unsafe {
@@ -96,6 +97,11 @@ fn set_prop(hwnd: HWND, name: PCWSTR, v: usize) {
 fn tick() -> usize {
     // Never 0: a property of 0 reads the same as no property.
     (unsafe { windows::Win32::System::SystemInformation::GetTickCount64() } as usize).max(1)
+}
+
+/// Files the SHA-256 column has read so far (`own_cols::HASHED`).
+pub fn signal_hashed(hwnd: HWND, n: usize) {
+    set_prop(hwnd, HASHED_PROP, n);
 }
 
 /// Called on every paint; the property keeps the first one. Whether this was it.

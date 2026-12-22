@@ -65,9 +65,15 @@ fn scale(px: i32, dpi: u32) -> i32 {
     px * dpi as i32 / 96
 }
 
-/// The DPI the rows' heights (`layout`, scrolling) use: they hold text, so the Windows text size grows them.
+/// The DPI the rows' heights (`layout`, scrolling) are measured at; the Windows text size grows only their line
+/// (`views::row_px`, `theme::band`).
 fn row_dpi(hwnd: HWND) -> u32 {
-    theme::text_dpi(unsafe { GetDpiForWindow(hwnd) })
+    unsafe { GetDpiForWindow(hwnd) }
+}
+
+/// A section heading's height at `dpi`: 28 px, or the measured line plus 8.
+fn header_h(dpi: u32) -> i32 {
+    scale(HEADER, dpi).max(theme::heading_line(dpi) + scale(8, dpi))
 }
 
 /// Vertical extent of each row in content coordinates (left and right are 0: rows span the width).
@@ -77,10 +83,11 @@ pub fn layout(rows: &[Row], dpi: u32) -> Vec<RECT> {
     let mut out = Vec::with_capacity(rows.len());
     for (i, r) in rows.iter().enumerate() {
         if i == 0 || rows[i - 1].section != r.section {
-            y += if i > 0 { scale(GAP, dpi) } else { 0 } + if r.section.is_empty() { 0 } else { scale(HEADER, dpi) };
+            y += if i > 0 { scale(GAP, dpi) } else { 0 } + if r.section.is_empty() { 0 } else { header_h(dpi) };
         }
-        out.push(RECT { left: 0, top: y, right: 0, bottom: y + scale(crate::views::row(), dpi) });
-        y += scale(crate::views::row(), dpi);
+        let h = crate::views::row_px(dpi);
+        out.push(RECT { left: 0, top: y, right: 0, bottom: y + h });
+        y += h;
     }
     out
 }
@@ -382,7 +389,8 @@ unsafe fn reveal(hwnd: HWND, s: &mut State) {
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
     // The first and the last row bring the space above and below them along.
-    let top = if i == 0 { 0 } else { r.top - if starts_section { scale(HEADER, dpi) } else { 0 } };
+    // On a page shorter than heading and row together, the row wins.
+    let top = if i == 0 { 0 } else { r.top - if starts_section { header_h(dpi).min((rc.bottom - (r.bottom - r.top)).max(0)) } else { 0 } };
     let bottom = r.bottom + if i + 1 == s.rows.len() { scale(TOP, dpi) } else { 0 };
     s.scroll = shown(s.scroll, top, bottom, rc.bottom);
     s.sync(hwnd);
@@ -455,6 +463,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_SIZE => {
             s.sync(hwnd);
+            if GetFocus() == hwnd {
+                reveal(hwnd, s);
+            }
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         SM_ROW_TARGET => {
@@ -471,7 +482,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_VSCROLL => {
             let mut bar = crate::fit::Scroll::default();
             bar.y = s.scroll;
-            if bar.on_message(hwnd, msg, wparam, scale(crate::views::row(), row_dpi(hwnd))) {
+            if bar.on_message(hwnd, msg, wparam, crate::views::row_px(row_dpi(hwnd))) {
                 s.scroll = bar.y;
                 s.sync(hwnd);
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -479,7 +490,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_MOUSEWHEEL => {
             let delta = (wparam.0 >> 16) as i16 as i32;
-            s.scroll -= delta * 3 * scale(crate::views::row(), row_dpi(hwnd)) / 120;
+            s.scroll -= delta * 3 * crate::views::row_px(row_dpi(hwnd)) / 120;
             s.sync(hwnd);
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
@@ -520,6 +531,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_SETFOCUS => {
             s.focus = s.focus.or(s.selected).or(if s.rows.is_empty() { None } else { Some(0) });
+            // From the keyboard (F6): the row comes into view. Not from a click, whose row is under the pointer.
+            if s.pressed.is_none() {
+                reveal(hwnd, s);
+            }
             let _ = InvalidateRect(Some(hwnd), None, false);
             if let Some(i) = s.focus {
                 access::event(EVENT_OBJECT_FOCUS, hwnd, Some(i));
@@ -542,7 +557,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             } else {
                 let mut rc = RECT::default();
                 let _ = GetClientRect(hwnd, &mut rc);
-                let page = (rc.bottom / scale(crate::views::row(), row_dpi(hwnd)).max(1)).max(1) as usize;
+                let page = (rc.bottom / crate::views::row_px(row_dpi(hwnd)).max(1)).max(1) as usize;
                 // Keys it does not handle (Shift+F10 among them) go on to DefWindowProc.
                 let Some(f) = step(s.rows.len(), s.focus, key, page) else { return DefWindowProcW(hwnd, msg, wparam, lparam) };
                 s.focus = Some(f);
@@ -584,7 +599,7 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
     let (cw, ch) = (rc.right.max(1), rc.bottom.max(1));
-    let (dpi, tdpi) = (GetDpiForWindow(hwnd), row_dpi(hwnd));
+    let (dpi, tdpi) = (GetDpiForWindow(hwnd), theme::text_dpi(GetDpiForWindow(hwnd)));
     // Keyed on the text DPI so a text size change rebuilds the font too.
     if s.header_dpi != tdpi {
         for f in [s.header_font, s.pin_font] {
@@ -592,7 +607,7 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
                 let _ = DeleteObject(f.into());
             }
         }
-        s.header_font = theme::header_font(&s.theme, dpi, 8);
+        s.header_font = theme::header_font(&s.theme, dpi, (s.theme.font_size - 1).clamp(6, 72));
         s.pin_font = theme::icon_font(tdpi, 10);
         s.header_dpi = tdpi;
     }
@@ -613,23 +628,27 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
     for (i, row) in s.rows.iter().enumerate() {
         let Some(r) = s.rects.get(i) else { break };
         let (top, bottom) = (r.top - s.scroll, r.bottom - s.scroll);
-        if bottom < 0 || top - scale(HEADER, tdpi) > ch {
+        if bottom < 0 || top - header_h(dpi) > ch {
             continue;
         }
         if (i == 0 || s.rows[i - 1].section != row.section) && !row.section.is_empty() {
             SelectObject(dc, s.header_font.into());
             SetTextColor(dc, COLORREF(t.secondary_text));
-            let mut hr = RECT { left: 2 * inset, top: top - scale(HEADER, tdpi), right: cw - inset, bottom: top - scale(4, tdpi) };
+            let mut hr = RECT { left: 2 * inset, top: top - header_h(dpi), right: cw - inset, bottom: top - scale(4, dpi) };
             let mut text: Vec<u16> = row.section.encode_utf16().collect();
             let f = crate::rtl::text(dc, &text, DT_SINGLELINE | DT_BOTTOM | DT_NOPREFIX | DT_END_ELLIPSIS);
             DrawTextW(dc, &mut text, &mut hr, f);
             SelectObject(dc, font.into());
         }
         let pill = RECT { left: inset, top, right: cw - inset, bottom };
+        let mut fill = t.background;
         if s.selected == Some(i) {
-            theme::fill_round(dc, &pill, t.selection, sc(6));
+            fill = t.selection;
+            theme::fill_round(dc, &pill, fill, sc(6));
+            theme::selection_mark(dc, pill.left + (inset - sc(3)) / 2, top, bottom, t, dpi);
         } else if s.hover == Some(i) {
-            theme::fill_round(dc, &pill, theme::hover(t), sc(6));
+            fill = theme::hover(t);
+            theme::fill_round(dc, &pill, fill, sc(6));
             theme::hot_outline(dc, &pill, t, sc(6), dpi);
         }
         if let Some(h) = row.icon {
@@ -647,10 +666,7 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
         SetTextColor(dc, COLORREF(if s.selected == Some(i) { theme::on_selection(t, t.text) } else { t.text }));
         theme::draw_text(dc, &row.label, &mut lr, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
         if focused && s.focus == Some(i) {
-            // The system's XOR rectangle shows on any fill, in a contrast theme too (as the folder options list does).
-            SetTextColor(dc, COLORREF(t.text));
-            SetBkColor(dc, COLORREF(t.background));
-            let _ = DrawFocusRect(dc, &RECT { left: pill.left + 1, top: pill.top + 1, right: pill.right - 1, bottom: pill.bottom - 1 });
+            theme::focus_ring(dc, &pill, t, fill, sc(6), dpi);
         }
     }
     SelectObject(dc, old_font);

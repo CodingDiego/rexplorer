@@ -206,25 +206,25 @@ pub(crate) unsafe fn on_space(app: *mut App, r: SpaceRead) {
 }
 
 /// The space of row `i` when the active listing is This PC in Tiles and the row is a drive that answered.
-unsafe fn row_space(app: *mut App, i: usize) -> Option<Space> {
-    drive_row(app, i).and_then(|root| (*app).space.by_root.get(&root).copied())
+unsafe fn row_space(app: *mut App, p: &crate::dual::PaneRef, i: usize) -> Option<Space> {
+    drive_row(app, p, i).and_then(|root| (*app).space.by_root.get(&root).copied())
 }
 
 /// The root of row `i` when it is a drive of This PC shown in Tiles (the only view with the bar).
-unsafe fn drive_row(app: *mut App, i: usize) -> Option<String> {
-    if (*app).views.view != View::Tiles {
+unsafe fn drive_row(app: *mut App, p: &crate::dual::PaneRef, i: usize) -> Option<String> {
+    if p.views.view != View::Tiles {
         return None;
     }
-    let l = nav::listing(app).filter(|l| is_this_pc(&l.folder.parsing_name))?;
+    let l = nav::listing_of(app, p.tab).filter(|l| is_this_pc(&l.folder.parsing_name))?;
     drive_root(&l.items.get(i)?.parsing_name())
 }
 
 /// Text of a drive's tile line: the first is the total size, for a screen reader (the bar is painted in its place), the
 /// second says the free space. A drive that has not answered (or has no media) shows no lines, and the shell is not
 /// asked: its numbers may block.
-pub(crate) unsafe fn tile_text(app: *mut App, i: usize, sub: usize) -> Option<String> {
-    let root = drive_row(app, i)?;
-    let lines = crate::views::tile_columns(View::Tiles, nav::source(app)?.column_count());
+pub(crate) unsafe fn tile_text(app: *mut App, p: &crate::dual::PaneRef, i: usize, sub: usize) -> Option<String> {
+    let root = drive_row(app, p, i)?;
+    let lines = crate::views::tile_columns(View::Tiles, nav::source_of(app, p.tab)?.column_count());
     let at = lines.iter().position(|&c| c as usize == sub)?;
     let space = (*app).space.by_root.get(&root).copied();
     Some(match (at, space) {
@@ -235,23 +235,23 @@ pub(crate) unsafe fn tile_text(app: *mut App, i: usize, sub: usize) -> Option<St
 }
 
 /// Whether column `sub` of row `i` is the line the bar is painted in: its text is not drawn.
-pub(crate) unsafe fn is_bar_line(app: *mut App, i: usize, sub: usize) -> bool {
-    has_bar(app, i) && nav::source(app).is_some_and(|s| crate::views::tile_columns(View::Tiles, s.column_count()).first() == Some(&(sub as u32)))
+pub(crate) unsafe fn is_bar_line(app: *mut App, p: &crate::dual::PaneRef, i: usize, sub: usize) -> bool {
+    has_bar(app, p, i) && nav::source_of(app, p.tab).is_some_and(|s| crate::views::tile_columns(View::Tiles, s.column_count()).first() == Some(&(sub as u32)))
 }
 
 /// Whether row `i` gets a bar (the list asks for its post-paint stage).
-pub(crate) unsafe fn has_bar(app: *mut App, i: usize) -> bool {
-    row_space(app, i).is_some()
+pub(crate) unsafe fn has_bar(app: *mut App, p: &crate::dual::PaneRef, i: usize) -> bool {
+    row_space(app, p, i).is_some()
 }
 
 /// Paints the bar of the row `cd` is about, in the tile's empty first line: as wide as the text area, 12 px at 96 DPI,
 /// the used part in the accent (red below 10 % free), or in the text color with an outline in a contrast theme. A
 /// mirrored (right to left) list paints it from the right on its own.
-pub(crate) unsafe fn draw_bar(app: *mut App, cd: &NMLVCUSTOMDRAW) {
+pub(crate) unsafe fn draw_bar(app: *mut App, p: &crate::dual::PaneRef, cd: &NMLVCUSTOMDRAW) {
     use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect};
     let i = cd.nmcd.dwItemSpec;
-    let Some(s) = row_space(app, i) else { return };
-    let (list, t) = ((*app).list, &(*app).theme);
+    let Some(s) = row_space(app, p, i) else { return };
+    let (list, t) = (p.list, &(*app).theme);
     // The label rectangle spans the name and its two lines; the bar sits on the second of three equal rows.
     let mut label = RECT { left: LVIR_LABEL as i32, ..Default::default() };
     SendMessageW(list, LVM_GETITEMRECT, Some(WPARAM(i)), Some(LPARAM(&mut label as *mut _ as isize)));

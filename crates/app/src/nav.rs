@@ -21,6 +21,8 @@ pub(crate) const HOME: &str = "::{F874310E-B6B7-47DC-BC84-B9E6B38F5903}";
 pub(crate) const QUICK_ACCESS: &str = "::{679F85CB-0220-4080-B29B-5540CC05AAB6}";
 /// A load that takes longer than this shows the skeleton; faster ones never flash it.
 const SKELETON_DELAY: Duration = Duration::from_millis(120);
+/// A load still running after this is slow (an unreachable share): the status bar says so and how to give it up.
+pub(crate) const SLOW_DELAY: Duration = Duration::from_secs(1);
 const PULSE_MS: u32 = 400;
 
 #[derive(Clone)]
@@ -102,6 +104,9 @@ pub(crate) struct Listing {
     pub filters: Vec<(u32, Vec<String>)>,
     /// The items the filters hold back, in no order; `items` is what the list shows.
     pub held: Vec<ShellItem>,
+    /// Lowercase file names held back too: the rows a folder compare found the same in the other pane, while
+    /// "Differences only" is on (compare_view.rs). Not saved.
+    pub hide: std::sync::Arc<std::collections::HashSet<String>>,
     /// The shown columns in display order as (shell index, width in 96-DPI pixels, 0 = the shell's default); empty
     /// until the user changes them.
     pub layout: Vec<(u32, i32)>,
@@ -111,7 +116,12 @@ pub(crate) struct Listing {
     pub home: Option<home::Content>,
     /// A filesystem folder the file system refuses to read (listed empty): why (the status bar says it).
     pub denied: Option<String>,
+    /// This listing's own number: a reload (F5) is another listing.
+    pub id: u64,
 }
+
+/// The last `Listing::id` given.
+static LISTINGS: AtomicU64 = AtomicU64::new(0);
 
 /// Home or Quick Access: shown on the Home page instead of the list.
 pub(crate) fn is_home(l: &Listing) -> bool {
@@ -152,6 +162,8 @@ pub(crate) struct Tab {
     pub kept: Vec<Kept>,
     /// A delete the user made here, for the reload that follows it.
     pub deleted: Option<Deleted>,
+    /// Reset Folders: the next reload opens the folder as one never seen, not in the view, sort and columns it shows.
+    pub forget_view: bool,
 }
 
 /// A delete of the selection the user made in a folder. The reload after it selects the row that took the deleted
@@ -248,6 +260,22 @@ pub(crate) struct Loading {
     pub parsing: String,
     since: Instant,
     history: History,
+    /// A screen reader was told the load is slow (`present_loading`).
+    said: bool,
+    /// The history entry Back or Forward took for this load, which a load given up puts back (`cancel_load`).
+    step: Option<(Target, String)>,
+}
+
+impl Loading {
+    /// Running for SLOW_DELAY or longer.
+    pub(crate) fn slow(&self) -> bool {
+        self.since.elapsed() >= SLOW_DELAY
+    }
+
+    /// True once per load, when it has turned slow: a screen reader is told then.
+    fn tell_now(&mut self) -> bool {
+        self.slow() && !std::mem::replace(&mut self.said, true)
+    }
 }
 
 /// How the active tab's source is put into the ListView.
@@ -264,13 +292,23 @@ pub(crate) unsafe fn cur<'a>(app: *mut App) -> &'a mut Tab {
 }
 
 pub(crate) unsafe fn source<'a>(app: *mut App) -> Option<&'a Source> {
+    source_of(app, (*app).active)
+}
+
+/// Tab `t`'s source, for a pane that may not be the focused one (`dual::PaneRef`).
+pub(crate) unsafe fn source_of<'a>(app: *mut App, t: usize) -> Option<&'a Source> {
     let a = &*app;
-    a.tabs.get(a.active).and_then(|t| t.source.as_ref())
+    a.tabs.get(t).and_then(|t| t.source.as_ref())
 }
 
 /// The active tab's shell listing; None for archives, searches and the embedded browser.
 pub(crate) unsafe fn listing<'a>(app: *mut App) -> Option<&'a Listing> {
-    match source(app)? {
+    listing_of(app, (*app).active)
+}
+
+/// Tab `t`'s shell listing.
+pub(crate) unsafe fn listing_of<'a>(app: *mut App, t: usize) -> Option<&'a Listing> {
+    match source_of(app, t)? {
         Source::Shell(l) => Some(l),
         _ => None,
     }
@@ -285,6 +323,9 @@ pub(crate) unsafe fn listing<'a>(app: *mut App) -> Option<&'a Listing> {
 /// load, when Windows refuses it in a way it can ask about, is tried once more with the window (`ask_again`).
 pub(crate) unsafe fn navigate(app: *mut App, t: usize, target: Target, history: History, asked: bool) {
     let _op = crate::watchdog::op("navigate");
+    if t == (*app).active {
+        flush_columns(app);
+    }
     (*app).generation += 1;
     crate::panes::stop_hover(app);
     let generation = (*app).generation;
@@ -298,7 +339,7 @@ pub(crate) unsafe fn navigate(app: *mut App, t: usize, target: Target, history: 
         tab.deleted = None;
         let (name, parsing) = destination(&target);
         tabs::set_title((*app).strip, t, &name);
-        tab.loading = Some(Loading { name, parsing, since: Instant::now(), history });
+        tab.loading = Some(Loading { name, parsing, since: Instant::now(), history, said: false, step: None });
         if t == (*app).active {
             present_loading(app);
         }
@@ -312,12 +353,13 @@ pub(crate) unsafe fn navigate(app: *mut App, t: usize, target: Target, history: 
     // The worker sorts, as on_enum_done would: a refresh keeps the tab's sort, anything else the folder's remembered
     // one, else load() picks the default.
     let sort = match &tab.source {
-        Some(Source::Shell(l)) if history == History::Refresh => Some((l.sort_col, l.sort_desc, l.group)),
+        Some(Source::Shell(l)) if history == History::Refresh && !tab.forget_view => Some((l.sort_col, l.sort_desc, l.group)),
         _ => None,
     };
     let saved = (*app).session.folders.clone();
     let latest = tab.latest.clone();
     let hwnd = (*app).hwnd.0 as isize;
+    crate::sftp_view::OWNER.store(hwnd, Ordering::Relaxed);
     let show = ((*app).profile.show_hidden, (*app).profile.show_protected);
     // The shell's FTP folder lists nothing from the multi-threaded apartment (EnumObjects fails with E_UNEXPECTED;
     // seen 2026-11-13), and the embedded Explorer view shows a web page for it that never reaches the server: an
@@ -333,8 +375,12 @@ pub(crate) unsafe fn navigate(app: *mut App, t: usize, target: Target, history: 
         let _com = if sta { ComInit::sta() } else { ComInit::mta() };
         let superseded = || latest.load(Ordering::Relaxed) != generation;
         let mut result = load(target, show, sort, &saved, &superseded);
+        let gone = {
+            let latest = latest.clone();
+            move || latest.load(Ordering::Relaxed) != generation
+        };
         if let Some(target) = again.filter(|_| may_ask(&result) && !superseded())
-            && ask_again(target.clone(), hwnd)
+            && ask_again(target.clone(), hwnd, gone)
         {
             result = load(target, show, sort, &saved, &superseded);
         }
@@ -377,7 +423,9 @@ fn may_ask(result: &std::result::Result<Loaded, LoadError>) -> bool {
 /// shell asks its questions on the window `owner`: permission (Continue or Cancel), a share's sign-in. Whether it lists
 /// now; Cancel leaves the first answer. The question disables the window until answered, as Explorer's does; the
 /// apartment's objects stay on its thread.
-fn ask_again(target: Target, owner: isize) -> bool {
+/// `superseded`: the load was given up or its tab closed; asked again right before each question, so none comes up
+/// over another tab.
+fn ask_again(target: Target, owner: isize, superseded: impl Fn() -> bool + Send + 'static) -> bool {
     std::thread::spawn(move || {
         let _com = ComInit::sta();
         let owner = HWND(owner as *mut _);
@@ -386,10 +434,10 @@ fn ask_again(target: Target, owner: isize) -> bool {
             Target::Pidl(p) | Target::Search(_, p) => ShellFolder::from_pidl(p),
         };
         let folder = match open() {
-            Err(e) if rexplorer_core::folder::windows_may_ask(e.code()) && matches!(&target, Target::Name(n) if rexplorer_core::folder::connect_share(n, owner)) => open(),
+            Err(e) if rexplorer_core::folder::windows_may_ask(e.code()) && !superseded() && matches!(&target, Target::Name(n) if rexplorer_core::folder::connect_share(n, owner)) => open(),
             other => other,
         };
-        folder.and_then(|f| f.enumerate_asking(owner)).is_ok()
+        folder.and_then(|f| if superseded() { Err(E_ABORT.into()) } else { f.enumerate_asking(owner) }).is_ok()
     })
     .join()
     .unwrap_or(false)
@@ -481,6 +529,11 @@ fn fallback_of(name: &str) -> Option<&'static str> {
 /// Once `superseded` says a newer load of the tab started, gives up after enumerating (an error nobody reads).
 fn load(target: Target, (show_hidden, show_protected): (bool, bool), sort: Option<(u32, bool, Option<u32>)>, saved: &[(String, session::FolderView)], superseded: &dyn Fn() -> bool) -> std::result::Result<Loaded, LoadError> {
     if let Target::Name(n) = &target
+        && rexplorer_core::sftp::is_sftp(n)
+    {
+        return crate::sftp_view::load(n, superseded).map_err(|err| LoadError { name: crate::connect::redact(n), err });
+    }
+    if let Target::Name(n) = &target
         && let Some((archive, dir)) = archive_view::split_archive_path(n).filter(|(a, _)| a.is_file()) {
             return source::load_archive(&archive, &dir).map_err(|err| LoadError { name: n.clone(), err });
         }
@@ -522,6 +575,7 @@ fn load(target: Target, (show_hidden, show_protected): (bool, bool), sort: Optio
     let columns = match fv.filter(|f| !f.cols.is_empty()) {
         Some(f) => {
             let mut menu = folder.menu_columns();
+            menu.extend(crate::own_cols::offered(&folder.parsing_name));
             // A column picked in "More..." is not one the header menu lists: asked for by its index, whether the memory
             // is this folder's own or its type's.
             let beyond = extra_wanted(&menu.iter().map(|c| c.index).collect::<Vec<_>>(), &f.cols);
@@ -555,10 +609,12 @@ fn load(target: Target, (show_hidden, show_protected): (bool, bool), sort: Optio
         folded: Default::default(),
         filters: Vec::new(),
         held: Vec::new(),
+        hide: Default::default(),
         layout: fv.map_or(Vec::new(), |f| f.cols.clone()),
         view,
         home: None,
         denied,
+        id: LISTINGS.fetch_add(1, Ordering::Relaxed) + 1,
     };
     if is_home(&l) {
         l.home = Some(home::build(&l.folder, &l.items));
@@ -630,7 +686,7 @@ pub(crate) unsafe fn view_kind(app: *mut App) -> Option<FolderKind> {
 }
 
 /// A folder of the file system: a path, and not a file the shell opens as a folder (a ZIP's path is a file's).
-fn is_fs_folder(f: &ShellFolder) -> bool {
+pub(crate) fn is_fs_folder(f: &ShellFolder) -> bool {
     ui::is_fs_path(&f.parsing_name) && ShellFolder::split_pidl(&f.pidl).is_some_and(|(_, it)| source::named_folder(&it))
 }
 
@@ -686,6 +742,16 @@ fn find_tab<'a>(mut latests: impl Iterator<Item = &'a Arc<AtomicU64>>, id: &Arc<
 pub(crate) unsafe fn on_enum_done(app: *mut App, done: Box<EnumDone>) {
     let _op = crate::watchdog::op("show a loaded folder (nav::on_enum_done)");
     let Some(mut t) = (*app).tabs.iter().position(|x| x.pending == done.generation) else { return };
+    // The other pane's tab lands in its own list, as the focused one's does.
+    let mut done = Some(done);
+    if crate::dual::in_other(app, t, |app| {
+        if let Some(d) = done.take() {
+            on_enum_done(app, d)
+        }
+    }) {
+        return;
+    }
+    let Some(done) = done else { return };
     (&mut (*app).tabs)[t].pending = 0;
     // The folder shown is gone: the tab goes up, and Back returns to where it was.
     if let Some(place) = done.gone {
@@ -730,7 +796,7 @@ pub(crate) unsafe fn on_enum_done(app: *mut App, done: Box<EnumDone>) {
             }
             let active = t == (*app).active;
             // Decide about the tab before the message box: it pumps messages and other loads may land meanwhile.
-            if (&mut (*app).tabs)[t].source.is_none() && (*app).tabs.len() > 1 {
+            if (&mut (*app).tabs)[t].source.is_none() && (*app).tabs.len() > 1 && !crate::dual::lent(app) {
                 close_tab(app, t);
             } else if was_loading {
                 // The old place comes back: its items, title and crumbs.
@@ -772,6 +838,7 @@ pub(crate) unsafe fn on_enum_done(app: *mut App, done: Box<EnumDone>) {
     }
     let tab = &mut (&mut (*app).tabs)[t];
     let old = tab.source.take();
+    let forget = std::mem::take(&mut tab.forget_view);
     let left_archive = match &old {
         Some(Source::Archive(a)) => Some(a.listing.archive.clone()),
         _ => None,
@@ -798,12 +865,12 @@ pub(crate) unsafe fn on_enum_done(app: *mut App, done: Box<EnumDone>) {
                 land(&mut tab.back, left, std::mem::take(&mut tab.skipped));
             }
             History::Refresh => {
-                if let Source::Shell(old) = &old {
+                if !forget && let Source::Shell(old) = &old {
                     // What an item the reload finds unchanged (same PIDL bytes) shows until its icon is looked up again.
                     let known = old.items.iter().zip(&old.icons).filter(|p| *p.1 != ICON_UNKNOWN);
                     icons = known.map(|(it, &i)| (source::pidl_bytes(&it.pidl).to_vec(), i)).collect();
                     sort = Some((old.sort_col, old.sort_desc, old.group));
-                    carry = Some((old.columns.clone(), old.layout.clone(), old.view, old.filters.clone(), old.folded.clone()));
+                    carry = Some((old.columns.clone(), old.layout.clone(), old.view, old.filters.clone(), old.folded.clone(), old.hide.clone()));
                     if active {
                         keep = shown.iter().filter_map(|&i| old.items.get(i)).map(|i| i.parsing_name()).collect();
                         top = shown_top;
@@ -831,12 +898,13 @@ pub(crate) unsafe fn on_enum_done(app: *mut App, done: Box<EnumDone>) {
         // layout and the view.
         let mut regroup = false;
         let mut filtered = false;
-        if let Some((columns, layout, view, filters, folded)) = carry {
+        if let Some((columns, layout, view, filters, folded, hide)) = carry {
             regroup = columns.iter().map(|c| c.index).ne(l.columns.iter().map(|c| c.index));
             (l.columns, l.layout, l.view) = (columns, layout, view);
-            // The filters and the folded groups are the tab's, like its sort: a reload keeps them.
-            filtered = !filters.is_empty();
-            (l.filters, l.folded) = (filters, folded);
+            // The filters and the folded groups are the tab's, like its sort: a reload keeps them. So does a compare's
+            // hold, until the compare that the reload starts lands.
+            filtered = !filters.is_empty() || !hide.is_empty();
+            (l.filters, l.folded, l.hide) = (filters, folded, hide);
         }
         // load() sorted by the sort the tab had then; only a sort changed meanwhile (a header click) sorts again.
         if let Some((c, d, g)) = sort.filter(|&s| regroup || s != (l.sort_col, l.sort_desc, l.group)) {
@@ -880,7 +948,8 @@ pub(crate) unsafe fn on_enum_done(app: *mut App, done: Box<EnumDone>) {
         forget_unshown(app, &a);
     }
     if active {
-        show(app, if refresh { Show::Restore { top, selected: keep, columns: false } } else { Show::Fresh(keep) });
+        // After Reset Folders the reload shows the folder's default columns, not the header it had.
+        show(app, if refresh { Show::Restore { top, selected: keep, columns: forget } } else { Show::Fresh(keep) });
         // The place reached is read once it has loaded: while loading, the crumbs were a stand-in.
         if was_loading {
             crate::breadcrumb::read_focus((*app).crumbs);
@@ -922,42 +991,53 @@ pub(crate) unsafe fn show(app: *mut App, mode: Show) {
     stop_skeleton(app);
     show_source(app, mode);
     // Every way a place lands in the window comes here: a load, a tab switch, a tab closed.
-    crate::shellwin::follow(app);
+    if !crate::dual::lent(app) {
+        crate::shellwin::follow(app);
+    }
     if cur(app).loading.is_some() {
         present_loading(app);
     }
+    crate::compare_view::listing_shown(app);
 }
 
+/// Puts the active tab into the list; the window's chrome follows (`show_chrome`) unless the list is the other
+/// pane's, lent for the call (`dual::lend`).
 unsafe fn show_source(app: *mut App, mode: Show) {
+    let lent = crate::dual::lent(app);
     list::set_groups(app, false);
     let hwnd = (*app).hwnd;
     let list = (*app).list;
     let tab = cur(app);
     let Some(src) = &tab.source else {
-        source::leave_browser(app);
+        if !lent {
+            source::leave_browser(app);
+        }
         views::reset(app, 0);
         SendMessageW(list, LVM_SETITEMCOUNT, Some(WPARAM(0)), Some(LPARAM(0)));
-        panes::schedule_preview(app);
         set_columns(app, &[]);
-        set_address(app, &crate::connect::redact(&tab.name));
-        set_text(hwnd, "rexplorer");
-        ui::set_crumbs(app);
-        sync_home(app);
-        update_chrome(app);
+        if !lent {
+            show_chrome(app);
+        }
         return;
     };
 
+    // The embedded view shows in the focused pane only; the other pane's list stays empty under its name.
     match src {
+        _ if lent => {}
         Source::Browser(b) => source::enter_browser(app, b),
         _ => source::leave_browser(app),
     }
+    crate::own_cols::shown(app);
     if let Source::Shell(l) = src {
         // A folder opens in the view it was left in; one with no memory in the last view chosen anywhere.
-        if !is_home(l) {
+        // A compare shows in Details (R5): its column is what a screen reader reads.
+        if crate::compare_view::showing(app) {
+            views::show_view(app, views::View::Details);
+        } else if !is_home(l) {
             views::show_view(app, l.view.unwrap_or_else(|| views::View::parse(&(*app).session.view)));
         }
         // By type, nothing read from disk: the first item may be a slow file.
-        if !(*app).image_list_set && !l.items.is_empty() {
+        if !(*app).views.small_set && !l.items.is_empty() {
                 let (himl, _) = source::sys_icon("x", false);
                 if himl != 0 {
                     views::set_small_source(app, HIMAGELIST(himl as isize));
@@ -968,17 +1048,6 @@ unsafe fn show_source(app: *mut App, mode: Show) {
         set_columns(app, &src.columns());
         apply_layout(app);
     }
-    // The shell's FTP folder keeps user:password in its names; nothing on screen shows the password.
-    set_address(app, &crate::connect::redact(&src.editing_name()));
-    let parsing = if let Source::Shell(l) = src { l.folder.parsing_name.as_str() } else { "" };
-    set_text(hwnd, &window_title((*app).profile.full_path_title, &crate::connect::redact(&src.title()), parsing));
-    // Rewriting text the user is typing would move the caret to the start and drop trailing spaces.
-    let needle = if let Source::Search(s) = src { s.needle.as_str() } else { "" };
-    if window_text((*app).search).trim() != needle {
-        set_text((*app).search, needle);
-    }
-    ui::set_crumbs(app);
-    sidebar::select((*app).sidebar, &tab.name);
 
     let count = src.len();
     views::reset(app, count);
@@ -998,7 +1067,7 @@ unsafe fn show_source(app: *mut App, mode: Show) {
         _ => tab.watch = None,
     }
     list::set_item_state(list, usize::MAX, LIST_VIEW_ITEM_STATE_FLAGS(0), LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0));
-    if !matches!(mode, Show::Restore { columns: false, .. }) && (*app).panes.tree.is_some() {
+    if !lent && !matches!(mode, Show::Restore { columns: false, .. }) && (*app).panes.tree.is_some() {
         SetTimer(Some(hwnd), crate::TIMER_TREE_SYNC, 1, None);
     }
     let select = |names: &[String]| -> Option<usize> {
@@ -1040,13 +1109,46 @@ unsafe fn show_source(app: *mut App, mode: Show) {
             }
         }
     }
-    panes::schedule_preview(app);
+    if lent {
+        return;
+    }
     // The tree builds on this thread and can take a while (Quick Access, slow drives): only after the first
     // listing is on screen (WM_TIMER comes after paint).
     if (*app).session.show_tree && (*app).panes.tree.is_none() {
         SetTimer(Some(hwnd), TIMER_TREE, 1, None);
     }
+    show_chrome(app);
+}
+
+/// The window's chrome for the active tab: address bar, title, search box, breadcrumb, sidebar, preview, the Home page
+/// or Disk usage in the list's place, toolbar and status bar. After a show, and when the focus moves to the other pane.
+pub(crate) unsafe fn show_chrome(app: *mut App) {
+    let hwnd = (*app).hwnd;
+    let tab = cur(app);
+    let Some(src) = &tab.source else {
+        panes::schedule_preview(app);
+        set_address(app, &crate::connect::redact(&tab.name));
+        set_text(hwnd, "rexplorer");
+        ui::set_crumbs(app);
+        sync_home(app);
+        crate::usage::sync(app);
+        update_chrome(app);
+        return;
+    };
+    // The shell's FTP folder keeps user:password in its names; nothing on screen shows the password.
+    set_address(app, &crate::connect::redact(&src.editing_name()));
+    let parsing = if let Source::Shell(l) = src { l.folder.parsing_name.as_str() } else { "" };
+    set_text(hwnd, &window_title((*app).profile.full_path_title, &crate::connect::redact(&src.title()), parsing));
+    // Rewriting text the user is typing would move the caret to the start and drop trailing spaces.
+    let needle = if let Source::Search(s) = src { s.needle.as_str() } else { "" };
+    if window_text((*app).search).trim() != needle {
+        set_text((*app).search, needle);
+    }
+    ui::set_crumbs(app);
+    sidebar::select((*app).sidebar, &tab.name);
+    panes::schedule_preview(app);
     sync_home(app);
+    crate::usage::sync(app);
     update_chrome(app);
 }
 
@@ -1088,7 +1190,7 @@ pub(crate) fn selection_matches(names: &[String], mut parsing: impl Iterator<Ite
 /// page's selection, so every command, the status bar and the preview work on the page as on the list.
 pub(crate) unsafe fn sync_home(app: *mut App) {
     let shown = match source(app) {
-        Some(Source::Shell(l)) if !(*app).skeleton => l.home.as_ref().map(|c| (l, c)),
+        Some(Source::Shell(l)) if !(*app).view.skeleton => l.home.as_ref().map(|c| (l, c)),
         _ => None,
     };
     let Some((l, content)) = shown else { return show_home(app, false) };
@@ -1156,6 +1258,10 @@ pub(crate) unsafe fn update_chrome(app: *mut App) {
     toolbar::set_enabled(nav, CMD_BACK, !tab.back.is_empty());
     toolbar::set_enabled(nav, CMD_FORWARD, !tab.forward.is_empty());
     toolbar::set_enabled(nav, CMD_UP, tab.source.as_ref().is_some_and(|s| s.parent().is_some()));
+    // While a load the tab can give up runs, Stop (Esc) stands where Refresh is.
+    let stop = stoppable(tab);
+    toolbar::set_visible(nav, CMD_REFRESH, !stop);
+    toolbar::set_visible(nav, CMD_STOP, stop);
     ui::update_status(app);
 }
 
@@ -1353,6 +1459,7 @@ pub(crate) fn group_header(label: &str, first: usize, next: usize) -> String {
 
 impl Listing {
     /// The header text of group `id`.
+    #[cfg(test)]
     pub(crate) fn header(&self, id: usize) -> Option<String> {
         let (label, first) = self.groups.get(id)?;
         Some(group_header(label, *first, self.groups.get(id + 1).map_or(self.items.len(), |g| g.1)))
@@ -1414,7 +1521,8 @@ pub(crate) unsafe fn apply_filters(l: &mut Listing) {
     }
     let mut keep = resolve_filters(&asked, &ranked, l.items.len()).into_iter();
     l.filters = asked;
-    let (shown, held) = std::mem::take(&mut l.items).into_iter().partition(|_| keep.next().unwrap_or(true));
+    let hide = &l.hide;
+    let (shown, held) = std::mem::take(&mut l.items).into_iter().partition(|it| keep.next().unwrap_or(true) && (hide.is_empty() || !hide.contains(&it.file_name().to_lowercase())));
     (l.items, l.held) = (shown, held);
     l.icons = icons_of(&l.items, &known);
     l.cells = vec![std::cell::OnceCell::new(); l.items.len()];
@@ -1438,9 +1546,21 @@ pub(crate) unsafe fn remember_folder(app: *mut App) {
     if is_home(l) || cur(app).loading.is_some() {
         return;
     }
-    let fv = session::FolderView { view: (*app).views.view.name().to_string(), sort: (l.sort_col, l.sort_desc), group: l.group, cols: l.layout.clone() };
+    // A compare shows its column and Details for a while: the folder keeps its own.
+    let compare = crate::own_cols::Own::Compare.index();
+    let view = if crate::compare_view::showing(app) { l.view.unwrap_or_else(|| views::View::parse(&(*app).session.view)) } else { (*app).views.view };
+    let cols = l.layout.iter().copied().filter(|c| c.0 != compare).collect();
+    let fv = session::FolderView { view: view.name().to_string(), sort: (l.sort_col, l.sort_desc), group: l.group, cols };
     (*app).session.remember(&l.folder.parsing_name, fv);
     session_changed(app);
+}
+
+/// A header change not yet read (TIMER_COLUMNS pending) is read now, while the list still shows the folder it was
+/// made in: before that folder's tab is left, closed or navigated.
+pub(crate) unsafe fn flush_columns(app: *mut App) {
+    if KillTimer(Some((*app).hwnd), crate::TIMER_COLUMNS).is_ok() {
+        remember_layout(app);
+    }
 }
 
 /// After the user resized or dragged a header: takes the header's widths and order into the listing and remembers them.
@@ -1534,17 +1654,93 @@ pub(crate) unsafe fn apply_layout(app: *mut App) {
     SendMessageW(list, LVM_SETCOLUMNORDERARRAY, Some(WPARAM(order.len())), Some(LPARAM(order.as_ptr() as isize)));
 }
 
+/// Uncustomized file-system Details columns (name, size, type, date) for a list `v` wide, all in 96-DPI pixels. Type,
+/// then date, then the name give up room before the list scrolls; `titles` is the least size, type and date need to
+/// show their headings, which a translation can make wider than the column's own share.
+fn detail_widths(v: i32, large: bool, titles: [i32; 3]) -> [i32; 4] {
+    let size = 80.max(titles[0]);
+    let kind = (v - 538).clamp(128, 186).max(titles[1]);
+    let date = (v - 362 - kind).clamp(144, 176).max(titles[2]);
+    let min_name = if large { v.min(208.max(v * 3 / 5)) } else { 208 };
+    [min_name.max(v - size - kind - date), size, kind, date]
+}
+
+unsafe fn defaults(list: HWND, l: &Listing) -> Option<[i32; 4]> {
+    if !l.layout.is_empty() || l.columns.len() != 4 || l.columns[0].index != 0 || !ui::is_fs_path(&l.folder.parsing_name) {
+        return None;
+    }
+    let mut rc = RECT::default();
+    let _ = GetClientRect(list, &mut rc);
+    // Room for the vertical scroll bar a long folder brings, so its arrival does not start a horizontal one.
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetSystemMetrics, GetWindowLongW, SM_CXVSCROLL, WS_VSCROLL};
+    if GetWindowLongW(list, GWL_STYLE) as u32 & WS_VSCROLL.0 == 0 {
+        rc.right -= GetSystemMetrics(SM_CXVSCROLL);
+    }
+    let dpi = GetDpiForWindow(list).max(96) as i32;
+    let dc = windows::Win32::Graphics::Gdi::GetDC(Some(list));
+    let font = SendMessageW(list, WM_GETFONT, None, None).0;
+    let old = windows::Win32::Graphics::Gdi::SelectObject(dc, windows::Win32::Graphics::Gdi::HGDIOBJ(font as *mut c_void));
+    // Where size (1), type (2) and date (3) are among the columns, and what their headings need.
+    let (mut at, mut titles) = ([0usize; 4], [0; 3]);
+    for (i, col) in l.columns.iter().enumerate().skip(1) {
+        let Some(key) = l.folder.column_key(col.index) else { break };
+        let id = match (key.fmtid.to_u128(), key.pid) {
+            (0xB725F130_47EF_101A_A5F1_02608C9EEBAC, 12) => 1,
+            (0x28636AA6_953D_11D2_B5D6_00C04FD918D0, 11) => 2,
+            (0xB725F130_47EF_101A_A5F1_02608C9EEBAC, 14) => 3,
+            _ => break,
+        };
+        at[id] = i;
+        let mut size = windows::Win32::Foundation::SIZE::default();
+        let _ = windows::Win32::Graphics::Gdi::GetTextExtentPoint32W(dc, &col.title.encode_utf16().collect::<Vec<_>>(), &mut size);
+        titles[id - 1] = size.cx * 96 / dpi + 52;
+    }
+    windows::Win32::Graphics::Gdi::SelectObject(dc, old);
+    windows::Win32::Graphics::Gdi::ReleaseDC(Some(list), dc);
+    if at[1..].contains(&0) {
+        return None;
+    }
+    let widths = detail_widths(rc.right.max(1) * 96 / dpi, theme::text_scale() > 100, titles);
+    let mut result = [0; 4];
+    for (id, w) in widths.into_iter().enumerate() {
+        result[at[id]] = w * dpi / 96;
+    }
+    Some(result)
+}
+
+pub(crate) unsafe fn resize_defaults(app: *mut App, list: HWND, tab: usize) {
+    let Some(Source::Shell(l)) = source_of(app, tab) else { return };
+    if let Some(widths) = defaults(list, l) {
+        for (i, width) in widths.into_iter().enumerate() {
+            if SendMessageW(list, LVM_GETCOLUMNWIDTH, Some(WPARAM(i)), None).0 != width as isize {
+                SendMessageW(list, LVM_SETCOLUMNWIDTH, Some(WPARAM(i)), Some(LPARAM(width as isize)));
+            }
+        }
+    }
+}
+
 pub(crate) unsafe fn set_columns(app: *mut App, columns: &[Column]) {
     let list = (*app).list;
     while SendMessageW(list, LVM_DELETECOLUMN, Some(WPARAM(0)), None).0 != 0 {}
     // Default widths are counted in characters, so they follow the text size.
     let dpi = theme::text_dpi(GetDpiForWindow((*app).hwnd)) as i32;
+    // A search's columns share the list's width so the end of each folder shows (saved widths still win later).
+    let search = matches!(source(app), Some(Source::Search(_))).then(|| {
+        let mut c = RECT::default();
+        let _ = GetClientRect(list, &mut c);
+        let display = GetDpiForWindow((*app).hwnd) as i32;
+        search_widths(c.right * 96 / display.max(1)).map(|w| w * display / 96)
+    });
+    let standard = listing(app).and_then(|l| defaults(list, l));
     for (i, c) in columns.iter().enumerate() {
         let mut title: Vec<u16> = c.title.encode_utf16().collect();
         title.push(0);
         let mut cx = c.width_chars.max(8) * 7 * dpi / 96;
         if i == 0 {
             cx = cx.max(280 * dpi / 96);
+        }
+        if let Some(w) = search.as_ref().or(standard.as_ref()).and_then(|w| w.get(i)) {
+            cx = *w;
         }
         let col = LVCOLUMNW {
             mask: LVCF_TEXT | LVCF_WIDTH | LVCF_FMT | LVCF_SUBITEM,
@@ -1557,6 +1753,19 @@ pub(crate) unsafe fn set_columns(app: *mut App, columns: &[Column]) {
         SendMessageW(list, LVM_INSERTCOLUMNW, Some(WPARAM(i)), Some(LPARAM(&col as *const _ as isize)));
     }
     list::set_sort_arrow(app);
+}
+
+/// A search's Name, Folder, Type and Size widths (96-DPI px) in a list `v` wide: from 640 Size 80, Type 112, Name
+/// 38 % (220 to 360) and Folder the rest; narrower, Name 55 % (at least 136) and Folder the rest (at least 112), Type
+/// and Size beyond.
+fn search_widths(v: i32) -> [i32; 4] {
+    if v >= 640 {
+        let name = (v * 38 / 100).clamp(220, 360);
+        [name, v - name - 80 - 112, 112, 80]
+    } else {
+        let name = 136.max((v * 55 + 50) / 100);
+        [name, 112.max(v - name), 112, 80]
+    }
 }
 
 /// Reloads the active tab; a search runs again. Nothing while a navigation is in flight: reloading the place being
@@ -1578,6 +1787,8 @@ pub(crate) unsafe fn refresh(app: *mut App) {
         }
     }
     let target = match source(app) {
+        Some(Source::Search(s)) if s.dups.is_some() => return crate::dups::start(app, (*app).active, false),
+        Some(Source::Usage(_)) => return crate::usage::start(app, false),
         Some(Source::Search(s)) => {
             let needle = s.needle.clone();
             source::start_search(app, (*app).active, &needle, false);
@@ -1586,9 +1797,13 @@ pub(crate) unsafe fn refresh(app: *mut App) {
         Some(s) => s.location(),
         None => return,
     };
-    // This reload covers the changes notified so far.
-    let _ = KillTimer(Some((*app).hwnd), crate::TIMER_CHANGE);
-    (*app).change_armed = false;
+    // This reload covers the changes notified so far, unless the other pane's folder still waits for its own.
+    let other = crate::dual::other_tab(app).filter(|&t| t != (*app).active);
+    let tabs = &(*app).tabs;
+    if !other.and_then(|t| tabs.get(t)).is_some_and(|t| t.dirty) {
+        let _ = KillTimer(Some((*app).hwnd), crate::TIMER_CHANGE);
+        (*app).change_armed = false;
+    }
     go(app, target, History::Refresh);
 }
 
@@ -1597,7 +1812,9 @@ pub(crate) unsafe fn mark_gone(app: *mut App, items: &[Pidl]) -> bool {
     for t in (*app).tabs.iter_mut() {
         t.dirty |= t.watch.as_ref().is_some_and(|w| items.iter().any(|p| w.is_on(p)));
     }
-    cur(app).dirty
+    let (mine, other) = (cur(app).dirty, crate::dual::other_tab(app));
+    let tabs = &(*app).tabs;
+    mine || other.and_then(|t| tabs.get(t)).is_some_and(|t| t.dirty)
 }
 
 /// WM_SHELL_CHANGE: marks the tabs whose folder the notified `items` are about as changed. Returns whether the
@@ -1611,7 +1828,8 @@ pub(crate) unsafe fn mark_changed(app: *mut App, items: &[Pidl]) -> bool {
     for t in (*app).tabs.iter_mut() {
         t.dirty |= marks(t);
     }
-    (&(*app).tabs).get((*app).active).is_some_and(marks)
+    let other = crate::dual::other_tab(app);
+    (&(*app).tabs).get((*app).active).is_some_and(marks) || other.and_then(|t| (&(*app).tabs).get(t)).is_some_and(marks)
 }
 
 pub(crate) unsafe fn go_back(app: *mut App) {
@@ -1630,19 +1848,39 @@ fn back_cancels_load(loading: Option<History>, has_source: bool) -> bool {
     loading == Some(History::Push) && has_source
 }
 
-/// Drops the active tab's load in flight and shows the place it was leaving again, as a failed load does.
+/// Whether Esc and Stop can give up `tab`'s load: one runs and a place was shown before it (a new tab's first load
+/// has none to go back to). The Stop button, the status line's "Esc to stop" and what a screen reader hears follow it.
+pub(crate) fn stoppable(tab: &Tab) -> bool {
+    tab.loading.is_some() && tab.source.is_some()
+}
+
+/// Esc or Stop: the active tab gives up the place it is loading and shows the one it was on, without a message.
+/// False when there is no load it can give up (`stoppable`).
+pub(crate) unsafe fn stop_loading(app: *mut App) -> bool {
+    let stop = stoppable(cur(app));
+    if stop {
+        cancel_load(app);
+    }
+    stop
+}
+
+/// Drops the active tab's load in flight and shows the place it was leaving again, as a failed load does. A Back or
+/// Forward given up puts its history entries back.
 unsafe fn cancel_load(app: *mut App) {
     (*app).generation += 1;
     let t = (*app).active;
     let tab = cur(app);
-    // The worker gives up, and a result that still arrives no longer matches the tab.
+    // The worker gives up (before it asks for a sign-in), and a result that still arrives no longer matches the tab.
     tab.pending = 0;
     tab.latest.store((*app).generation, Ordering::Relaxed);
-    tab.loading = None;
+    if let Some(Loading { history, step: Some(step), .. }) = tab.loading.take() {
+        let skipped = std::mem::take(&mut tab.skipped);
+        put_back(if history == History::Back { &mut tab.back } else { &mut tab.forward }, step, skipped);
+    }
     note_loading(app);
     let tab = cur(app);
     if let Some(s) = &tab.source {
-        tabs::set_title((*app).strip, t, &s.title());
+        tabs::set_title((*app).strip, t, &crate::connect::redact(&s.title()));
     }
     save_view_state(app);
     let tab = cur(app);
@@ -1657,14 +1895,23 @@ pub(crate) unsafe fn go_forward(app: *mut App) {
 /// Goes `steps` entries back or forward. A load that fails loses the popped entries, as a single step always did.
 pub(crate) unsafe fn jump(app: *mut App, back: bool, steps: usize) {
     let tab = cur(app);
-    let Some(((target, _), skipped)) = take_steps(if back { &mut tab.back } else { &mut tab.forward }, steps) else { return };
+    if steps == 0 || (if back { &tab.back } else { &tab.forward }).len() < steps {
+        return;
+    }
+    // A Back or Forward still loading: its entries are the new jump's to count from.
+    let earlier = tab.loading.as_mut().and_then(|l| Some((l.history == History::Back, l.step.take()?)));
+    let earlier = earlier.map(|(was_back, step)| (was_back, step, std::mem::take(&mut tab.skipped)));
+    let Some(((target, label), skipped)) = jump_from(&mut tab.back, &mut tab.forward, earlier, back, steps) else { return };
     tab.skipped = skipped;
     if let Target::Search(id, _) = &target
         && let Some(k) = tab.kept.iter().position(|k| k.listing.generation == *id) {
             let kept = tab.kept.remove(k);
             return restore_search(app, kept, back);
         }
-    go(app, target, if back { History::Back } else { History::Forward });
+    go(app, target.clone(), if back { History::Back } else { History::Forward });
+    if let Some(l) = &mut cur(app).loading {
+        l.step = Some((target, label));
+    }
 }
 
 /// Back or Forward onto kept search results: they come back as they were left, without searching again.
@@ -1686,7 +1933,7 @@ unsafe fn restore_search(app: *mut App, kept: Kept, back: bool) {
         land(if back { &mut tab.forward } else { &mut tab.back }, left, skipped);
     }
     let Kept { listing, top, selected } = kept;
-    let title = trf("tabs.search", &[("needle", &listing.needle)]);
+    let title = listing.title();
     tab.crumbs = listing.root_crumbs.clone();
     tab.crumbs.push(Crumb { name: title.clone(), parsing: String::new(), pidl: None });
     tab.name = listing.root_parsing.clone();
@@ -1705,6 +1952,27 @@ pub(crate) fn take_steps<T>(stack: &mut Vec<T>, steps: usize) -> Option<(T, Vec<
     s.reverse();
     let t = s.pop()?;
     Some((t, s))
+}
+
+/// Undoes `take_steps`: the destination and the entries skipped go back on `stack` as they were.
+fn put_back<T>(stack: &mut Vec<T>, destination: T, skipped: Vec<T>) {
+    stack.push(destination);
+    stack.extend(skipped.into_iter().rev());
+}
+
+/// The entries a jump of `steps` the way `back` takes (`take_steps`), made while the earlier jump `earlier` (its way,
+/// destination and skipped entries) still loads: those go back on their stack first, and a jump the same way counts
+/// from where the earlier one started. So Back, Back given up together puts the whole history back, and landing
+/// keeps every entry passed over.
+fn jump_from<T>(back_stack: &mut Vec<T>, forward: &mut Vec<T>, earlier: Option<(bool, T, Vec<T>)>, back: bool, steps: usize) -> Option<(T, Vec<T>)> {
+    let mut steps = steps;
+    if let Some((was_back, step, skipped)) = earlier {
+        if was_back == back {
+            steps += skipped.len() + 1;
+        }
+        put_back(if was_back { &mut *back_stack } else { &mut *forward }, step, skipped);
+    }
+    take_steps(if back { back_stack } else { forward }, steps)
 }
 
 /// The place left goes on the other stack, then the skipped ones, so they come back in order.
@@ -1779,6 +2047,7 @@ pub(crate) unsafe fn new_tab(app: *mut App, target: Target, activate: bool, sele
         home_filter: home::Filter::Recent,
         kept: Vec::new(),
         deleted: None,
+        forget_view: false,
     });
     let t = (*app).tabs.len() - 1;
     tabs::add((*app).strip, &title);
@@ -1803,6 +2072,17 @@ pub(crate) unsafe fn switch_tab(app: *mut App, t: usize) {
     if t >= (*app).tabs.len() || t == old {
         return;
     }
+    // The other pane's tab: the focus moves to that pane.
+    if let Some(d) = crate::dual::on(app).filter(|d| d.other == t) {
+        let side = d.focused.other();
+        if crate::dual::focus(app, side) {
+            let _ = SetFocus(Some(source::browser_hwnd(app).unwrap_or_else(|| ui::view_hwnd(app))));
+        }
+        return;
+    }
+    crate::compare_view::clear(app);
+    crate::suggest_list::close(app);
+    flush_columns(app);
     save_view_state(app);
     // A zip Send to makes in the tab left is not renamed in the one shown.
     if (*app).new_zip.is_some() {
@@ -1813,7 +2093,7 @@ pub(crate) unsafe fn switch_tab(app: *mut App, t: usize) {
 
 /// Keeps the active tab's scroll position and selection in the tab, unless the skeleton already replaced them.
 pub(crate) unsafe fn save_view_state(app: *mut App) {
-    if (*app).skeleton {
+    if (*app).view.skeleton {
         return;
     }
     let list = (*app).list;
@@ -1887,19 +2167,32 @@ unsafe fn set_address(app: *mut App, text: &str) {
 /// in the status bar; the skeleton once the load has taken longer than SKELETON_DELAY.
 unsafe fn present_loading(app: *mut App) {
     let hwnd = (*app).hwnd;
+    let lent = crate::dual::lent(app);
     let tab = cur(app);
     let Some(l) = &tab.loading else { return };
-    set_text(hwnd, &window_title((*app).profile.full_path_title, &l.name, &l.parsing));
-    set_address(app, &crate::connect::redact(&l.parsing));
-    sidebar::select((*app).sidebar, &l.parsing);
     let waited = l.since.elapsed();
-    ui::set_crumbs(app);
+    if !lent {
+        set_text(hwnd, &window_title((*app).profile.full_path_title, &l.name, &l.parsing));
+        set_address(app, &crate::connect::redact(&l.parsing));
+        sidebar::select((*app).sidebar, &l.parsing);
+        ui::set_crumbs(app);
+    }
     if waited >= SKELETON_DELAY {
         begin_skeleton(app);
-    } else {
-        SetTimer(Some(hwnd), TIMER_SKELETON, (SKELETON_DELAY - waited).as_millis() as u32 + 1, None);
     }
-    ui::update_status(app);
+    // Next the skeleton, then the slow line.
+    if let Some(next) = [SKELETON_DELAY, SLOW_DELAY].into_iter().find(|&d| waited < d) {
+        SetTimer(Some(hwnd), TIMER_SKELETON, (next - waited).as_millis() as u32 + 1, None);
+    }
+    if lent {
+        return;
+    }
+    // The nav bar's Stop in Refresh's place, and the status line.
+    update_chrome(app);
+    // Once per load, a screen reader reads the slow line wherever the focus is.
+    if cur(app).loading.as_mut().is_some_and(Loading::tell_now) {
+        rexplorer_core::access::say((*app).status, Some(0));
+    }
 }
 
 /// TIMER_SKELETON: a load (or a search with nothing found yet) is still running in the active tab.
@@ -1914,11 +2207,11 @@ pub(crate) unsafe fn on_skeleton_timer(app: *mut App) {
 
 /// Empties the list (the old items stay in the tab) and lets it draw placeholder rows that pulse.
 unsafe fn begin_skeleton(app: *mut App) {
-    if (*app).skeleton {
+    if (*app).view.skeleton {
         return;
     }
     save_view_state(app);
-    (*app).skeleton = true;
+    (*app).view.skeleton = true;
     show_home(app, false);
     let list = (*app).list;
     list::set_groups(app, false);
@@ -1931,7 +2224,7 @@ unsafe fn begin_skeleton(app: *mut App) {
 
 /// TIMER_PULSE: the skeleton alternates between two shades.
 pub(crate) unsafe fn on_pulse_timer(app: *mut App) {
-    if (*app).skeleton {
+    if (*app).view.skeleton {
         (*app).pulse = !(*app).pulse;
         let _ = InvalidateRect(Some((*app).list), None, false);
         SetTimer(Some((*app).hwnd), TIMER_PULSE, PULSE_MS, None);
@@ -1939,7 +2232,7 @@ pub(crate) unsafe fn on_pulse_timer(app: *mut App) {
 }
 
 pub(crate) unsafe fn stop_skeleton(app: *mut App) {
-    if std::mem::take(&mut (*app).skeleton) {
+    if std::mem::take(&mut (*app).view.skeleton) {
         let _ = KillTimer(Some((*app).hwnd), TIMER_PULSE);
         let _ = InvalidateRect(Some((*app).list), None, true);
     }
@@ -1954,7 +2247,9 @@ unsafe fn show_tab(app: *mut App, t: usize, refresh_after: bool) {
     // A watched folder reloads only if it changed while away. Virtual folders (Home) get no matching notifications,
     // shares may send none (WSL, WebDAV), and a tab whose load landed while away watches none or the folder it left:
     // those catch up on every show.
-    let catch_up = matches!(&tab.source, Some(Source::Shell(l)) if tab.dirty || !tab.watch.as_ref().is_some_and(|w| w.is_on(&l.folder.pidl)) || !ui::is_fs_path(&l.folder.parsing_name) || ui::is_remote(&l.folder.parsing_name));
+    let catch_up = matches!(&tab.source, Some(Source::Shell(l)) if tab.dirty || !tab.watch.as_ref().is_some_and(|w| w.is_on(&l.folder.pidl)) || !ui::is_fs_path(&l.folder.parsing_name) || ui::is_remote(&l.folder.parsing_name))
+        // An SFTP folder an upload, rename or delete changed while away (`sftp_view::mark_changed`).
+        || matches!(&tab.source, Some(Source::Sftp(_)) if tab.dirty);
     show(app, Show::Restore { top, selected, columns: true });
     // A folder tab left with nothing selected comes back with a focused row, as a fresh listing does: a screen reader
     // reads that row, and with none only the list's name.
@@ -1983,6 +2278,11 @@ pub(crate) fn take_returned() -> Vec<String> {
 /// A tab dropped outside the window: onto another rexplorer window it moves there as a new tab, else it opens in a
 /// window of its own. Only a place a command line can carry moves out (no FTP password, not empty); the last tab stays.
 pub(crate) unsafe fn tear_tab(app: *mut App, t: usize) {
+    // A tab a pane shows leaves dual mode first.
+    if crate::dual::other_tab(app).is_some_and(|o| o == t || t == (*app).active) && !crate::dual::set_on(app, false) {
+        let _ = MessageBeep(MB_OK);
+        return;
+    }
     let tabs = &(*app).tabs;
     let name = tabs.get(t).map(|t| t.name.clone()).unwrap_or_default();
     if tabs.len() < 2 || instance::new_window_args(&name).len() != 2 {
@@ -2015,6 +2315,8 @@ pub(crate) unsafe fn tear_tab(app: *mut App, t: usize) {
 }
 
 pub(crate) unsafe fn close_tab(app: *mut App, t: usize) {
+    crate::suggest_list::close(app);
+    flush_columns(app);
     let n = (*app).tabs.len();
     if t >= n {
         return;
@@ -2023,10 +2325,44 @@ pub(crate) unsafe fn close_tab(app: *mut App, t: usize) {
         let _ = DestroyWindow((*app).hwnd);
         return;
     }
+    // Dual pane: a pane whose tab closes takes the next tab the other pane does not show; with none left, one pane.
+    let other = crate::dual::other_tab(app);
+    if other.is_some_and(|o| n == 2 && (t == o || t == (*app).active)) && !crate::dual::set_on(app, false) {
+        let _ = MessageBeep(MB_OK);
+        return;
+    }
+    let other = crate::dual::other_tab(app);
+    if other == Some(t) && crate::dual::lent(app) {
+        return;
+    }
     let active = (*app).active;
     let removed = (*app).tabs.remove(t);
+    // Its load gives up, and asks for no sign-in over the tabs left.
+    (*app).generation += 1;
+    removed.latest.store((*app).generation, Ordering::Relaxed);
     tabs::remove((*app).strip, t);
-    if t < active {
+    let skip = |i: usize, not: usize| if i == not { (i + 1) % (n - 1) } else { i };
+    if let Some(o) = other {
+        let a = if t < active { active - 1 } else { active };
+        if t == o {
+            (*app).active = a;
+            tabs::set_active((*app).strip, a);
+            if let Some(d) = crate::dual::on(app) {
+                d.other = skip(t.min(n - 2), a);
+            }
+            crate::dual::show_other(app);
+        } else if let Some(d) = crate::dual::on(app) {
+            d.other = if t < o { o - 1 } else { o };
+            let o = d.other;
+            if t < active {
+                (*app).active = active - 1;
+                tabs::set_active((*app).strip, active - 1);
+            } else if t == active {
+                show_tab(app, skip(t.min(n - 2), o), true);
+            }
+        }
+        crate::dual::mark_partner(app);
+    } else if t < active {
         (*app).active = active - 1;
         tabs::set_active((*app).strip, active - 1);
     } else if t == active {
@@ -2060,6 +2396,10 @@ pub(crate) unsafe fn tab_moved(app: *mut App, from: usize, to: usize) {
     let t = (*app).tabs.remove(from);
     (*app).tabs.insert(to, t);
     (*app).active = tabs::moved((*app).active, from, to);
+    if let Some(d) = crate::dual::on(app) {
+        d.other = tabs::moved(d.other, from, to);
+    }
+    crate::dual::mark_partner(app);
     session_changed(app);
 }
 
@@ -2114,8 +2454,13 @@ pub(crate) unsafe fn tab_menu(app: *mut App, i: usize, at: Option<POINT>) {
 
 pub(crate) unsafe fn cycle_tab(app: *mut App, delta: isize) {
     let n = (*app).tabs.len() as isize;
-    if n > 1 {
-        switch_tab(app, ((*app).active as isize + delta).rem_euclid(n) as usize);
+    let mut next = ((*app).active as isize + delta).rem_euclid(n);
+    // The other pane's tab is not one to cycle to.
+    if crate::dual::other_tab(app) == Some(next as usize) {
+        next = (next + delta).rem_euclid(n);
+    }
+    if n > 1 && next as usize != (*app).active {
+        switch_tab(app, next as usize);
     }
 }
 
@@ -2215,13 +2560,21 @@ pub(crate) unsafe fn save_session(app: *mut App) {
         let _ = windows::Win32::System::Recovery::RegisterApplicationRestart(&HSTRING::from(line.as_str()), crate::instance::RESTART_FLAGS);
     }
     if (*app).secondary {
+        // A separate window keeps no tabs, but what its folders remember is the profile's.
+        session::save_folders(&mut (*app).session);
         return;
     }
     let a = &mut *app;
     let named: Vec<(usize, &Tab)> = a.tabs.iter().enumerate().filter(|(_, t)| !t.name.is_empty()).collect();
     a.session.active = named.iter().position(|(i, _)| *i == a.active).unwrap_or(0);
+    // Dual pane: the other pane's tab, remapped like the active one (none when it has no name to save).
+    if let Some(d) = a.dual.as_deref() {
+        a.session.split = d.on.then(|| named.iter().position(|(i, _)| *i == d.other)).flatten();
+        a.session.split_focus_second = d.focused == crate::dual::Side::Second;
+        a.session.split_ratio = d.ratio;
+    }
     a.session.tabs = named.iter().map(|(_, t)| t.name.clone()).collect();
-    session::save(&a.session);
+    session::save(&mut a.session);
 }
 
 #[cfg(test)]
@@ -2331,6 +2684,52 @@ mod tests {
         assert_eq!(take_steps(&mut b, 0), None);
         assert_eq!(take_steps(&mut b, 9), None);
         assert_eq!(b, ["A"]);
+    }
+
+    #[test]
+    fn a_back_given_up_puts_its_history_back() {
+        let mut b = vec!["A", "B", "C", "D"];
+        let (dest, skipped) = take_steps(&mut b, 3).unwrap();
+        assert_eq!(b, ["A"]);
+        put_back(&mut b, dest, skipped);
+        assert_eq!(b, ["A", "B", "C", "D"]);
+    }
+
+    #[test]
+    fn jumps_given_up_together_put_the_whole_history_back() {
+        // root, docs, out: Back, Back, then Stop.
+        let (mut back, mut forward) = (vec!["root", "docs"], Vec::<&str>::new());
+        let (dest, skipped) = jump_from(&mut back, &mut forward, None, true, 1).unwrap();
+        assert_eq!((dest, &skipped[..], &back[..]), ("docs", &[][..], &["root"][..]));
+        let (dest, skipped) = jump_from(&mut back, &mut forward, Some((true, dest, skipped)), true, 1).unwrap();
+        assert_eq!((dest, &skipped[..]), ("root", &["docs"][..]), "two steps from where the first started");
+        let mut stopped = back.clone();
+        put_back(&mut stopped, dest, skipped.clone());
+        assert_eq!(stopped, ["root", "docs"], "Stop: the next Back is docs again");
+        land(&mut forward, "out", skipped);
+        assert_eq!(forward, ["out", "docs"], "landed on root: Forward goes to docs, then out");
+        // Back then Forward: the Back's entry goes back before the Forward is taken.
+        let (mut back, mut forward) = (vec!["a", "b"], vec!["x"]);
+        let first = jump_from(&mut back, &mut forward, None, true, 1).unwrap();
+        let (dest, skipped) = jump_from(&mut back, &mut forward, Some((true, first.0, first.1)), false, 1).unwrap();
+        assert_eq!((dest, skipped.len(), &back[..], forward.len()), ("x", 0, &["a", "b"][..], 0));
+    }
+
+    #[test]
+    fn a_question_is_not_asked_for_a_load_given_up() {
+        // Superseded before the second question: no listing, so no question, and the first answer stands.
+        let target = Target::Name(std::env::temp_dir().to_string_lossy().into_owned());
+        assert!(ask_again(target.clone(), 0, || false), "a folder that lists, asked again");
+        assert!(!ask_again(target, 0, || true), "given up: not listed, not asked");
+    }
+
+    #[test]
+    fn a_load_turns_slow_after_a_second_and_is_told_once() {
+        let mut l = Loading { name: "x".into(), parsing: r"\\h\x".into(), since: Instant::now(), history: History::Push, said: false, step: None };
+        assert!(!l.slow() && !l.tell_now(), "a quick load says nothing");
+        l.since = Instant::now().checked_sub(SLOW_DELAY).unwrap();
+        assert!(l.slow() && l.tell_now());
+        assert!(!l.tell_now(), "once per load");
     }
 
     #[test]
@@ -2747,6 +3146,27 @@ mod tests {
     fn chosen_columns_keep_name_first() {
         assert_eq!(chosen_columns(&[0, 1, 2, 3, 4, 10], &[(3, 0), (0, 0), (2, 0), (99, 0), (3, 0)]), [0, 3, 2]);
         assert_eq!(chosen_columns(&[0, 1], &[]), [0]);
+    }
+
+    #[test]
+    fn default_columns_shrink_in_priority_order() {
+        assert_eq!(detail_widths(724, false, [0; 3]), [282, 80, 186, 176]);
+        assert_eq!(detail_widths(650, false, [0; 3]), [282, 80, 128, 160]);
+        assert_eq!(detail_widths(560, false, [0; 3]), [208, 80, 128, 144]);
+        assert_eq!(detail_widths(200, true, [0; 3])[0], 200);
+        assert_eq!(detail_widths(800, true, [0; 3])[0], 480);
+        // A long translated heading takes its room from the name, so the four still fill the list exactly.
+        let w = detail_widths(724, false, [0, 0, 200]);
+        assert_eq!((w, w.iter().sum::<i32>()), ([258, 80, 186, 200], 724));
+    }
+
+    #[test]
+    fn search_columns_share_the_width() {
+        assert_eq!(search_widths(1000), [360, 448, 112, 80]);
+        assert_eq!(search_widths(700), [266, 242, 112, 80]);
+        assert_eq!(search_widths(640), [243, 205, 112, 80]);
+        assert_eq!(search_widths(400), [220, 180, 112, 80]);
+        assert_eq!(search_widths(200), [136, 112, 112, 80]);
     }
 
     #[test]

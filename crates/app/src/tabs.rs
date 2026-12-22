@@ -6,7 +6,7 @@ use std::mem::size_of;
 use std::sync::Once;
 
 use rexplorer_core::access;
-use rexplorer_core::i18n::tr;
+use rexplorer_core::i18n::{tr, trf};
 use rexplorer_core::settings::Theme;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
@@ -54,8 +54,9 @@ fn scale(px: i32, dpi: u32) -> i32 {
     (px as i64 * dpi as i64 / 96) as i32
 }
 
+/// The strip's height at display `dpi`: 36 px, or the measured line plus 16.
 pub fn height(dpi: u32) -> i32 {
-    scale(36, dpi)
+    crate::theme::band(36, 16, dpi)
 }
 
 #[derive(Debug, PartialEq)]
@@ -63,24 +64,50 @@ pub enum Hit {
     Tab(usize),
     Close(usize),
     New,
+    /// The button listing every tab, shown while not all of them fit.
+    All,
     None,
 }
 
+/// Where the tabs and the strip's buttons go. Only `shown` tabs from `first` are on the strip (the active one
+/// always among them); the others are listed by the All button.
 pub struct TabLayout {
     count: usize,
+    first: usize,
+    shown: usize,
     tab_w: i32,
+    /// Pixels left over from equal widths: the first `extra` shown tabs are one wider.
+    extra: i32,
     h: i32,
     close: i32,
     pad: i32,
     new_w: i32,
+    all: bool,
 }
 
-pub fn layout(count: usize, width: i32, dpi: u32) -> TabLayout {
+/// The strip's layout at display `dpi` and `pct` percent text size: the + button (36) after the tabs, tab widths
+/// equal from 80 up to 180 (220 at large text), and when `count` tabs do not fit at 80 the All button (36) before +
+/// and as many whole tabs as fit, `first` moved the least that shows `active`.
+pub fn layout_at(count: usize, width: i32, dpi: u32, pct: u32, active: usize, first: usize) -> TabLayout {
     let new_w = scale(36, dpi);
-    let (max_w, min_w) = (scale(180, dpi), scale(80, dpi));
-    // Beyond min width the strip just clips.
-    let tab_w = if count == 0 { max_w } else { ((width - new_w) / count as i32).clamp(min_w, max_w) };
-    TabLayout { count, tab_w, h: height(dpi), close: scale(20, dpi), pad: scale(6, dpi), new_w }
+    let grow = 32 * (pct as i32 - 100) / 100;
+    let (max_w, min_w) = (scale((180 + grow).clamp(180, 220), dpi), scale(80, dpi));
+    let all = count > 0 && width - new_w < count as i32 * min_w;
+    let room = (width - new_w - if all { new_w } else { 0 }).max(0);
+    let shown = if all { ((room / min_w) as usize).clamp(1, count) } else { count };
+    let (tab_w, extra) = match shown {
+        0 => (max_w, 0),
+        n if room / n as i32 >= max_w => (max_w, 0),
+        n => ((room / n as i32).max(1), room % n as i32),
+    };
+    let active = active.min(count.saturating_sub(1));
+    let first = first.min(count.saturating_sub(shown)).clamp(active.saturating_sub(shown.saturating_sub(1)), active);
+    TabLayout { count, first, shown, tab_w, extra, h: height(dpi), close: scale(24, dpi), pad: scale(6, dpi), new_w, all }
+}
+
+#[cfg(test)]
+pub fn layout(count: usize, width: i32, dpi: u32) -> TabLayout {
+    layout_at(count, width, dpi, 100, 0, 0)
 }
 
 /// Where index `active` ends up after the tab at `from` moves to `to`.
@@ -102,24 +129,61 @@ fn torn_out(win: RECT, x: i32, y: i32) -> bool {
 }
 
 impl TabLayout {
-    /// The slot under client x, clamped to the tabs.
+    /// Whether tab `i` is on the strip.
+    pub fn is_shown(&self, i: usize) -> bool {
+        i >= self.first && i < self.first + self.shown
+    }
+
+    /// The first tab on the strip.
+    pub fn first(&self) -> usize {
+        self.first
+    }
+
+    /// Left edge of the k-th shown tab.
+    fn left(&self, k: i32) -> i32 {
+        k * self.tab_w + k.min(self.extra)
+    }
+
+    /// The tab under client x, clamped to the shown tabs (a drag's target).
     pub fn slot(&self, x: i32) -> usize {
-        if self.count == 0 || self.tab_w == 0 { 0 } else { (x.max(0) / self.tab_w).min(self.count as i32 - 1) as usize }
+        if self.shown == 0 {
+            return 0;
+        }
+        let k = (0..self.shown as i32).rev().find(|&k| x >= self.left(k)).unwrap_or(0);
+        self.first + k as usize
     }
 
+    /// Tab `i`'s rectangle; empty for a tab not on the strip.
     pub fn rect(&self, i: usize) -> RECT {
-        let left = i as i32 * self.tab_w;
-        RECT { left, top: 0, right: left + self.tab_w, bottom: self.h }
+        if !self.is_shown(i) {
+            return RECT::default();
+        }
+        let k = (i - self.first) as i32;
+        let left = self.left(k);
+        RECT { left, top: 0, right: left + self.tab_w + i32::from(k < self.extra), bottom: self.h }
     }
 
+    /// The close button: a square 6 px from the tab's trailing edge.
     pub fn close_rect(&self, i: usize) -> RECT {
         let r = self.rect(i);
+        if r.right == r.left {
+            return r;
+        }
         let top = (self.h - self.close) / 2;
         RECT { left: r.right - self.pad - self.close, top, right: r.right - self.pad, bottom: top + self.close }
     }
 
+    /// The All button, while some tabs do not fit; empty otherwise.
+    pub fn all_rect(&self) -> RECT {
+        if !self.all {
+            return RECT::default();
+        }
+        let left = self.left(self.shown as i32);
+        RECT { left, top: 0, right: left + self.new_w, bottom: self.h }
+    }
+
     pub fn new_rect(&self) -> RECT {
-        let left = self.count as i32 * self.tab_w;
+        let left = self.left(self.shown as i32) + if self.all { self.new_w } else { 0 };
         RECT { left, top: 0, right: left + self.new_w, bottom: self.h }
     }
 
@@ -128,17 +192,14 @@ impl TabLayout {
         if inside(self.new_rect()) {
             return Hit::New;
         }
-        if y < 0 || y >= self.h || x < 0 || self.tab_w == 0 {
+        if inside(self.all_rect()) {
+            return Hit::All;
+        }
+        if y < 0 || y >= self.h || x < 0 || self.shown == 0 || x >= self.left(self.shown as i32) {
             return Hit::None;
         }
-        let i = (x / self.tab_w) as usize;
-        if i >= self.count {
-            Hit::None
-        } else if inside(self.close_rect(i)) {
-            Hit::Close(i)
-        } else {
-            Hit::Tab(i)
-        }
+        let i = self.slot(x);
+        if inside(self.close_rect(i)) { Hit::Close(i) } else { Hit::Tab(i) }
     }
 }
 
@@ -147,6 +208,8 @@ impl TabLayout {
 struct State {
     titles: Vec<String>,
     active: usize,
+    /// Dual pane: the tab the other pane shows (`set_partner`).
+    partner: Option<usize>,
     hover: Hit,
     tracking: bool,
     /// The tab a drag rests on, while HOVER_TIMER runs.
@@ -157,6 +220,10 @@ struct State {
     focused: bool,
     theme: Theme,
     font: HFONT,
+    /// `font` at 600 weight, for the active title; made from it on WM_SETFONT.
+    bold: HFONT,
+    /// The first tab on the strip while not all fit (`TabLayout::first`).
+    first: usize,
     acc: Option<access::Server>,
 }
 
@@ -179,6 +246,7 @@ pub fn create(parent: HWND, id: usize) -> Result<HWND> {
         let state = Box::into_raw(Box::new(State {
             titles: Vec::new(),
             active: 0,
+            partner: None,
             hover: Hit::None,
             tracking: false,
             drag_hover: None,
@@ -187,6 +255,8 @@ pub fn create(parent: HWND, id: usize) -> Result<HWND> {
             focused: false,
             theme: Theme::light(),
             font: HFONT::default(),
+            bold: HFONT::default(),
+            first: 0,
             acc: None,
         }));
         CreateWindowExW(
@@ -304,12 +374,66 @@ pub fn set_active(hwnd: HWND, index: usize) {
     }
 }
 
+/// Dual pane: marks tab `index` as the one the other pane shows (None: no such tab). It is outlined, and its accessible
+/// name says so, so the mark never rests on colour alone.
+pub fn set_partner(hwnd: HWND, index: Option<usize>) {
+    let mut done = false;
+    with(hwnd, |s| {
+        if s.partner != index {
+            s.partner = index;
+            done = true;
+        }
+    });
+    if done {
+        access::event(EVENT_OBJECT_NAMECHANGE, hwnd, index);
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
 pub fn active(hwnd: HWND) -> usize {
     unsafe { state(hwnd).as_ref().map_or(0, |s| s.active) }
 }
 
 pub fn count(hwnd: HWND) -> usize {
     unsafe { state(hwnd).as_ref().map_or(0, |s| s.titles.len()) }
+}
+
+/// The strip's layout now: every paint, hit test, menu position and accessible rectangle comes from here. Keeps the
+/// first shown tab where the active one stays in view.
+unsafe fn current(hwnd: HWND) -> TabLayout {
+    let s = state(hwnd);
+    let Some(st) = s.as_ref() else { return layout_at(0, 0, GetDpiForWindow(hwnd), 100, 0, 0) };
+    let lay = lay_of(hwnd, st);
+    (*s).first = lay.first();
+    lay
+}
+
+/// `current` without keeping the first shown tab (for readers holding the state).
+unsafe fn lay_of(hwnd: HWND, s: &State) -> TabLayout {
+    let mut rc = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rc);
+    layout_at(s.titles.len(), rc.right, GetDpiForWindow(hwnd), theme::text_scale(), s.active, s.first)
+}
+
+/// The All button's menu: every title in order, the active one checked; picking one selects it.
+unsafe fn all_tabs_menu(hwnd: HWND) {
+    let Ok(menu) = CreatePopupMenu() else { return };
+    let (titles, active) = state(hwnd).as_ref().map_or((Vec::new(), 0), |s| (s.titles.clone(), s.active));
+    for (i, t) in titles.iter().enumerate() {
+        let h = windows::core::HSTRING::from(t.replace('&', "&&"));
+        let _ = AppendMenuW(menu, MF_STRING | if i == active { MF_CHECKED } else { MF_UNCHECKED }, i + 1, PCWSTR(h.as_ptr()));
+    }
+    let mut r = current(hwnd).all_rect();
+    let _ = MapWindowPoints(Some(hwnd), None, std::slice::from_raw_parts_mut(&mut r as *mut RECT as *mut POINT, 2));
+    let pick = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | crate::rtl::menu(), crate::rtl::menu_x(&r), r.bottom, Some(0), hwnd, None);
+    let _ = DestroyMenu(menu);
+    if pick.0 > 0 && (pick.0 as usize) <= titles.len() {
+        let i = pick.0 as usize - 1;
+        set_active(hwnd, i);
+        notify(hwnd, TN_SELECT, i, 0);
+    }
 }
 
 unsafe fn notify(hwnd: HWND, code: u32, index: usize, to: usize) {
@@ -322,32 +446,31 @@ unsafe fn notify(hwnd: HWND, code: u32, index: usize, to: usize) {
 
 /// Reads only. The active tab is the keyboard-focused element.
 unsafe fn acc_tree(hwnd: HWND, s: &State, t: &mut access::Tree) {
-    let mut rc = RECT::default();
-    let _ = GetClientRect(hwnd, &mut rc);
-    let lay = layout(s.titles.len(), rc.right, theme::text_dpi(GetDpiForWindow(hwnd)));
+    let lay = lay_of(hwnd, s);
     t.name = tr("tabs.name").into();
     t.role = ROLE_SYSTEM_PAGETABLIST;
     t.focusable = true;
     t.focus = (!s.titles.is_empty()).then_some(s.active);
     for (i, title) in s.titles.iter().enumerate() {
         t.items.push(access::Item {
-            name: title.clone(),
+            name: if s.partner == Some(i) { trf("tabs.in_other_pane", &[("title", title)]) } else { title.clone() },
             role: ROLE_SYSTEM_PAGETAB,
-            state: STATE_SYSTEM_SELECTABLE | if i == s.active { STATE_SYSTEM_SELECTED } else { 0 },
+            state: STATE_SYSTEM_SELECTABLE | if i == s.active { STATE_SYSTEM_SELECTED } else { 0 } | if lay.is_shown(i) { 0 } else { 0x0001_0000 /* STATE_SYSTEM_OFFSCREEN */ },
             rect: lay.rect(i),
             action: tr("tb.action_switch"),
             ..Default::default()
         });
     }
     t.items.push(access::Item { name: tr("tabs.new_tab").into(), role: ROLE_SYSTEM_PUSHBUTTON, rect: lay.new_rect(), action: tr("tb.action_press"), ..Default::default() });
+    if lay.all_rect().right > lay.all_rect().left {
+        t.items.push(access::Item { name: tr("tabs.all").into(), role: ROLE_SYSTEM_PUSHBUTTON, rect: lay.all_rect(), action: tr("tb.action_press"), ..Default::default() });
+    }
 }
 
 /// Screen point under tab `index` (its left, bottom edge) for a keyboard-opened menu.
 pub fn menu_point(hwnd: HWND, index: usize) -> POINT {
     unsafe {
-        let mut rc = RECT::default();
-        let _ = GetClientRect(hwnd, &mut rc);
-        let r = layout(count(hwnd), rc.right, theme::text_dpi(GetDpiForWindow(hwnd))).rect(index);
+        let r = current(hwnd).rect(index);
         let mut p = POINT { x: r.left, y: r.bottom };
         let _ = ClientToScreen(hwnd, &mut p);
         p
@@ -356,12 +479,10 @@ pub fn menu_point(hwnd: HWND, index: usize) -> POINT {
 
 unsafe fn hit_at(hwnd: HWND, lparam: LPARAM) -> Hit {
     let (x, y) = (lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32);
-    let s = state(hwnd);
-    let mut rc = RECT::default();
-    if s.is_null() || GetClientRect(hwnd, &mut rc).is_err() {
+    if state(hwnd).is_null() {
         return Hit::None;
     }
-    layout((*s).titles.len(), rc.right, theme::text_dpi(GetDpiForWindow(hwnd))).hit(x, y)
+    current(hwnd).hit(x, y)
 }
 
 /// The tab a drag-hover timer switches to: the one it was armed for, still under the cursor with a button
@@ -373,13 +494,11 @@ fn hover_switch(armed: Option<usize>, under: Option<usize>, active: usize, down:
 /// Tab (or its close button) under screen point (x, y).
 pub fn tab_at_screen(hwnd: HWND, x: i32, y: i32) -> Option<usize> {
     unsafe {
-        let s = state(hwnd);
-        let mut rc = RECT::default();
         let mut p = POINT { x, y };
-        if s.is_null() || GetClientRect(hwnd, &mut rc).is_err() || !ScreenToClient(hwnd, &mut p).as_bool() {
+        if state(hwnd).is_null() || !ScreenToClient(hwnd, &mut p).as_bool() {
             return None;
         }
-        match layout((*s).titles.len(), rc.right, theme::text_dpi(GetDpiForWindow(hwnd))).hit(p.x, p.y) {
+        match current(hwnd).hit(p.x, p.y) {
             Hit::Tab(i) | Hit::Close(i) => Some(i),
             _ => None,
         }
@@ -412,6 +531,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let s = state(hwnd);
             if !s.is_null() {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                if !(*s).bold.is_invalid() {
+                    let _ = DeleteObject((*s).bold.into());
+                }
                 drop(Box::from_raw(s));
             }
         }
@@ -437,10 +559,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 notify(hwnd, TN_SELECT, wparam.0, 0);
             } else if wparam.0 == n {
                 notify(hwnd, TN_NEW, 0, 0);
+            } else if wparam.0 == n + 1 {
+                all_tabs_menu(hwnd);
             }
             return LRESULT(0);
         }
-        WM_SETFONT => with(hwnd, |s| s.font = HFONT(wparam.0 as *mut c_void)),
+        WM_SETFONT => with(hwnd, |s| {
+            s.font = HFONT(wparam.0 as *mut c_void);
+            if !s.bold.is_invalid() {
+                let _ = DeleteObject(s.bold.into());
+            }
+            let mut lf = LOGFONTW::default();
+            let got = GetObjectW(s.font.into(), size_of::<LOGFONTW>() as i32, Some(&mut lf as *mut _ as *mut c_void)) > 0;
+            lf.lfWeight = 600;
+            s.bold = if got { CreateFontIndirectW(&lf) } else { HFONT::default() };
+        }),
         WM_PAINT => {
             paint(hwnd);
             return LRESULT(0);
@@ -463,10 +596,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     if !(*s).dragging {
                         (*s).dragging = (x - px).abs() > GetSystemMetrics(SM_CXDRAG) || (y - py).abs() > GetSystemMetrics(SM_CYDRAG);
                     }
-                    let mut rc = RECT::default();
-                    if (*s).dragging && GetClientRect(hwnd, &mut rc).is_ok() {
+                    if (*s).dragging {
                         let len = (*s).titles.len();
-                        let to = layout(len, rc.right, theme::text_dpi(GetDpiForWindow(hwnd))).slot(x);
+                        let to = current(hwnd).slot(x);
                         if from < len && to != from {
                             move_tab(hwnd, from, to);
                             (*s).press = Some((to, px, py));
@@ -494,6 +626,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             Hit::Close(i) => notify(hwnd, TN_CLOSE, i, 0),
             Hit::New => notify(hwnd, TN_NEW, 0, 0),
+            Hit::All => all_tabs_menu(hwnd),
             Hit::None => {}
         },
         WM_LBUTTONUP => {
@@ -614,15 +747,14 @@ unsafe fn paint(hwnd: HWND) {
     let s = state(hwnd);
     let mut rc = RECT::default();
     if !s.is_null() && GetClientRect(hwnd, &mut rc).is_ok() {
-        let s = &*s;
+        let lay = current(hwnd);
         let dpi = GetDpiForWindow(hwnd);
         let (cw, ch) = (rc.right.max(1), rc.bottom.max(1));
         let dc = CreateCompatibleDC(Some(wdc));
         let bmp = CreateCompatibleBitmap(wdc, cw, ch);
         let old_bmp = SelectObject(dc, bmp.into());
         crate::rtl::match_dc(dc, wdc);
-        // The tabs hold titles: their size follows the text size, the glyphs only the DPI.
-        draw(dc, s, &layout(s.titles.len(), cw, theme::text_dpi(dpi)), dpi, cw, ch);
+        draw(dc, &*s, &lay, dpi, cw, ch);
         let _ = BitBlt(wdc, 0, 0, cw, ch, Some(dc), 0, 0, SRCCOPY);
         SelectObject(dc, old_bmp);
         let _ = DeleteObject(bmp.into());
@@ -642,7 +774,8 @@ unsafe fn draw(dc: HDC, s: &State, lay: &TabLayout, dpi: u32, cw: i32, ch: i32) 
     fill(dc, &RECT { left: 0, top: 0, right: cw, bottom: ch }, t.background);
     SetBkMode(dc, TRANSPARENT);
     let font = if s.font.is_invalid() { HFONT(GetStockObject(DEFAULT_GUI_FONT).0) } else { s.font };
-    let glyphs = icon_font(dc, scale(12, dpi));
+    let bold = if s.bold.is_invalid() { font } else { s.bold };
+    let glyphs = icon_font(dc, scale(if theme::text_scale() > 100 { 14 } else { 12 }, dpi));
     let pad = scale(12, dpi);
     let radius = scale(8, dpi);
     let m = scale(4, dpi);
@@ -651,24 +784,32 @@ unsafe fn draw(dc: HDC, s: &State, lay: &TabLayout, dpi: u32, cw: i32, ch: i32) 
     let fmt = DT_END_ELLIPSIS | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
     let glyph_fmt = DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
 
-    for (i, title) in s.titles.iter().enumerate() {
+    for (i, title) in s.titles.iter().enumerate().filter(|(i, _)| lay.is_shown(*i)) {
         let r = lay.rect(i);
+        let p = pill(&r);
         let is_active = i == s.active;
         let hovered = matches!(s.hover, Hit::Tab(j) | Hit::Close(j) if j == i);
         if is_active {
-            theme::fill_round(dc, &pill(&r), t.surface, radius);
+            theme::fill_round(dc, &p, t.surface, radius);
             // Surface and background are the same color in a contrast theme: the pill needs an edge.
             if t.contrast.is_some() {
-                theme::outline_round(dc, &pill(&r), t.text, radius, scale(2, dpi));
+                theme::outline_round(dc, &p, t.text, radius, scale(2, dpi));
             }
+            // The active mark: an accent line 2 px high along the pill's lower edge, 12 px in from both ends.
+            let line = RECT { left: p.left + pad, top: p.bottom - scale(2, dpi).max(1), right: p.right - pad, bottom: p.bottom };
+            fill(dc, &line, t.accent);
         } else if hovered {
-            theme::fill_round(dc, &pill(&r), theme::hover(t), radius);
-            theme::hot_outline(dc, &pill(&r), t, radius, dpi);
+            theme::fill_round(dc, &p, theme::hover(t), radius);
+            theme::hot_outline(dc, &p, t, radius, dpi);
+        }
+        // The other pane's tab: an outline, in every theme.
+        if s.partner == Some(i) && !is_active {
+            theme::outline_round(dc, &p, t.secondary_text, radius, scale(1, dpi).max(1));
         }
         SetTextColor(dc, COLORREF(if is_active { t.text } else { t.secondary_text }));
         let c = lay.close_rect(i);
-        let old = SelectObject(dc, font.into());
-        let mut tr = RECT { left: r.left + pad, top: r.top, right: c.left - scale(2, dpi), bottom: r.bottom };
+        let old = SelectObject(dc, if is_active { bold } else { font }.into());
+        let mut tr = RECT { left: r.left + pad, top: r.top, right: c.left - scale(4, dpi), bottom: r.bottom };
         text(dc, title, &mut tr, fmt);
         if is_active || hovered {
             SelectObject(dc, glyphs.into());
@@ -677,23 +818,24 @@ unsafe fn draw(dc: HDC, s: &State, lay: &TabLayout, dpi: u32, cw: i32, ch: i32) 
         }
         SelectObject(dc, old);
     }
-    if s.focused && s.active < s.titles.len() {
-        let r = lay.rect(s.active);
-        let i = scale(3, dpi);
-        SetTextColor(dc, COLORREF(t.text));
-        SetBkColor(dc, COLORREF(t.background));
-        let _ = DrawFocusRect(dc, &RECT { left: r.left + i, top: r.top + i, right: r.right - i, bottom: r.bottom - i });
+    if s.focused && lay.is_shown(s.active) {
+        theme::focus_ring(dc, &pill(&lay.rect(s.active)), t, t.surface, radius, dpi);
     }
 
-    let n = lay.new_rect();
-    if s.hover == Hit::New {
-        theme::fill_round(dc, &RECT { left: n.left + m, top: n.top + m, right: n.right - m, bottom: n.bottom - m }, theme::hover(t), radius);
-        theme::hot_outline(dc, &RECT { left: n.left + m, top: n.top + m, right: n.right - m, bottom: n.bottom - m }, t, radius, dpi);
-    }
     let old = SelectObject(dc, glyphs.into());
-    SetTextColor(dc, COLORREF(t.secondary_text));
-    let mut nr = n;
-    text(dc, "\u{E710}", &mut nr, glyph_fmt);
+    for (r, glyph, hot) in [(lay.all_rect(), '\u{E70D}', s.hover == Hit::All), (lay.new_rect(), '\u{E710}', s.hover == Hit::New)] {
+        if r.right == r.left {
+            continue;
+        }
+        let b = RECT { left: r.left + m, top: r.top + m, right: r.right - m, bottom: r.bottom - m };
+        if hot {
+            theme::fill_round(dc, &b, theme::hover(t), radius);
+            theme::hot_outline(dc, &b, t, radius, dpi);
+        }
+        SetTextColor(dc, COLORREF(t.secondary_text));
+        let mut nr = r;
+        text(dc, &glyph.to_string(), &mut nr, glyph_fmt);
+    }
     SelectObject(dc, old);
     let _ = DeleteObject(glyphs.into());
 }
@@ -907,6 +1049,44 @@ mod tests {
         let l = layout(20, 1000, 96);
         let r = l.rect(0);
         assert!(r.right - r.left >= 80);
+    }
+
+    #[test]
+    fn overflow_keeps_the_active_tab_and_both_buttons() {
+        // 20 tabs in 1000 px: + and All take 72, 11 whole tabs of 80+ fit; the active one is always among them.
+        let l = layout_at(20, 1000, 96, 100, 15, 0);
+        assert_eq!((l.first(), (0..20).filter(|&i| l.is_shown(i)).count()), (5, 11));
+        assert!(l.is_shown(15) && !l.is_shown(4) && !l.is_shown(16));
+        assert_eq!(l.rect(4), RECT::default(), "no click target for a tab off the strip");
+        let (a, n) = (l.all_rect(), l.new_rect());
+        assert_eq!((a.right - a.left, n.left, n.right - n.left), (36, a.right, 36));
+        assert!(n.right <= 1000 && l.rect(15).right <= a.left);
+        assert_eq!(l.hit(a.left + 2, 5), Hit::All);
+        assert_eq!(l.hit(n.left + 2, 5), Hit::New);
+        // Equal widths, the remainder to the first ones.
+        let w: Vec<i32> = (5..16).map(|i| l.rect(i).right - l.rect(i).left).collect();
+        assert_eq!(w.iter().sum::<i32>(), 1000 - 72);
+        assert!(w.iter().all(|&x| x == 84 || x == 85) && w[0] >= w[10]);
+        // Moving the active tab left shifts the window only as far as needed; the start keeps it.
+        assert_eq!(layout_at(20, 1000, 96, 100, 7, 5).first(), 5);
+        assert_eq!(layout_at(20, 1000, 96, 100, 2, 5).first(), 2);
+        assert_eq!(layout_at(20, 1000, 96, 100, 19, 0).first(), 9);
+        // Too narrow even for one: one tab still shows.
+        assert_eq!((0..20).filter(|&i| layout_at(20, 100, 96, 100, 3, 0).is_shown(i)).collect::<Vec<_>>(), vec![3]);
+    }
+
+    #[test]
+    fn six_tabs_fit_at_large_text_and_display_scale() {
+        // The audit's window at 120 DPI and 225 %: no All button, every tab and + on the strip, no text scaling of widths.
+        let l = layout_at(6, 1224, 120, 225, 5, 0);
+        assert_eq!(l.all_rect(), RECT::default());
+        assert!((0..6).all(|i| l.is_shown(i)) && l.new_rect().right <= 1224);
+        assert_eq!((l.rect(0).right - l.rect(0).left, l.rect(5).right - l.rect(5).left), (197, 196), "(1224 - 45) / 6, under the 275 px cap, the 3 px left over to the first");
+        // The cap: 180 at 100 %, 220 at 225 % (at 96 DPI).
+        assert_eq!((layout_at(2, 2000, 96, 100, 0, 0).rect(0).right, layout_at(2, 2000, 96, 225, 0, 0).rect(0).right), (180, 220));
+        // The close button is a 24 px square 6 px from the trailing edge, at any text size.
+        let c = layout_at(2, 2000, 96, 225, 0, 0).close_rect(0);
+        assert_eq!((c.right - c.left, 220 - c.right), (24, 6));
     }
 
     #[test]

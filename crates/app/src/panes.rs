@@ -28,7 +28,7 @@ pub(crate) const WM_QUICK_ACCESS_DONE: u32 = WM_APP + 9;
 /// A bookmark the sidebar shows plain answered: build the rows again.
 pub(crate) const WM_SIDEBAR_STALE: u32 = WM_APP + 17;
 /// Gap between the side panes and the cards, and the cards' margin from the window edges; it is the splitter.
-const SPLIT: i32 = 8;
+pub(crate) const SPLIT: i32 = 8;
 const MIN_WIDTH: i32 = 120;
 const MAX_WIDTH: i32 = 600;
 
@@ -36,6 +36,8 @@ const MAX_WIDTH: i32 = 600;
 pub(crate) enum Split {
     Tree,
     Preview,
+    /// Between the two lists of dual pane.
+    Dual,
 }
 
 #[derive(Default)]
@@ -56,6 +58,86 @@ pub(crate) struct Panes {
     pub hover_tracking: bool,
     /// When the sidebar's rows were last asked for.
     pub sidebar_at: Option<Instant>,
+    /// The preview's copies of FTP files (`remote_subject`).
+    remote: Remote,
+}
+
+/// A copy of an FTP file for the preview is done; it waits in REMOTE_COPY.
+pub(crate) const WM_REMOTE_COPY: u32 = WM_APP + 23;
+
+/// Done copies: the remote file, the listing it was in, the local copy and the handle that keeps it as written.
+pub(crate) static REMOTE_COPY: crate::mailbox::Mailbox<(String, u64, PathBuf, std::fs::File)> = crate::mailbox::Mailbox::new();
+
+/// The preview's copies of FTP files: made by this run, in a folder of its own that only this user may open
+/// (`item::private_dir`), under names it makes up (never the server's), and found again only here, by the remote file
+/// (its folder without the password, and its name as the server spells it) in the listing it was copied from. Each one
+/// stays open, so that nothing else writes, renames or deletes it while it is shown.
+#[derive(Default)]
+pub(crate) struct Remote {
+    dir: Option<PathBuf>,
+    /// The listing (`Listing::id`) the copies are of: another one (F5, another folder) copies again.
+    listing: u64,
+    copies: std::collections::HashMap<String, (PathBuf, std::fs::File)>,
+    /// The copy a worker is making: its remote file, and the flag that stops it.
+    active: Option<(String, std::sync::Arc<AtomicBool>)>,
+    made: u64,
+}
+
+impl Remote {
+    /// The copies' folder: made on first use, fresh (one that is there already is never used).
+    fn dir(&mut self) -> Option<PathBuf> {
+        use std::hash::{BuildHasher, Hasher};
+        if self.dir.is_none() {
+            let nonce = std::collections::hash_map::RandomState::new().build_hasher().finish();
+            let dir = std::env::temp_dir().join(format!("rexplorer-ftp-{}-{nonce:016x}", std::process::id()));
+            self.dir = rexplorer_core::item::private_dir(&dir).is_ok().then_some(dir);
+        }
+        self.dir.clone()
+    }
+
+    /// Starts over for listing `id`: the copy being made of another one stops, and its copies are deleted.
+    fn of_listing(&mut self, id: u64) {
+        if self.listing != id {
+            self.stop();
+            self.listing = id;
+            for (_, (path, file)) in self.copies.drain() {
+                drop(file);
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    /// Stops the copy being made, if any: a result that still comes is not shown.
+    fn stop(&mut self) {
+        if let Some((_, stop)) = self.active.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The window is closing: the copy being made stops, and every copy goes with the folder.
+pub(crate) unsafe fn end_remote(app: *mut App) {
+    let r = &mut (*app).panes.remote;
+    r.stop();
+    REMOTE_COPY.forget((*app).hwnd);
+    r.of_listing(0);
+    if let Some(dir) = r.dir.take() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// WM_REMOTE_COPY: a copy is done. Kept and shown only while the preview still waits for it, in the same listing.
+pub(crate) unsafe fn on_remote_copy(app: *mut App) {
+    let Some((key, listing, path, file)) = REMOTE_COPY.take((*app).hwnd) else { return };
+    let r = &mut (*app).panes.remote;
+    if r.listing == listing && r.active.as_ref().is_some_and(|(k, stop)| *k == key && !stop.load(Ordering::Relaxed)) {
+        r.active = None;
+        r.copies.insert(key, (path, file));
+        update_preview(app);
+    } else {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 fn scale(px: i32, dpi: u32) -> i32 {
@@ -211,9 +293,8 @@ pub(crate) unsafe fn toggle_right(app: *mut App, which: RightPane) {
     preview_pane::show(a.panes.preview, None);
     let _ = ShowWindow(a.panes.preview, if any { SW_SHOW } else { SW_HIDE });
     ui::layout(app);
-    if any {
-        update_preview(app);
-    }
+    // With both panes off it shows nothing, and stops a copy made for the preview.
+    update_preview(app);
     commands::update(app);
     nav::session_changed(app);
     // The keys move no focus, so a screen reader hears the change through the pane, shown or hidden.
@@ -227,30 +308,63 @@ fn toggled_note(which: RightPane, shown: bool) -> String {
     trf(if shown { "preview.pane_shown" } else { "preview.pane_hidden" }, &[("pane", &pane)])
 }
 
+/// How much a stored left-pane width grows with the text size, in percent: as the text, but at most 125 %.
+fn left_growth(pct: u32) -> i32 {
+    pct.min(125) as i32
+}
+
+/// The widths (physical px) of each left pane (`n` of them, 0 to 2) and of the preview (`preview`: its stored
+/// width at 96 DPI, None when hidden) in a client `w` wide at `dpi` and `pct` text size; the list takes the rest.
+/// The list keeps 240 px (+96 per 100 % of text size beyond 100) when it can, each side pane 120; short of room the
+/// list target falls to 160, then the side panes share what is left. At large text a default (360) preview is
+/// capped at 30 % of the window when the panes press on the list. The preview gets its width first, then the left
+/// panes theirs, each up to its wish.
+pub(crate) fn share(w: i32, dpi: u32, pct: u32, n: i32, left96: i32, preview: Option<i32>) -> (i32, i32) {
+    let sc = |v: i32| scale(v, dpi);
+    let gap = sc(SPLIT);
+    let a = (w - gap - if n > 0 { n * gap } else { gap } - if preview.is_some() { gap } else { 0 }).max(0);
+    let want_left = sc(left96 * left_growth(pct) / 100);
+    let sides = n + preview.is_some() as i32;
+    let mut target = a.min(sc(240 + 96 * (pct as i32 - 100) / 100));
+    if a - target < sides * sc(120) {
+        target = (a - sides * sc(120)).max(sc(160).min(a));
+    }
+    let room = a - target;
+    let floor = if sides == 0 { 0 } else { sc(120).min(room / sides) };
+    let p = match preview {
+        None => 0,
+        Some(p96) => {
+            let pressed = pct > 100 && p96 == 360 && sc(360) + n * want_left + sc(400) > a;
+            let wish = if pressed { sc(p96).min(sc(120).max((w * 30 + 50) / 100)) } else { sc(p96) };
+            wish.min(room - n * floor).max(floor)
+        }
+    };
+    let left = if n == 0 { 0 } else { want_left.min((room - p) / n).max(0) };
+    (left, p)
+}
+
 /// Places the left pane, the list card and the preview card in the band `top..bottom` of a client `w` wide.
 /// The left pane runs to the window's edge (it is part of the frame); the cards keep a gap from everything.
 pub(crate) unsafe fn layout(app: *mut App, top: i32, bottom: i32, w: i32) {
     let a = &mut *app;
     let dpi = GetDpiForWindow(a.hwnd);
-    let (h, gap, min_list) = ((bottom - top).max(0), scale(SPLIT, dpi), scale(160, dpi));
+    let (h, gap) = ((bottom - top).max(0), scale(SPLIT, dpi));
     let s = &a.session;
     a.panes.split_tree = RECT::default();
     a.panes.split_preview = RECT::default();
+    let tree = a.panes.tree.as_ref().filter(|_| s.show_tree);
+    let n = s.show_sidebar as i32 + tree.is_some() as i32;
+    let (tw, pw) = share(w, dpi, theme::text_scale(), n, s.tree_width, (s.show_preview || s.show_details).then_some(s.preview_width));
     let mut right = w - gap;
     if s.show_preview || s.show_details {
-        let pw = scale(s.preview_width, dpi).min((right - min_list - gap).max(0));
         right -= pw;
         let _ = MoveWindow(a.panes.preview, right, top, pw, h, true);
         a.panes.split_preview = RECT { left: right - gap, top, right, bottom };
         right -= gap;
     }
     // The sidebar, then the tree right of it; both take the one width, and the splitter after the last sizes both.
-    let tree = a.panes.tree.as_ref().filter(|_| s.show_tree);
-    let n = s.show_sidebar as i32 + tree.is_some() as i32;
     let mut left = gap;
     if n > 0 {
-        // The width holds names, so it follows the Windows text size too; a dragged width is stored at 100 % text.
-        let tw = scale(s.tree_width, theme::text_dpi(dpi)).min(((right - min_list - n * gap) / n).max(0));
         let mut x = 0;
         if s.show_sidebar {
             let _ = MoveWindow(a.sidebar, x, top, tw, h, true);
@@ -263,9 +377,14 @@ pub(crate) unsafe fn layout(app: *mut App, top: i32, bottom: i32, w: i32) {
         a.panes.split_tree = RECT { left: x - gap, top, right: x, bottom };
         left = x;
     }
-    let _ = MoveWindow(a.list, left, top, (right - left).max(0), h, true);
-    let _ = MoveWindow(a.home, left, top, (right - left).max(0), h, true);
-    a.panes.list_rect = RECT { left, top, right: right.max(left), bottom: top + h };
+    // Two panes share the card's place (`dual::place`); Home, Disk usage and the embedded view take the focused one's.
+    let card = crate::dual::place(app, RECT { left, top, right: right.max(left), bottom: top + h });
+    let a = &mut *app;
+    let (left, top, w, h) = (card.left, card.top, card.right - card.left, card.bottom - card.top);
+    let _ = MoveWindow(a.list, left, top, w, h, true);
+    let _ = MoveWindow(a.home, left, top, w, h, true);
+    let _ = MoveWindow(a.usage, left, top, w, h, true);
+    a.panes.list_rect = card;
     if let Some(b) = &a.browser {
         let _ = b.set_rect(a.panes.list_rect);
         // Explorer's own window paints itself: a (jagged) region is the only way to round it.
@@ -795,6 +914,8 @@ unsafe fn split_at(app: *mut App, x: i32, y: i32) -> Option<Split> {
         Some(Split::Tree)
     } else if hit(&p.split_preview, x, y) {
         Some(Split::Preview)
+    } else if crate::dual::on(app).is_some_and(|d| hit(&d.split, x, y)) {
+        Some(Split::Dual)
     } else {
         None
     }
@@ -805,8 +926,9 @@ pub(crate) unsafe fn on_set_cursor(app: *mut App) -> bool {
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
     let _ = ScreenToClient((*app).hwnd, &mut pt);
-    if split_at(app, pt.x, pt.y).is_some() {
-        if let Ok(c) = LoadCursorW(None, IDC_SIZEWE) {
+    if let Some(s) = split_at(app, pt.x, pt.y) {
+        let across = matches!(s, Split::Dual) && crate::dual::on(app).is_some_and(|d| d.split.bottom - d.split.top < d.split.right - d.split.left);
+        if let Ok(c) = LoadCursorW(None, if across { IDC_SIZENS } else { IDC_SIZEWE }) {
             SetCursor(Some(c));
         }
         return true;
@@ -829,7 +951,7 @@ pub(crate) unsafe fn on_button_down(app: *mut App, lparam: LPARAM) {
 pub(crate) unsafe fn on_mouse_move(app: *mut App, lparam: LPARAM) {
     let a = &mut *app;
     let Some(split) = a.panes.drag else { return };
-    let (x, _) = point(lparam);
+    let (x, y) = point(lparam);
     let dpi = GetDpiForWindow(a.hwnd) as i32;
     let mut rc = RECT::default();
     let _ = GetClientRect(a.hwnd, &mut rc);
@@ -837,9 +959,11 @@ pub(crate) unsafe fn on_mouse_move(app: *mut App, lparam: LPARAM) {
         Split::Tree => {
             let n = a.session.show_sidebar as i32 + (a.session.show_tree && a.panes.tree.is_some()) as i32;
             let w = pane_width_at(x, n, scale(SPLIT, dpi as u32));
-            a.session.tree_width = clamp_width(w * 96 / theme::text_dpi(dpi as u32) as i32);
+            // Stored at 100 % text: the inverse of `share`'s growth.
+            a.session.tree_width = clamp_width(w * 96 * 100 / dpi / left_growth(theme::text_scale()));
         }
         Split::Preview => a.session.preview_width = clamp_width((rc.right - x) * 96 / dpi),
+        Split::Dual => crate::dual::drag_to(app, x, y),
     }
     ui::layout(app);
 }
@@ -911,11 +1035,16 @@ unsafe fn focused_selected(app: *mut App) -> Option<usize> {
 }
 
 fn subject_of(l: &Listing, item: &ShellItem) -> preview_pane::Subject {
+    subject_in(&l.folder.folder, &l.folder.pidl, item)
+}
+
+/// `subject_of` for `item` of the folder `folder` at `pidl`.
+fn subject_in(folder: &IShellFolder, pidl: &Pidl, item: &ShellItem) -> preview_pane::Subject {
     let parsing = item.parsing_name();
-    let (_, type_col) = size_and_type_columns(&l.folder.folder);
+    let (_, type_col) = size_and_type_columns(folder);
     preview_pane::Subject {
         path: ui::is_fs_path(&parsing).then(|| PathBuf::from(&parsing)),
-        abs_pidl: l.folder.child_pidl(item),
+        abs_pidl: unsafe { Pidl::from_raw(windows::Win32::UI::Shell::ILCombine(Some(pidl.as_ptr()), Some(item.pidl.as_ptr()))) },
         name: item.display_name(),
         is_folder: item.is_folder(),
         size: if item.is_folder() { None } else { item.size() },
@@ -925,24 +1054,103 @@ fn subject_of(l: &Listing, item: &ShellItem) -> preview_pane::Subject {
 
 /// Shows the focused (else first) selected item, or nothing without a selection.
 pub(crate) unsafe fn update_preview(app: *mut App) {
+    let mut copying = None;
     if (*app).session.show_details {
-        return update_details(app);
+        update_details(app);
+    } else if (*app).session.show_preview {
+        let subject = (|| {
+            if let Some(Source::Archive(a)) = source(app) {
+                return member_subject(app, a, focused_selected(app)?);
+            }
+            if let Some(Source::Sftp(v)) = source(app) {
+                return crate::sftp_view::preview(app, v, focused_selected(app)?);
+            }
+            if let Some(Source::Search(_)) = source(app) {
+                return search_subject(app, focused_selected(app)?).map(|(_, s)| s);
+            }
+            let i = focused_selected(app)?;
+            let l = listing(app)?;
+            if crate::connect::is_ftp(&l.folder.parsing_name) {
+                // Copies first: the shell calls that follow may pump, and what runs then may replace the listing.
+                let row = ListRow { i, folder: l.folder.folder.clone(), pidl: l.folder.pidl.clone(), item: l.items.get(i)?.clone() };
+                return remote_subject(app, row, (crate::connect::redact(&l.folder.parsing_name), l.id), &mut copying);
+            }
+            Some(subject_of(l, l.items.get(i)?))
+        })();
+        preview_pane::show((*app).panes.preview, subject);
     }
-    if !(*app).session.show_preview {
-        return;
+    // The selection moved on, the folder changed or the pane closed: a copy for another file stops.
+    if (*app).panes.remote.active.as_ref().is_some_and(|(k, _)| copying.as_ref() != Some(k)) {
+        (*app).panes.remote.stop();
     }
-    let subject = (|| {
-        if let Some(Source::Archive(a)) = source(app) {
-            return member_subject(app, a, focused_selected(app)?);
+}
+
+/// Row `i` of a listing, copied out of it: the folder's object and PIDL, and the item.
+struct ListRow {
+    i: usize,
+    folder: IShellFolder,
+    pidl: Pidl,
+    item: ShellItem,
+}
+
+/// The extension the preview's copy of FTP file `name` gets, so the pane reads it as what it is: a picture or text
+/// within MEMBER_MAX (as an archive member), with a plain extension (letters and digits). None for any other file.
+pub(crate) fn remote_ext(name: &str, size: Option<u64>) -> Option<String> {
+    use rexplorer_core::preview;
+    let ext = std::path::Path::new(name).extension()?.to_str()?;
+    let plain = ext.len() <= 16 && ext.chars().all(|c| c.is_ascii_alphanumeric());
+    let shown = preview::is_image(ext) || preview::kind(ext) == preview::Kind::Text;
+    (plain && shown && size.is_none_or(|n| n <= archive_view::MEMBER_MAX)).then(|| ext.to_ascii_lowercase())
+}
+
+/// What the preview shows of `row` of an FTP folder: a picture or text file once a worker has copied it (`Remote`),
+/// through the shell's own stream for it; until then nothing (the shell's thumbnail of an FTP item would be read on
+/// this thread). `at`: the folder's parsing name without the password, and the listing's id. `copying` gets the
+/// remote file the preview waits for.
+unsafe fn remote_subject(app: *mut App, row: ListRow, at: (String, u64), copying: &mut Option<String>) -> Option<preview_pane::Subject> {
+    let ListRow { i, folder, pidl, item } = row;
+    let mut subject = subject_in(&folder, &pidl, &item);
+    let ext = (!subject.is_folder).then(|| remote_ext(&item.file_name(), subject.size)).flatten();
+    // The calls above may have let a reload in: shown only while the row still holds this item.
+    source::same_row(app, (*app).active, i, &pidl, &item.pidl)?;
+    let Some(ext) = ext else { return subject.is_folder.then_some(subject) };
+    let name = item.file_name();
+    // What the listing says of it now: a copy of the same file as listed before it changed is never shown.
+    let modified = item.property_time(&PKEY_DATE_MODIFIED).map(|t| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime));
+    let key = format!("{}\n{name}\n{:?}\n{modified:?}", at.0, subject.size);
+    let r = &mut (*app).panes.remote;
+    r.of_listing(at.1);
+    if let Some((path, _)) = r.copies.get(&key) {
+        (subject.abs_pidl, subject.path, subject.name) = (archive_view::path_pidl(path)?, Some(path.clone()), name);
+        return Some(subject);
+    }
+    *copying = Some(key.clone());
+    if r.active.as_ref().is_some_and(|(k, _)| *k == key) {
+        return None;
+    }
+    let dir = r.dir()?;
+    r.stop();
+    r.made += 1;
+    let path = dir.join(format!("{}.{ext}", r.made));
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    r.active = Some((key.clone(), stop.clone()));
+    let (abs, hwnd, listing) = (subject.abs_pidl, (*app).hwnd.0 as isize, at.1);
+    std::thread::spawn(move || {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _com = ComInit::sta();
+        let stopped = || stop.load(Ordering::Relaxed);
+        let copied = rexplorer_core::item::copy_stream(&abs, archive_view::MEMBER_MAX, &path, &stopped).is_ok() && !stopped();
+        // Held from here on: others may read it, never write, rename or delete it.
+        let held = copied.then(|| std::fs::OpenOptions::new().read(true).share_mode(windows::Win32::Storage::FileSystem::FILE_SHARE_READ.0).open(&path).ok()).flatten();
+        let given_back = match held {
+            Some(file) => REMOTE_COPY.post_while(hwnd, WM_REMOTE_COPY, (key, listing, path.clone(), file), || !stopped()).err().map(|v| drop(v.3)),
+            None => Some(()),
+        };
+        if given_back.is_some() {
+            let _ = std::fs::remove_file(&path);
         }
-        if let Some(Source::Search(_)) = source(app) {
-            return search_subject(app, focused_selected(app)?).map(|(_, s)| s);
-        }
-        let l = listing(app)?;
-        let item = l.items.get(focused_selected(app)?)?;
-        Some(subject_of(l, item))
-    })();
-    preview_pane::show((*app).panes.preview, subject);
+    });
+    None
 }
 
 /// Search row `i` as its item (parsed again on this thread) and what the panes show of it.
@@ -1118,6 +1326,29 @@ pub(crate) fn size_and_type_columns(folder: &IShellFolder) -> (Option<u32>, Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn share_gives_the_list_room_at_large_text() {
+        // The spec's example (96-DPI px): 978 wide, 225 %, the sidebar and a default preview: 275 / 386 / 293.
+        let (left, p) = share(978, 96, 225, 1, 220, Some(360));
+        assert_eq!((left, p, 978 - 24 - left - p), (275, 293, 386));
+        // 100 %: the stored widths as they were, the list the rest.
+        assert_eq!(share(1240, 96, 100, 1, 220, Some(360)), (220, 360));
+        // A dragged (not 360) preview is kept up to the room the list target leaves.
+        assert_eq!(share(978, 96, 225, 1, 220, Some(300)).1, 300);
+        assert_eq!(share(978, 96, 225, 1, 220, Some(600)).1, 954 - 360 - 120);
+        // Both left panes and no preview.
+        assert_eq!(share(900, 96, 100, 2, 220, None), (220, 0));
+        // Short of room the list target falls only as far as the side panes' 120 need, then to 160 at most, and the
+        // side panes share the rest.
+        let (l, p) = share(500, 96, 225, 1, 220, Some(360));
+        assert_eq!((500 - 24 - l - p, l, p), (236, 120, 120));
+        let (l, p) = share(400, 96, 225, 1, 220, Some(360));
+        assert_eq!((400 - 24 - l - p, l, p), (160, 108, 108));
+        // Display scale multiplies every number once (120 DPI).
+        let (l, p) = share(1224, 120, 225, 1, 220, Some(360));
+        assert_eq!((l, p), (343, 367));
+    }
 
     #[test]
     fn the_splitter_follows_the_pointer_with_one_or_two_left_panes() {
@@ -1304,5 +1535,41 @@ mod tests {
         let (size, kind) = size_and_type_columns(&f.folder);
         assert!(size.is_some() && kind.is_some(), "size={size:?} type={kind:?}");
         assert_ne!(size, kind);
+    }
+
+    #[test]
+    fn an_ftp_file_is_copied_for_the_preview_with_only_a_plain_extension_of_its_name() {
+        assert_eq!(remote_ext("a.txt", Some(10)).as_deref(), Some("txt"));
+        assert_eq!(remote_ext("p.PNG", Some(archive_view::MEMBER_MAX)).as_deref(), Some("png"), "a picture up to the limit");
+        assert_eq!(remote_ext("p.png", Some(archive_view::MEMBER_MAX + 1)), None, "larger than an archive member may be");
+        assert_eq!(remote_ext("doc.pdf", Some(1)), None, "only pictures and text");
+        for bad in ["", "txt", "x.", "x.t?t", "x.tx t", "x.txt:s"] {
+            assert_eq!(remote_ext(bad, Some(1)), None, "{bad:?}");
+        }
+        // The copy's name is the app's own: a device name or a path in the server's name is never on disk.
+        assert_eq!(remote_ext("NUL.txt", None).as_deref(), Some("txt"));
+        assert_eq!(remote_ext("..\\COM1.jpg", None).as_deref(), Some("jpg"));
+    }
+
+    #[test]
+    fn the_copies_are_of_one_listing_and_cannot_be_written_over() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut r = Remote::default();
+        let dir = r.dir().expect("a fresh folder");
+        assert!(dir.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&format!("rexplorer-ftp-{}-", std::process::id()))));
+        r.of_listing(7);
+        let path = dir.join("1.txt");
+        std::fs::write(&path, "remote text").unwrap();
+        let file = std::fs::OpenOptions::new().read(true).share_mode(windows::Win32::Storage::FileSystem::FILE_SHARE_READ.0).open(&path).unwrap();
+        r.copies.insert("ftp://h/docs/\na.txt".into(), (path.clone(), file));
+        assert!(std::fs::write(&path, "replaced").is_err(), "nothing else writes a copy while it is kept");
+        assert!(std::fs::remove_file(&path).is_err() && std::fs::rename(&path, dir.join("2.txt")).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "remote text", "the pane reads it");
+        assert!(!r.copies.contains_key("ftp://h/docs/\nA.txt"), "a name that differs in case is another file");
+        r.of_listing(7);
+        assert_eq!(r.copies.len(), 1);
+        r.of_listing(8);
+        assert!(r.copies.is_empty() && !path.exists(), "another listing (F5) copies again");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -134,7 +134,13 @@ struct State {
     accent: u32,
     /// Some while a Windows contrast theme is on.
     contrast: Option<Contrast>,
+    /// The whole theme, for the field's edge and the focus stroke.
+    theme: Theme,
     font: HFONT,
+    /// `font` at 600 weight, for the current folder; made from it on WM_SETFONT.
+    bold: HFONT,
+    /// The address Edit over the field has the keyboard focus (`set_edit_focus`).
+    edit_focus: bool,
     icon: Option<HICON>,
     crumbs: Vec<String>,
     layout: CrumbLayout,
@@ -184,7 +190,10 @@ pub fn create(parent: HWND, id: usize) -> Result<HWND> {
             hover_fill: crate::theme::hover(&t),
             accent: t.accent,
             contrast: t.contrast,
+            theme: t.clone(),
             font: HFONT::default(),
+            bold: HFONT::default(),
+            edit_focus: false,
             icon: None,
             crumbs: Vec::new(),
             layout: CrumbLayout { first_visible: 0, items: Vec::new() },
@@ -225,6 +234,17 @@ pub fn set_theme(hwnd: HWND, t: &Theme) {
             s.hover_fill = crate::theme::hover(t);
             s.accent = t.accent;
             s.contrast = t.contrast;
+            s.theme = t.clone();
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+/// The address Edit over the field took (true) or lost the keyboard focus: the field's edge shows it.
+pub fn set_edit_focus(hwnd: HWND, on: bool) {
+    unsafe {
+        if let Some(s) = state(hwnd).filter(|s| s.edit_focus != on) {
+            s.edit_focus = on;
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
     }
@@ -362,6 +382,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         if msg == WM_NCDESTROY {
             let p = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut State;
             if !p.is_null() {
+                if !(*p).bold.is_invalid() {
+                    let _ = DeleteObject((*p).bold.into());
+                }
                 drop(Box::from_raw(p));
             }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -383,6 +406,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             WM_SETFONT => {
                 st.font = HFONT(wparam.0 as *mut c_void);
+                if !st.bold.is_invalid() {
+                    let _ = DeleteObject(st.bold.into());
+                }
+                let mut lf = LOGFONTW::default();
+                let got = GetObjectW(st.font.into(), size_of::<LOGFONTW>() as i32, Some(&mut lf as *mut _ as *mut c_void)) > 0;
+                lf.lfWeight = 600;
+                st.bold = if got { CreateFontIndirectW(&lf) } else { HFONT::default() };
                 // The tooltip is text too: without a font of its own it stays at the system's size at every text size.
                 if !st.tip.is_invalid() {
                     SendMessageW(st.tip, WM_SETFONT, Some(wparam), Some(LPARAM(1)));
@@ -557,14 +587,17 @@ unsafe fn paint(hwnd: HWND, st: &mut State) {
         let old_bmp = SelectObject(mem, bmp.into());
         crate::rtl::match_dc(mem, hdc);
 
-        // The field: a borderless surface pill on the header.
+        // The field: a surface pill with a 1 px edge, the secondary text under the pointer, a 2 px focus stroke while
+        // the address Edit over it has the focus. outline_round includes right and bottom: one pixel in keeps them in.
         let bg = CreateSolidBrush(COLORREF(st.background));
         FillRect(mem, &rc, bg);
         fill_round(mem, &rc, st.surface, s(8));
-        if st.contrast.is_some() {
-            // Surface and header share a color: the field needs an edge.
-            // outline_round includes right and bottom: one pixel in keeps them inside the client area.
-            crate::theme::outline_round(mem, &RECT { right: cw - 1, bottom: ch - 1, ..rc }, st.text, s(8), 1);
+        let edge = RECT { right: cw - 1, bottom: ch - 1, ..rc };
+        if st.edit_focus {
+            crate::theme::outline_round(mem, &edge, crate::theme::focus_color(&st.theme, st.surface), s(8), s(2).max(1));
+        } else {
+            let hot = if st.tracking { st.contrast.map_or(st.secondary, |c| c.hot) } else { crate::theme::field_edge(&st.theme) };
+            crate::theme::outline_round(mem, &edge, hot, s(8), 1);
         }
 
         let text_font = if st.font.is_invalid() { HFONT(GetStockObject(DEFAULT_GUI_FONT).0) } else { st.font };
@@ -584,11 +617,17 @@ unsafe fn paint(hwnd: HWND, st: &mut State) {
         }
         st.origin = ix + s(16) + s(4);
 
+        let bold_font = if st.bold.is_invalid() { text_font } else { st.bold };
         let old_font = SelectObject(mem, text_font.into());
-        let widths: Vec<i32> = st.crumbs.iter().map(|c| text_width(mem, &wide(c))).collect();
+        // The current folder is measured in the weight it is drawn in.
+        let widths: Vec<i32> = st.crumbs.iter().enumerate().map(|(i, c)| {
+            SelectObject(mem, if i + 1 == st.crumbs.len() { bold_font } else { text_font }.into());
+            text_width(mem, &wide(c))
+        }).collect();
         SelectObject(mem, glyph.into());
         let chevron = crate::rtl::glyph('\u{E76C}').to_string();
-        let chevron_w = text_width(mem, &wide(&chevron));
+        // Each chevron opens a menu: at least a 20 px target.
+        let chevron_w = text_width(mem, &wide(&chevron)).max(s(20) - s(8));
         // A long folder name gets at most 160 px (at 96 dpi and 100 % text) unless it is the current folder.
         let max_text = s(160) * crate::theme::text_scale() as i32 / 100;
         st.layout = layout(&widths, chevron_w, s(8), cw - st.origin - s(4), max_text);
@@ -609,7 +648,8 @@ unsafe fn paint(hwnd: HWND, st: &mut State) {
         let at = |r: &RECT| RECT { left: r.left + origin, top, right: r.right + origin, bottom };
         let first = st.layout.first_visible;
         let last = st.crumbs.len().checked_sub(1);
-        if let Some((c, _)) = st.layout.items.last() {
+        // The current folder is the semibold crumb; a contrast theme keeps its selection fill.
+        if let (Some((c, _)), true) = (st.layout.items.last(), st.contrast.is_some()) {
             fill_round(mem, &at(c), st.selection, s(6));
         }
         let hover_rect = match st.hover {
@@ -626,7 +666,7 @@ unsafe fn paint(hwnd: HWND, st: &mut State) {
         }
 
         let flags = DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX;
-        let chevron_color = if st.contrast.is_some() { st.text } else { blend(st.secondary, st.background, 0.6) };
+        let chevron_color = if st.contrast.is_some() { st.text } else { st.secondary };
         if first > 0
             && let Some((c, _)) = st.layout.items.first() {
                 let mut r = at(&RECT { left: 0, top: 0, right: c.left, bottom: 0 });
@@ -636,8 +676,9 @@ unsafe fn paint(hwnd: HWND, st: &mut State) {
             }
         for (k, (c, chev)) in st.layout.items.iter().enumerate() {
             let (mut cr, mut kr) = (at(c), at(chev));
-            SelectObject(mem, text_font.into());
-            let current = st.contrast.filter(|_| k + 1 == st.layout.items.len());
+            let is_last = k + 1 == st.layout.items.len();
+            SelectObject(mem, if is_last { bold_font } else { text_font }.into());
+            let current = st.contrast.filter(|_| is_last);
             SetTextColor(mem, COLORREF(current.map_or(st.text, |c| c.highlight_text)));
             // Inside the padding, so a trimmed name ends with an ellipsis instead of running into the chevron.
             cr.left += s(8);
@@ -651,11 +692,8 @@ unsafe fn paint(hwnd: HWND, st: &mut State) {
 
         if st.focused
             && let Some((c, _)) = st.focus.checked_sub(first).and_then(|k| st.layout.items.get(k)) {
-                let r = at(c);
-                let i = s(3);
-                SetTextColor(mem, COLORREF(st.text));
-                SetBkColor(mem, COLORREF(st.background));
-                let _ = DrawFocusRect(mem, &RECT { left: r.left + i, top: r.top + i, right: r.right - i, bottom: r.bottom - i });
+                let fill = if st.contrast.is_some() && st.focus + 1 == st.crumbs.len() { st.selection } else { st.surface };
+                crate::theme::focus_ring(mem, &at(c), &st.theme, fill, s(6), dpi as u32);
             }
 
         SelectObject(mem, old_font);

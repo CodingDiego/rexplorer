@@ -64,6 +64,7 @@ under MIT; the MIT text is below. CI fails when this table and `Cargo.lock` disa
 | `memchr` | 2.8.3 | Unlicense OR MIT | Copyright (c) 2015 Andrew Gallant |
 | `regex` | 1.13.1 | MIT OR Apache-2.0 | Copyright (c) 2014 The Rust Project Developers |
 | `regex-automata` | 0.4.18 | MIT OR Apache-2.0 | Copyright (c) 2014 The Rust Project Developers |
+| `regex-lite` | 0.1.9 | MIT OR Apache-2.0 | Copyright (c) 2014 The Rust Project Developers |
 | `regex-syntax` | 0.8.11 | MIT OR Apache-2.0 | Copyright (c) 2014 The Rust Project Developers |
 | `unrar-ng` | 0.7.7, modified: built from `vendor/unrar-ng` with one fix (`VENDORED.md` there) | MIT OR Apache-2.0 | The unrar.rs authors (Danyel Bayraktar, vjoki, ttys3) |
 | `unrar-ng-sys` | 0.7.7 | MIT OR Apache-2.0 (bindings; libunrar as above) | The unrar.rs authors (Danyel Bayraktar, ttys3) |

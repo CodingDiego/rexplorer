@@ -569,6 +569,10 @@ unsafe fn paste_with(hwnd: HWND, menu: &ContextMenu, plan: Vec<undo::Sent>) {
 
 unsafe fn paste(hwnd: HWND) {
     let Ok(root) = ShellFolder::desktop() else { return };
+    // Read again while another program holds the clipboard; said, not dropped, when it never frees it.
+    if dragdrop::clipboard_paths_for_paste().is_none() {
+        return crate::message(hwnd, tr("err.clipboard_busy"));
+    }
     if let Ok(menu) = ContextMenu::for_background(&root, hwnd) {
         paste_with(hwnd, &menu, plan_paste(desktop_dir()));
     }

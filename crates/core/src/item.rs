@@ -1,17 +1,18 @@
 use std::os::windows::ffi::OsStrExt;
 
-use windows::Win32::Foundation::{ERROR_INVALID_NAME, HWND};
-use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_SYSTEM, FILE_FLAGS_AND_ATTRIBUTES, MOVE_FILE_FLAGS, MoveFileExW};
+use windows::Win32::Foundation::{E_ABORT, ERROR_FILE_TOO_LARGE, ERROR_INVALID_NAME, HWND};
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_SYSTEM, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, MOVE_FILE_FLAGS, MoveFileExW};
 use windows::Win32::Foundation::{FILETIME, PROPERTYKEY};
+use windows::Win32::System::Com::IStream;
 use windows::Win32::System::Registry::{RRF_RT_ANY, RegCloseKey, RegGetValueW};
 use windows::Win32::System::SystemServices::{SFGAO_FOLDER, SFGAO_HIDDEN};
 use windows::Win32::System::Variant::{PSTF_UTC, VariantToBoolean, VariantToFileTime, VariantToStringAlloc, VariantToUInt32, VariantToUInt64};
-use windows::Win32::UI::Shell::Common::{SHELLDETAILS, STRRET};
+use windows::Win32::UI::Shell::Common::{ITEMIDLIST, SHELLDETAILS, STRRET};
 use windows::Win32::UI::Shell::{
-    ASSOCF_NONE, ASSOCKEY_CLASS, AssocQueryKeyW, ILCombine, IShellFolder, IShellFolder2, IShellIconOverlay, SHFILEINFOW, SHGDN_FORPARSING, SHGDN_INFOLDER,
-    SHGDN_NORMAL, SHGDNF, SHGFI_PIDL, SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHGetFileInfoW,
+    ASSOCF_NONE, ASSOCKEY_CLASS, AssocQueryKeyW, BHID_Stream, ILCombine, IShellFolder, IShellFolder2, IShellIconOverlay, SHFILEINFOW, SHGDN_FORPARSING, SHGDN_INFOLDER,
+    SHBindToParent, SHGDN_NORMAL, SHGDNF, SHGFI_PIDL, SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHGetFileInfoW, IShellItem, SHCreateItemFromIDList,
 };
-use windows::core::{GUID, HSTRING, Interface, PCWSTR, Result, w};
+use windows::core::{GUID, HSTRING, Interface, PCWSTR, PWSTR, Result, w};
 
 use crate::com::{Pidl, strret_to_string};
 
@@ -46,6 +47,20 @@ pub fn cloud_state(attrs: u32) -> u32 {
 
 pub const CLOUD_ONLINE: u32 = 1;
 pub const CLOUD_PINNED: u32 = 2;
+
+fn attributes(parent: &IShellFolder, child: *const ITEMIDLIST) -> Option<u32> {
+    const PKEY_FILE_ATTRIBUTES: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xB725F130_47EF_101A_A5F1_02608C9EEBAC), pid: 13 };
+    let f2 = parent.cast::<IShellFolder2>().ok()?;
+    unsafe { VariantToUInt32(&f2.GetDetailsEx(child, &PKEY_FILE_ATTRIBUTES).ok()?).ok() }
+}
+
+/// `cloud_state` of the item at `abs`, for the icon views, which draw icons from a PIDL; 0 when its attributes
+/// cannot be read.
+pub fn cloud_state_at(abs: &Pidl) -> u32 {
+    let mut child = std::ptr::null_mut();
+    let Ok(parent) = (unsafe { SHBindToParent::<IShellFolder>(abs.as_ptr(), Some(&mut child)) }) else { return 0 };
+    attributes(&parent, child).map_or(0, cloud_state)
+}
 
 /// The cloud state `icon_index` packs in bits 28-29 when the shell gave no overlay of its own.
 pub fn cloud_of(packed: i32) -> u32 {
@@ -219,12 +234,7 @@ impl ShellItem {
 
     /// FILE_ATTRIBUTE_* from PKEY_FileAttributes (the folder's cached data, no disk read for file system items).
     pub fn file_attributes(&self) -> Option<u32> {
-        const PKEY_FILE_ATTRIBUTES: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xB725F130_47EF_101A_A5F1_02608C9EEBAC), pid: 13 };
-        let f2 = self.parent.cast::<IShellFolder2>().ok()?;
-        unsafe {
-            let v = f2.GetDetailsEx(self.pidl.as_ptr(), &PKEY_FILE_ATTRIBUTES).ok()?;
-            VariantToUInt32(&v).ok()
-        }
+        attributes(&self.parent, self.pidl.as_ptr())
     }
 
     /// Renames the item in place; the shell shows its own error UI on failure. `literal` takes `new_name` as the
@@ -314,9 +324,107 @@ pub fn shows(hidden: bool, protected: bool, show_hidden: bool, show_protected: b
     !hidden || (show_hidden && (!protected || show_protected))
 }
 
+/// Writes at most `max` bytes of the item at absolute `abs` to the new file `to`, read through the stream the item's
+/// folder gives (`BHID_Stream`): how a file of a place that is no file system path (an FTP server) is read. `to` must
+/// not exist (nothing there is ever written over), and while it is written others may only read it. Ends with E_ABORT
+/// once `stop` says so, and with ERROR_FILE_TOO_LARGE for an item of more than `max` bytes (one that grew since it was
+/// listed): a part is no copy. Blocks on the network: never on the window's thread. Returns the bytes written.
+pub fn copy_stream(abs: &Pidl, max: u64, to: &std::path::Path, stop: &dyn Fn() -> bool) -> Result<u64> {
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+    let stream: IStream = unsafe { SHCreateItemFromIDList::<IShellItem>(abs.as_ptr())?.BindToHandler(None, &BHID_Stream)? };
+    let mut out = std::fs::OpenOptions::new().write(true).create_new(true).share_mode(FILE_SHARE_READ.0).open(to)?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    while total < max {
+        if stop() {
+            return Err(E_ABORT.into());
+        }
+        let want = (max - total).min(buf.len() as u64) as u32;
+        let mut got = 0u32;
+        unsafe { stream.Read(buf.as_mut_ptr().cast(), want, Some(&mut got)) }.ok()?;
+        if got == 0 {
+            break;
+        }
+        out.write_all(&buf[..got as usize])?;
+        total += u64::from(got);
+    }
+    if total == max {
+        let mut got = 0u32;
+        unsafe { stream.Read(buf.as_mut_ptr().cast(), 1, Some(&mut got)) }.ok()?;
+        if got > 0 {
+            return Err(ERROR_FILE_TOO_LARGE.to_hresult().into());
+        }
+    }
+    Ok(total)
+}
+
+/// Makes folder `path`, which must not exist yet, for the user this process runs as and the system alone (a protected
+/// list: nothing inherited), so that no other account reads or changes what is put there, even in a temp folder
+/// several accounts share. Fails when `path` exists.
+pub fn private_dir(path: &std::path::Path) -> Result<()> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+    use windows::Win32::Security::{GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows::Win32::Storage::FileSystem::CreateDirectoryW;
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
+        // TOKEN_USER and the SID after it; u64s keep it aligned.
+        let mut buf = [0u64; 64];
+        let mut n = 0u32;
+        let got = GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr().cast()), size_of_val(&buf) as u32, &mut n);
+        let _ = CloseHandle(token);
+        got?;
+        let mut sid = PWSTR::null();
+        ConvertSidToStringSidW((*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid, &mut sid)?;
+        let user = sid.to_string();
+        let _ = LocalFree(Some(HLOCAL(sid.0.cast())));
+        let sddl = HSTRING::from(format!("D:P(A;OICI;FA;;;{})(A;OICI;FA;;;SY)", user?));
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(&sddl, SDDL_REVISION_1, &mut sd, None)?;
+        let sa = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd.0, bInheritHandle: false.into() };
+        let made = CreateDirectoryW(&HSTRING::from(path.as_os_str()), Some(&sa));
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        made
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_private_dir_is_made_fresh_and_its_copies_are_never_written_over() {
+        let dir = std::env::temp_dir().join(format!("rexplorer-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        private_dir(&dir).unwrap();
+        assert!(private_dir(&dir).is_err(), "one that is there already is never taken");
+        // Its list: the user and the system, nothing inherited (icacls marks a protected list with no (I) entries).
+        let out = std::process::Command::new("icacls").arg(&dir).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        let entries: Vec<&str> = text.lines().filter(|l| l.contains("(F)")).collect();
+        assert_eq!(entries.len(), 2, "{text}");
+        assert!(!text.contains("(I)"), "{text}");
+        let _com = crate::com::ComInit::sta();
+        let src = dir.with_extension("src.txt");
+        std::fs::write(&src, "new").unwrap();
+        let mut abs = std::ptr::null_mut();
+        unsafe { windows::Win32::UI::Shell::SHParseDisplayName(&HSTRING::from(src.as_os_str()), None, &mut abs, 0, None) }.unwrap();
+        let pidl = unsafe { Pidl::from_raw(abs) };
+        let file = dir.join("1.txt");
+        std::fs::write(&file, "planted").unwrap();
+        assert!(copy_stream(&pidl, 10, &file, &|| false).is_err(), "a file already there is not written over");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "planted");
+        assert_eq!(copy_stream(&pidl, 10, &dir.join("2.txt"), &|| false).unwrap(), 3);
+        assert_eq!(std::fs::read_to_string(dir.join("2.txt")).unwrap(), "new");
+        assert_eq!(copy_stream(&pidl, 3, &dir.join("3.txt"), &|| false).unwrap(), 3, "exactly the limit");
+        let over = copy_stream(&pidl, 2, &dir.join("4.txt"), &|| false);
+        assert_eq!(over.map_err(|e| e.code()), Err(ERROR_FILE_TOO_LARGE.to_hresult()), "more than the limit is no copy");
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use crate::com::ComInit;
     use crate::folder::ShellFolder;
 

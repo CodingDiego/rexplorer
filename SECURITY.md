@@ -50,6 +50,26 @@ Out of scope:
   from a solid archive (each picture would unpack everything before it).
 - A password in an `ftp://` address is removed before the address is shown or saved: the address bar, tabs, the
   window title, the palette, error messages, the session file and the crash state get it without the password.
+- SFTP (`core/sftp.rs`): ssh.exe is Windows' own, by its absolute path under the system folder, and checks the
+  server's host key on every connection against `%APPDATA%\rexplorer\known_hosts` (first) and the user's own;
+  rexplorer passes `StrictHostKeyChecking=ask` and nothing weaker, so a new key is asked about with its SHA-256
+  fingerprint and a changed one is refused with no way to accept it. The host goes after `--`, the user and port as
+  `-l`/`-p` values, and an address whose host starts with `-` or holds anything but letters, digits, `.`, `-`, `_` (or
+  an IPv6 address in brackets) never reaches ssh. The user name passes rexplorer's own allow-list (letters, digits,
+  `.`, `_`, `-` not first, `@`, `\` not last), so no shell character reaches a `%r` in the user's ssh config. Passwords and passphrases are asked by rexplorer.exe itself in its
+  askpass mode (selected only by the ssh child's environment), written to ssh's pipe and zeroed; they are never on a
+  command line, in the environment, a file, the log or an address (an `sftp://user:password@` address is refused).
+  Server replies are bounded (256 KiB a packet, 100,000 rows a folder, 64 folders deep) before anything is
+  allocated, at most one reply waits to be read (a packet nobody asked for ends the session, nothing piles up), a
+  reply to no request ends the session, and a listed name is kept only if Windows can hold it as one
+  path step (the archive rule, plus `/`, `\` and the characters Windows refuses). Links are never followed by a
+  recursive copy or delete. What is fetched to open, preview or copy goes to a folder made for that run, under a
+  name that cannot be made ahead of it and for this user and the system alone (`item::private_dir`), and is removed
+  on exit. Every write and every reply times out (60 s). Each session's ssh.exe is started
+  suspended, put in a job of its own that ends with rexplorer (even after a crash), and only then run, so the askpass
+  prompt and any ProxyCommand it starts end with the session too; if it cannot join the job it is ended and nothing
+  connects. Closing the window ends transfers and sessions within seconds. Downloaded copies, a folder's files
+  included, carry Mark-of-the-Web.
 - Every file in `%APPDATA%\rexplorer` is replaced whole (written beside it, then renamed), so a crash or two windows
   writing at once never leave half a file.
 - Preview handlers run out of process (`prevhost.exe`) and are not used for files from the Internet zone.

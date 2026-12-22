@@ -1,7 +1,6 @@
-# rexplorer vs Windows Explorer folder windows, same event for both: the clock stops when the folder's rows are on
-# screen (rexplorer: its list count, which is set together with the rows; Explorer: ink in its view's row slots, since
-# its status bar count lags the rows). Windows PowerShell 5.1.
-# Prints a markdown table and writes it to scripts\bench-results.md. Runs serially; each case is 1 warm-up + -Runs measured.
+# Windows PowerShell 5.1. Time complete counts from launch (rexplorer ListView, Explorer status bar).
+# Record Explorer's first painted rows separately. The status bar can lag the first paint.
+# Prints a markdown table and writes it to scripts\bench-folders.md. Runs serially; each case is 1 warm-up + -Runs measured.
 #   -Runs <n>      measured runs per case (default 7)
 #   -ShotDir <d>   also saves one PrintWindow capture per program and case (the first measured run, taken once the
 #                  folder is fully listed) to check the window reached the right folder
@@ -15,7 +14,7 @@ $ErrorActionPreference = 'Stop'
 $Root = Split-Path $PSScriptRoot -Parent
 $Exe = Join-Path $Root 'target\release\rexplorer.exe'
 $ExplorerExe = Join-Path $env:SystemRoot 'explorer.exe'
-$Out = Join-Path $PSScriptRoot 'bench-results.md'
+$Out = Join-Path $PSScriptRoot 'bench-folders.md'
 if (-not (Test-Path $Exe)) { throw "build first: cargo build --release ($Exe)" }
 Add-Type -AssemblyName System.Drawing, UIAutomationClient, UIAutomationTypes
 Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
@@ -160,11 +159,27 @@ function Wait-ExplorerRows($hwnd, $sw, $limitMs, $notView) {
 }
 function Save-Shot($hwnd, $name) { if ($ShotDir) { New-Item -ItemType Directory -Path $ShotDir -Force | Out-Null; [B]::Shot($hwnd, (Join-Path $ShotDir "$name.png")) } }
 
-$RexAppData = Join-Path $env:TEMP "rexplorer-bench-appdata-$PID"
+$Work = Join-Path ([IO.Path]::GetFullPath($Work)) ([guid]::NewGuid().ToString('N'))
+$RexAppData = Join-Path $Work 'profile'
+$explorerShell = New-Object -ComObject Shell.Application
+# Only navigate or close windows whose folder is one of this run's scratch directories.
+function Test-BenchWindow($h, $path) {
+  foreach ($win in $explorerShell.Windows()) {
+    try {
+      if ([long]$win.HWND -eq $h) {
+        $actual = [string]$win.Document.Folder.Self.Path
+        if ($path) { return $actual -eq $path }
+        return $actual.StartsWith(($Work + '\'), [StringComparison]::OrdinalIgnoreCase)
+      }
+    } catch {}
+  }
+  $false
+}
 function Start-Rex($folder) {
   $psi = New-Object Diagnostics.ProcessStartInfo $Exe
   $psi.Arguments = '"' + $folder + '"'; $psi.UseShellExecute = $false
   $psi.EnvironmentVariables['APPDATA'] = $RexAppData
+  $psi.EnvironmentVariables['LOCALAPPDATA'] = $RexAppData
   $psi
 }
 # One rexplorer open: process start -> visible top-level window whose list holds `expected` rows. Returns ms and MB.
@@ -173,7 +188,7 @@ function Measure-RexOpen($folder, $expected, $shot) {
   $sw = [Diagnostics.Stopwatch]::StartNew(); $p = [Diagnostics.Process]::Start($psi)
   try {
     $main = 0; $list = 0; $ms = -1; $win = -1
-    while ($sw.ElapsedMilliseconds -lt 30000) {
+    while ($sw.ElapsedMilliseconds -lt 120000) {
       if ($main -eq 0) { $main = [B]::OfProcess($p.Id); if ($main -ne 0) { $win = $sw.Elapsed.TotalMilliseconds } }
       elseif ($list -eq 0) { $list = [B]::Child($main, 'SysListView32') }
       elseif ([B]::Count($list) -eq $expected) { $ms = $sw.Elapsed.TotalMilliseconds; break }
@@ -185,7 +200,7 @@ function Measure-RexOpen($folder, $expected, $shot) {
   } finally { try { $p.Kill(); $p.WaitForExit(3000) | Out-Null } catch {} }
 }
 # One Explorer open: explorer.exe <folder> -> a new visible CabinetWClass window with rows on screen (then its status
-# bar must reach `expected` items, untimed).
+# bar must reach the expected count on the same stopwatch).
 # Memory is the private working set of the explorer.exe that owns the window. When that process is new (here every
 # folder window gets its own /factory host) it is the whole process; when it existed before the open (a window
 # hosted by the desktop process) it is the growth over the open. `fresh` says which.
@@ -195,20 +210,20 @@ function Measure-ExplorerOpen($folder, $expected, $shot) {
   $psi.Arguments = '"' + $folder + '"'; $psi.UseShellExecute = $false
   $sw = [Diagnostics.Stopwatch]::StartNew(); $null = [Diagnostics.Process]::Start($psi)
   $h = 0
-  while ($h -eq 0 -and $sw.ElapsedMilliseconds -lt 30000) { foreach ($w in [B]::ByClass('CabinetWClass')) { if ($known -notcontains $w) { $h = $w; break } } }
-  if ($h -eq 0) { return @{ ms = -1; mb = -1; hwnd = 0; win = -1; fresh = $false } }
+  while ($h -eq 0 -and $sw.ElapsedMilliseconds -lt 120000) { foreach ($w in [B]::ByClass('CabinetWClass')) { if ($known -notcontains $w) { $h = $w; break } } }
+  if ($h -eq 0) { return @{ ms = -1; first = -1; mb = -1; hwnd = 0; win = -1; fresh = $false } }
   $win = $sw.Elapsed.TotalMilliseconds
-  $ms = (Wait-ExplorerRows $h $sw 30000 0).ms
-  # The status bar count arrives after the rows; it is not timed, it confirms the window shows the whole folder.
-  if ($ms -ge 0 -and (Wait-Explorer $h $expected ([Diagnostics.Stopwatch]::StartNew()) 30000) -lt 0) { $ms = -1 }
+  $first = (Wait-ExplorerRows $h $sw 120000 0).ms
+  $ms = Wait-Explorer $h $expected $sw 120000
+  if (-not (Test-BenchWindow $h $folder)) { throw 'New Explorer window does not show the benchmark directory' }
   if ($ms -ge 0 -and $shot) { Save-Shot $h $shot }
   Start-Sleep -Milliseconds 1500
   $mb = -1; $owner = [int][B]::Pid($h); $fresh = -not $pre.ContainsKey($owner)
   if ($ms -ge 0) { $post = Get-Pws 'explorer'; $base = 0; if (-not $fresh) { $base = $pre[$owner] }; $mb = $post[$owner] - $base }
-  @{ ms = $ms; mb = $mb; hwnd = $h; win = $win; fresh = $fresh }
+  @{ ms = $ms; first = $first; mb = $mb; hwnd = $h; win = $win; fresh = $fresh }
 }
 function Close-Explorer($h) {
-  if ($h -eq 0) { return }
+  if ($h -eq 0 -or -not (Test-BenchWindow $h $null)) { return }
   [B]::Close($h); $sw = [Diagnostics.Stopwatch]::StartNew()
   while ([B]::Alive($h) -and $sw.ElapsedMilliseconds -lt 5000) { Start-Sleep -Milliseconds 50 }
 }
@@ -226,7 +241,9 @@ function Ratio($a, $b) { if ($a.n -eq 0 -or $b.n -eq 0 -or $b.med -le 0) { '-' }
 $cases = @(
   @{ key = 'small'; dir = 'small-200'; n = 200 },
   @{ key = 'mid'; dir = 'files-1000'; n = 1000 },
-  @{ key = 'big'; dir = 'files-20000'; n = 20000 })
+  @{ key = 'ten'; dir = 'files-10000'; n = 10000 },
+  @{ key = 'big'; dir = 'files-20000'; n = 20000 },
+  @{ key = 'hundred'; dir = 'files-100000'; n = 100000 })
 $navN = 5000
 $res = @{}
 $expFresh = 0; $expOpens = 0
@@ -247,7 +264,7 @@ try {
 
   foreach ($c in $cases) {
     $folder = Join-Path $Work $c.dir
-    $r = @{ rex = @(); rexMb = @(); exp = @(); expMb = @(); rexWin = @(); expWin = @() }
+    $r = @{ rex = @(); rexMb = @(); exp = @(); expMb = @(); rexWin = @(); expWin = @(); first = @() }
     Write-Host "open $($c.n): warm-up + $Runs runs"
     for ($i = 0; $i -le $Runs; $i++) {
       $shot = $null; if ($i -eq 1) { $shot = "open-$($c.key)" }
@@ -258,7 +275,7 @@ try {
       if ($b.hwnd) { $null = $openWindows.Add($b.hwnd); Close-Explorer $b.hwnd }
       Start-Sleep -Milliseconds 700
       if ($i -eq 0) { continue }
-      $r.rexWin += $a.win; $r.expWin += $b.win; $r.rex += $a.ms; $r.rexMb += $a.mb; $r.exp += $b.ms; $r.expMb += $b.mb
+      $r.first += $b.first; $r.rexWin += $a.win; $r.expWin += $b.win; $r.rex += $a.ms; $r.rexMb += $a.mb; $r.exp += $b.ms; $r.expMb += $b.mb
       $expOpens++; if ($b.fresh) { $expFresh++ }
       Write-Host ("  run {0}: rexplorer {1:N0} ms {2:N1} MB | Explorer {3:N0} ms {4:N1} MB (new process: {5})" -f $i, $a.ms, $a.mb, $b.ms, $b.mb, $b.fresh)
     }
@@ -284,7 +301,7 @@ try {
       [B]::Command($main, 5); Start-Sleep -Milliseconds 300
       [B]::SetText($addr, $path)
       $sw = [Diagnostics.Stopwatch]::StartNew(); [B]::Command($main, 7)
-      while ([B]::Count($list) -ne $expected) { if ($sw.ElapsedMilliseconds -gt 30000) { return -1 } }
+      while ([B]::Count($list) -ne $expected) { if ($sw.ElapsedMilliseconds -gt 120000) { return -1 } }
       $sw.Elapsed.TotalMilliseconds
     }
     $sw = [Diagnostics.Stopwatch]::StartNew(); while ([B]::Count($list) -ne $cases[0].n -and $sw.ElapsedMilliseconds -lt 10000) { }
@@ -309,12 +326,13 @@ try {
     for ($t = 0; $t -lt 100 -and -not $win; $t++) { foreach ($w in $shell.Windows()) { try { if ([int64]$w.HWND -eq $h) { $win = $w } } catch {} }; if (-not $win) { Start-Sleep -Milliseconds 50 } }
     if (-not $win) { throw 'Shell.Application does not list the new window' }
     function Go-Explorer($path, $expected) {
+      if (-not (Test-BenchWindow $h $null)) { throw 'Benchmark window changed folders' }
       $sw = [Diagnostics.Stopwatch]::StartNew(); $win.Navigate2($path)
-      $rows = Wait-ExplorerRows $h $sw 30000 $script:expView; $script:expView = $rows.view
-      if ($rows.ms -ge 0 -and (Wait-Explorer $h $expected ([Diagnostics.Stopwatch]::StartNew()) 30000) -lt 0) { return -1 }
-      $rows.ms
+      $rows = Wait-ExplorerRows $h $sw 120000 $script:expView; $script:expView = $rows.view
+      Wait-Explorer $h $expected $sw 120000
     }
     $null = Wait-Explorer $h $cases[0].n ([Diagnostics.Stopwatch]::StartNew()) 10000
+    if (-not (Test-BenchWindow $h $small)) { throw 'Unexpected folder in the navigation window' }
     $script:expView = [B]::Descendant($h, 'SHELLDLL_DefView')
     for ($i = 0; $i -le $Runs; $i++) {
       $ms = Go-Explorer $target $navN
@@ -328,7 +346,7 @@ try {
 finally {
   foreach ($h in $openWindows) { if ([B]::Alive($h)) { Close-Explorer $h } }
   Start-Sleep -Milliseconds 300
-  Remove-Item $RexAppData -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $RexAppData -Recurse -Force -ErrorAction SilentlyContinue
   # Only the folders this run fills: -Work may be a folder the caller already uses.
   if (-not $KeepFiles) {
     foreach ($d in ($cases | ForEach-Object { $_.dir }) + "files-$navN") { Remove-Item -LiteralPath (Join-Path $Work $d) -Recurse -Force -ErrorAction SilentlyContinue }
@@ -346,10 +364,14 @@ $rows = @(
   @('First window visible, 200-file folder (ms)', $res.small.rexWin, $res.small.expWin, 'N0'),
   @('Open a 200-file folder (ms)', $res.small.rex, $res.small.exp, 'N0'),
   @('Open a 1,000-file folder (ms)', $res.mid.rex, $res.mid.exp, 'N0'),
+  @('Open a 10,000-file folder (ms)', $res.ten.rex, $res.ten.exp, 'N0'),
   @('Open a 20,000-file folder (ms)', $res.big.rex, $res.big.exp, 'N0'),
+  @('Open a 100,000-file folder (ms)', $res.hundred.rex, $res.hundred.exp, 'N0'),
   @("Navigate 200 -> $navN files in the open window (ms)", $res.nav.rex, $res.nav.exp, 'N0'),
   @('Private working set after opening 200 files (MB)', $res.small.rexMb, $res.small.expMb, 'N1'),
   @('Private working set after opening 1,000 files (MB)', $res.mid.rexMb, $res.mid.expMb, 'N1'),
+  @('Private working set after opening 10,000 files (MB)', $res.ten.rexMb, $res.ten.expMb, 'N1'),
+  @('Private working set after opening 100,000 files (MB)', $res.hundred.rexMb, $res.hundred.expMb, 'N1'),
   @('Private working set after opening 20,000 files (MB)', $res.big.rexMb, $res.big.expMb, 'N1'))
 $md = New-Object Collections.ArrayList
 $null = $md.Add("Machine: $($cpu.Name.Trim()), $($cpu.NumberOfLogicalProcessors) logical cores, $ram GB RAM, Windows $($os.Version); Explorer $expVer; rexplorer.exe built $($rexInfo.LastWriteTime.ToString('yyyy-MM-dd HH:mm')) ($([math]::Round($rexInfo.Length / 1KB)) KB); run $(Get-Date -Format 'yyyy-MM-dd'), $Runs runs per cell after 1 warm-up, median (min-max).")
@@ -362,5 +384,14 @@ foreach ($r in $rows) {
 }
 $null = $md.Add('')
 $null = $md.Add("Explorer windows hosted by a new explorer.exe process (memory = that whole process): $expFresh of $expOpens measured opens; the rest are the growth of an existing process.")
+$null = $md.Add('')
+$null = $md.Add('Folder times end at the full item count in the rexplorer list or the Explorer status bar. Explorer can draw rows before the count arrives. First paint uses a pixel threshold and is approximate.')
+$null = $md.Add('')
+$null = $md.Add('| Files | Explorer first rows (ms) | Complete counts measured (rexplorer / Explorer) |')
+$null = $md.Add('|---:|---:|---:|')
+foreach ($c in $cases) {
+  $r = $res[$c.key]
+  $null = $md.Add(('| {0:N0} | {1} | {2} / {3} |' -f $c.n, (Cell (Stat $r.first) 'N0'), (Stat $r.rex).n, (Stat $r.exp).n))
+}
 $md | Set-Content -Path $Out -Encoding UTF8
 $md

@@ -45,13 +45,14 @@ fn scale(v: i32, dpi: u32) -> i32 {
     (v * dpi as i32 + 48) / 96
 }
 
+/// The bar's height at display `dpi`: 28 px, or the measured line plus 8.
 pub fn height(dpi: u32) -> i32 {
-    scale(BASE_HEIGHT, dpi)
+    crate::theme::band(BASE_HEIGHT, 8, dpi)
 }
 
 /// The two buttons' rectangles (client coordinates) in a bar `w` by `h`: squares at the right end, Details first.
 fn button_rects(w: i32, h: i32, dpi: u32) -> [RECT; 2] {
-    let (side, gap, pad) = ((h - 2 * scale(3, dpi)).max(1), scale(2, dpi), scale(PAD, dpi));
+    let (side, gap, pad) = (side(h, dpi), scale(2, dpi), scale(PAD, dpi));
     let top = (h - side) / 2;
     let right = |i: i32| w - pad - i * (side + gap);
     [1, 0].map(|i| RECT { left: right(i) - side, top, right: right(i), bottom: top + side })
@@ -59,8 +60,12 @@ fn button_rects(w: i32, h: i32, dpi: u32) -> [RECT; 2] {
 
 /// The room the buttons take at the right end beside the margin, so the texts stay clear of them.
 fn buttons_room(h: i32, dpi: u32) -> i32 {
-    let side = (h - 2 * scale(3, dpi)).max(1);
-    2 * side + scale(2, dpi) + scale(PAD, dpi)
+    2 * side(h, dpi) + scale(2, dpi) + scale(PAD, dpi)
+}
+
+/// A view button's square side in a bar `h` high: 6 px shorter than the bar, from 22 to 36 px.
+fn side(h: i32, dpi: u32) -> i32 {
+    scale(36, dpi).min(scale(22, dpi).max(h - scale(6, dpi))).min(h).max(1)
 }
 
 pub fn format_size(bytes: u64) -> String {
@@ -321,13 +326,19 @@ unsafe fn paint(hwnd: HWND, st: &State) {
     crate::theme::draw_text(mem, &st.right, &mut rr, flags | DT_RIGHT);
     crate::theme::draw_text(mem, &st.left, &mut lr, flags | DT_CENTER);
     if st.buttons {
-        // The glyphs grow with the text size, as the bar and its buttons do.
-        let glyphs = crate::theme::icon_font(crate::theme::text_dpi(dpi), 14);
+        // The command glyph size less 2 (theme::glyph_px): they grow a little with the text, never past it.
+        let glyphs = crate::theme::icon_font(dpi, crate::theme::glyph_px() - 2);
         SelectObject(mem, glyphs.into());
         for (i, (r, &(_, _, _, glyph))) in button_rects(w, h, dpi).iter().zip(&BUTTONS).enumerate() {
             let on = st.active == Some(i);
             if on || st.hot == Some(i) {
                 crate::theme::fill_round(mem, r, if on { st.theme.selection } else { crate::theme::pressed(&st.theme) }, scale(4, dpi));
+            }
+            // The active view's mark beside its fill: a 2 px accent line along the lower edge.
+            if on {
+                let inset = scale(12, dpi).min((r.right - r.left) / 5);
+                let bar = RECT { left: r.left + inset, top: r.bottom - scale(2, dpi).max(1), right: r.right - inset, bottom: r.bottom };
+                crate::theme::fill_round(mem, &bar, crate::theme::on_selection(&st.theme, st.theme.accent), 0);
             }
             SetTextColor(mem, COLORREF(if on { crate::theme::on_selection(&st.theme, st.theme.text) } else { st.theme.secondary_text }));
             let mut gr = *r;

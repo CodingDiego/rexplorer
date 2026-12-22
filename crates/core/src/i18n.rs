@@ -12,8 +12,9 @@ pub const ES: &str = include_str!("lang/es.ini");
 pub const AR: &str = include_str!("lang/ar.ini");
 pub const BUILTIN: [(&str, &str); 3] = [("en", EN), ("es", ES), ("ar", AR)];
 /// First segment of every key.
-pub const AREAS: [&str; 19] =
-    ["menu", "tb", "status", "group", "col", "home", "side", "fo", "conn", "pal", "preview", "tabs", "desk", "dlg", "err", "num", "cli", "inst", "reg"];
+pub const AREAS: [&str; 23] = [
+    "menu", "tb", "status", "group", "col", "home", "side", "fo", "conn", "pal", "preview", "tabs", "desk", "dlg", "err", "num", "cli", "inst", "reg", "usage", "dual", "sync", "compare",
+];
 
 pub struct Table {
     map: HashMap<String, String>,

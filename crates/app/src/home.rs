@@ -365,7 +365,7 @@ pub fn build(folder: &ShellFolder, items: &[ShellItem]) -> Content {
 
 const PAD: i32 = 20;
 const TITLE_H: i32 = 36;
-const TILE_W: i32 = 280;
+const TILE_W: i32 = 240;
 const TILE_H: i32 = 72;
 const GAP: i32 = 8;
 const SECTION_GAP: i32 = 20;
@@ -393,39 +393,59 @@ pub struct Layout {
     pub height: i32,
 }
 
-pub fn layout(width: i32, tiles: usize, rows: usize, pill_ws: &[i32], dpi: u32) -> Layout {
-    let s = |v: i32| scale(v, dpi);
-    let (left, right) = (s(PAD), (width - s(PAD)).max(s(PAD) + 1));
-    let mut y = s(PAD);
-    let title = RECT { left, top: y, right, bottom: y + s(TITLE_H) };
-    y = title.bottom + s(4);
-    // A pane narrower than one tile (a large text size in a small window) gets one tile per row, as wide as it is.
-    let tile_w = s(TILE_W).min(right - left);
-    let per_row = ((right - left + s(GAP)) / (tile_w + s(GAP))).max(1) as usize;
+/// The page at display `dpi`, `pct` percent text size and a measured text `line` (physical px). Whitespace follows
+/// the display scale only: 20 px of padding (12 on a narrow page or past 150 % text), tiles 240 to 300 px wide by the
+/// text size, as many per row as fit, stretched evenly up to 340; a tile is as tall as its two lines need. The
+/// pills, header and rows hold text and follow the text size.
+pub fn layout(width: i32, tiles: usize, rows: usize, pill_ws: &[i32], dpi: u32, pct: u32, line: i32) -> Layout {
+    let d = |v: i32| scale(v, dpi);
+    let s = |v: i32| scale(v, (dpi * pct + 50) / 100);
+    let pad = if width * 96 / dpi.max(1) as i32 <= 600 || pct > 150 { d(12) } else { d(PAD) };
+    let (left, right) = (pad, (width - pad).max(pad + 1));
+    let mut y = pad;
+    // The title is 13 pt to the body's 10.
+    let title = RECT { left, top: y, right, bottom: y + d(TITLE_H).max(line * 13 / 10 + d(8)) };
+    y = title.bottom + d(4);
+    let inner = right - left;
+    let target = d((TILE_W + 48 * (pct as i32 - 100) / 100).clamp(TILE_W, 300));
+    let per_row = ((inner + d(GAP)) / (target + d(GAP))).max(1);
+    let tile_w = ((inner - (per_row - 1) * d(GAP)) / per_row).clamp(1, d(340));
+    let tile_h = d(TILE_H).max(d(16) + 2 * line + d(4));
     let tile_rects: Vec<RECT> = (0..tiles)
         .map(|i| {
-            let (c, r) = ((i % per_row) as i32, (i / per_row) as i32);
-            let (x, top) = (left + c * (tile_w + s(GAP)), y + r * (s(TILE_H) + s(GAP)));
-            RECT { left: x, top, right: x + tile_w, bottom: top + s(TILE_H) }
+            let (c, r) = (i as i32 % per_row, i as i32 / per_row);
+            let (x, top) = (left + c * (tile_w + d(GAP)), y + r * (tile_h + d(GAP)));
+            RECT { left: x, top, right: x + tile_w, bottom: top + tile_h }
         })
         .collect();
-    y = tile_rects.last().map_or(y, |r| r.bottom) + s(SECTION_GAP);
+    y = tile_rects.last().map_or(y, |r| r.bottom) + d(SECTION_GAP);
     let mut x = left;
     let pills: Vec<RECT> = pill_ws
         .iter()
         .map(|&w| {
             let r = RECT { left: x, top: y, right: x + w, bottom: y + s(PILL_H) };
-            x = r.right + s(GAP);
+            x = r.right + d(GAP);
             r
         })
         .collect();
-    y += s(PILL_H) + s(8);
+    y += s(PILL_H) + d(8);
     let header = RECT { left, top: y, right, bottom: y + s(HEADER_H) };
     y = header.bottom;
     let row_rects: Vec<RECT> = (0..rows as i32).map(|i| RECT { left, top: y + i * s(ROW_H), right, bottom: y + (i + 1) * s(ROW_H) }).collect();
     let empty = RECT { left, top: y, right, bottom: y + if rows == 0 { s(ROW_H) } else { 0 } };
     y = row_rects.last().map_or(empty.bottom, |r| r.bottom);
-    Layout { title, tiles: tile_rects, per_row, pills, header, rows: row_rects, empty, height: y + s(PAD) }
+    Layout { title, tiles: tile_rects, per_row: per_row as usize, pills, header, rows: row_rects, empty, height: y + pad }
+}
+
+/// A tile's name line, subtitle line and pin slot: the two lines (4 apart) centred as a block 62 px from the tile's
+/// leading edge, the pin's 20 px slot 12 from its trailing edge when `pinned`.
+fn tile_parts(r: RECT, dpi: u32, line: i32, pinned: bool) -> [RECT; 3] {
+    let d = |v: i32| scale(v, dpi);
+    let top = r.top + (r.bottom - r.top - (2 * line + d(4))) / 2;
+    let pin = RECT { left: r.right - d(32), top: r.top, right: r.right - d(12), bottom: r.bottom };
+    let right = if pinned { pin.left - d(4) } else { r.right - d(12) };
+    let left = r.left + d(62);
+    [RECT { left, top, right, bottom: top + line }, RECT { left, top: top + line + d(4), right, bottom: top + 2 * line + d(4) }, pin]
 }
 
 /// Left edge of each table column in `left..right`: the name takes 45%, the others share the rest.
@@ -1040,8 +1060,7 @@ unsafe fn current_layout(hwnd: HWND, s: &State) -> Layout {
     let mut wr = RECT::default();
     let _ = GetWindowRect(hwnd, &mut wr);
     let width = wr.right - wr.left - GetSystemMetricsForDpi(SM_CXVSCROLL, dpi);
-    // Every box on the page holds text: the whole layout follows the text size.
-    layout(width, s.content.tiles.len(), s.shown.len(), &pill_widths(hwnd, s), theme::text_dpi(dpi))
+    layout(width, s.content.tiles.len(), s.shown.len(), &pill_widths(hwnd, s), dpi, theme::text_scale(), theme::line(dpi))
 }
 
 /// Content rectangle of entry `e`.
@@ -1057,7 +1076,9 @@ unsafe fn name_rect(hwnd: HWND, s: &State, e: usize) -> RECT {
     let r = entry_rect(&l, n, e);
     let sc = |v| scale(v, dpi);
     let (left, top, right, bottom) = if e < n {
-        (r.left + sc(62), r.top + sc(8), r.right - sc(8), r.top + sc(32))
+        let raw = GetDpiForWindow(hwnd);
+        let name = tile_parts(r, raw, theme::line(raw), s.content.tiles[e].pinned)[0];
+        (name.left, name.top, name.right, name.bottom)
     } else {
         let cols = column_lefts(r.left, r.right, s.content.columns.len().max(1));
         (r.left + sc(42), r.top + sc(4), cols.get(1).copied().unwrap_or(r.right) - sc(8), r.top + sc(26))
@@ -1722,17 +1743,6 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
     let focused = GetFocus() == hwnd;
     let picked = |e: usize| s.selected.get(e) == Some(&true);
     // Contrast: the keyboard focus is a rectangle, hover an outline, selection always the full HIGHLIGHT.
-    let hot = |dc: HDC, e: usize, r: &RECT, radius: i32| {
-        if s.hover == Some(e) && !picked(e) {
-            theme::hot_outline(dc, r, t, radius, dpi);
-        }
-        // A selected entry shows its fill; the outline marks one Ctrl+arrows moved to without selecting (always in a contrast theme).
-        if focused && s.pill.is_none() && s.focus == Some(e) && (t.contrast.is_some() || !picked(e)) {
-            SetTextColor(dc, COLORREF(t.text));
-            SetBkColor(dc, COLORREF(t.surface));
-            let _ = DrawFocusRect(dc, r);
-        }
-    };
     let fill_for = |e: usize| -> Option<u32> {
         if picked(e) {
             Some(if focused || t.contrast.is_some() { t.selection } else { theme::blend(t.selection, t.surface, 0.4) })
@@ -1740,6 +1750,21 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
             Some(theme::hover(t))
         } else {
             None
+        }
+    };
+    let hot = |dc: HDC, e: usize, r: &RECT, radius: i32| {
+        if s.hover == Some(e) && !picked(e) {
+            theme::hot_outline(dc, r, t, radius, dpi);
+        }
+        // The keyboard entry: the shared focus ring on its own fill, selected or not (a rectangle in a contrast theme).
+        if focused && s.pill.is_none() && s.focus == Some(e) {
+            if t.contrast.is_some() {
+                SetTextColor(dc, COLORREF(t.text));
+                SetBkColor(dc, COLORREF(t.surface));
+                let _ = DrawFocusRect(dc, r);
+            } else {
+                theme::focus_ring(dc, r, t, fill_for(e).unwrap_or(t.surface), radius, dpi);
+            }
         }
     };
 
@@ -1762,7 +1787,7 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
         }
         hot(dc, i, &r, sc(8));
         let sel = |c: u32| if picked(i) { theme::on_selection(t, c) } else { c };
-        let (icon, x) = (scale(40, dpi), r.left + sc(12));
+        let (icon, x) = (scale(40, dpi), r.left + scale(12, dpi));
         let iy = r.top + (r.bottom - r.top - icon) / 2;
         match s.icon(i) {
             Some(b) => draw_bitmap(dc, b, x, iy, icon),
@@ -1774,16 +1799,16 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
                 }
             }
         }
-        let tx = r.left + sc(62);
+        let [name, sub, pin] = tile_parts(r, dpi, theme::line(dpi), e.pinned);
         SelectObject(dc, s.fonts.bold.into());
         SetTextColor(dc, COLORREF(sel(t.text)));
-        text(dc, &e.name, RECT { left: tx, top: r.top + sc(8), right: r.right - sc(8), bottom: r.top + sc(32) }, one);
+        text(dc, &e.name, name, one);
         SelectObject(dc, ui.into());
         SetTextColor(dc, COLORREF(sel(t.secondary_text)));
-        text(dc, &e.subtitle, RECT { left: tx, top: r.top + sc(30), right: r.right - sc(8), bottom: r.top + sc(50) }, one);
+        text(dc, &e.subtitle, sub, one);
         if e.pinned {
             SelectObject(dc, s.fonts.small_glyph.into());
-            text(dc, "\u{E718}", RECT { left: tx, top: r.top + sc(50), right: tx + sc(14), bottom: r.top + sc(64) }, one);
+            text(dc, "\u{E718}", pin, one | DT_CENTER);
         }
     }
 
@@ -1791,15 +1816,23 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
     SelectObject(dc, ui.into());
     for (i, (p, (f, label, _))) in l.pills.iter().zip(PILLS).enumerate() {
         let p = dy(*p);
-        if f == s.filter {
+        let on = f == s.filter;
+        if on {
             theme::fill_round(dc, &p, t.selection, (p.bottom - p.top) / 2);
+            // The active filter's mark beside its fill: a 2 px accent line along the lower edge.
+            let inset = sc(12).min((p.right - p.left) / 5).max((p.bottom - p.top) / 2);
+            theme::fill_round(dc, &RECT { left: p.left + inset, top: p.bottom - sc(2).max(1), right: p.right - inset, bottom: p.bottom }, theme::on_selection(t, t.accent), 0);
         }
-        SetTextColor(dc, COLORREF(if f == s.filter { theme::on_selection(t, t.text) } else { t.secondary_text }));
+        SetTextColor(dc, COLORREF(if on { theme::on_selection(t, t.text) } else { t.secondary_text }));
         text(dc, tr(label), p, one | DT_CENTER);
         if focused && s.pill == Some(i) {
-            SetTextColor(dc, COLORREF(t.text));
-            SetBkColor(dc, COLORREF(t.surface));
-            let _ = DrawFocusRect(dc, &RECT { left: p.left + 1, top: p.top + 1, right: p.right - 1, bottom: p.bottom - 1 });
+            if t.contrast.is_some() {
+                SetTextColor(dc, COLORREF(t.text));
+                SetBkColor(dc, COLORREF(t.surface));
+                let _ = DrawFocusRect(dc, &RECT { left: p.left + 1, top: p.top + 1, right: p.right - 1, bottom: p.bottom - 1 });
+            } else {
+                theme::focus_ring(dc, &p, t, if on { t.selection } else { t.surface }, (p.bottom - p.top) / 2, dpi);
+            }
         }
     }
     let header = dy(l.header);
@@ -2004,11 +2037,28 @@ mod tests {
         assert_eq!(parent_label(r"C:\Users\vé\ñ\a.txt", r"C:\Users\v"), r"C:\Users\vé\ñ");
     }
 
+    /// `layout` at 100 % text with a 17 px line.
+    fn layout5(width: i32, tiles: usize, rows: usize, pill_ws: &[i32], dpi: u32) -> Layout {
+        layout(width, tiles, rows, pill_ws, dpi, 100, 17 * dpi as i32 / 96)
+    }
+
+    #[test]
+    fn large_text_keeps_tiles_and_whitespace_small() {
+        // The audit's Home at 225 % (120 DPI, a 49 px line): 12 px padding, tiles 300 * 1.25 target, two lines tall.
+        let l = layout(800, 4, 0, &[], 120, 225, 49);
+        assert_eq!((l.tiles[0].left, l.title.bottom - l.title.top), (15, 73));
+        assert_eq!(l.per_row, 2);
+        assert_eq!(l.tiles[0].bottom - l.tiles[0].top, 20 + 98 + 5);
+        // A tile's lines stay inside it, the pin slot after them.
+        let [name, sub, pin] = tile_parts(l.tiles[0], 120, 49, true);
+        assert!(name.top >= l.tiles[0].top && sub.bottom <= l.tiles[0].bottom && name.right < pin.left && pin.right < l.tiles[0].right);
+    }
+
     #[test]
     fn layout_wraps_tiles_and_stacks_sections() {
-        // 2 * 20 padding + 3 tiles of 280 with gaps of 8: 896 px hold three per row.
-        let l = layout(956, 4, 2, &[80, 90, 70], 96);
-        assert_eq!((l.tiles[0].left, l.tiles[2].left, l.tiles[3].left), (20, 596, 20));
+        // 2 * 20 padding: 916 px hold three 240 px targets, stretched to 300 each with gaps of 8.
+        let l = layout5(956, 4, 2, &[80, 90, 70], 96);
+        assert_eq!((l.tiles[0].left, l.tiles[2].left, l.tiles[3].left), (20, 636, 20));
         assert_eq!(l.tiles[3].top, l.tiles[0].bottom + 8);
         assert_eq!(l.pills[0].top, l.tiles[3].bottom + 20);
         assert_eq!((l.pills[0].right - l.pills[0].left, l.pills[1].left, l.pills[2].left), (80, 108, 206), "side by side, 8 apart");
@@ -2016,23 +2066,23 @@ mod tests {
         assert_eq!(l.rows[1].bottom - l.rows[1].top, 48);
         assert_eq!(l.height, l.rows[1].bottom + 20);
         // Too narrow for one: still one per row.
-        let l = layout(200, 2, 0, &[80], 96);
-        assert_eq!((l.tiles[1].left, l.tiles[1].top), (20, l.tiles[0].bottom + 8));
-        assert_eq!((l.tiles[0].left, l.tiles[0].right), (20, 180), "and no wider than the pane, inside its padding");
+        let l = layout5(200, 2, 0, &[80], 96);
+        assert_eq!((l.tiles[1].left, l.tiles[1].top), (12, l.tiles[0].bottom + 8));
+        assert_eq!((l.tiles[0].left, l.tiles[0].right), (12, 188), "and no wider than the pane, inside its (narrow) padding");
         assert_eq!(l.empty.bottom - l.empty.top, 48, "the empty line takes a row");
-        assert_eq!(layout(956, 4, 2, &[80], 192).tiles[0].right - layout(956, 4, 2, &[80], 192).tiles[0].left, 560);
+        assert_eq!(layout5(1912, 4, 2, &[80], 192).tiles[0].right - layout5(1912, 4, 2, &[80], 192).tiles[0].left, 600);
     }
 
     #[test]
     fn tiles_flow_as_wide_as_fits() {
-        let per = |w, dpi| layout(w, 9, 0, &[], dpi).per_row;
-        assert_eq!([per(300, 96), per(700, 96), per(1400, 96)], [1, 2, 4]);
+        let per = |w, dpi| layout5(w, 9, 0, &[], dpi).per_row;
+        assert_eq!([per(300, 96), per(700, 96), per(1400, 96)], [1, 2, 5]);
         assert_eq!([per(300, 144), per(700, 144), per(1400, 144)], [1, 1, 3]);
         // Every cell inside the content, none overlapping, a row's tiles on one line, and the height covers the last.
         for (w, dpi) in [(300, 96), (700, 96), (1400, 96), (700, 144), (1400, 144)] {
-            let l = layout(w, 9, 3, &[80], dpi);
+            let l = layout5(w, 9, 3, &[80], dpi);
             for (i, r) in l.tiles.iter().enumerate() {
-                assert!(r.left >= 20 * dpi as i32 / 96 && r.bottom <= l.height);
+                assert!(r.left >= 12 * dpi as i32 / 96 && r.bottom <= l.height);
                 assert_eq!((r.top == l.tiles[0].top), i < l.per_row);
                 assert_eq!(r.left == l.tiles[0].left, i % l.per_row == 0);
                 assert!(l.tiles[..i].iter().all(|o| o.right <= r.left || o.left >= r.right || o.bottom <= r.top || o.top >= r.bottom));

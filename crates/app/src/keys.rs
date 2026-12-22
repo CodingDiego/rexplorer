@@ -6,7 +6,7 @@ use windows::Win32::UI::WindowsAndMessaging::{ACCEL, ACCEL_VIRT_FLAGS, FALT, FCO
 use crate::*;
 
 /// The commands a `[keys]` line can name.
-const NAMES: [(&str, u16); 43] = [
+const NAMES: [(&str, u16); 57] = [
     ("cmd.back", CMD_BACK),
     ("cmd.forward", CMD_FORWARD),
     ("cmd.up", CMD_UP),
@@ -50,6 +50,20 @@ const NAMES: [(&str, u16); 43] = [
     ("cmd.fit_columns", CMD_FIT_COLUMNS),
     ("cmd.paste_shortcut", CMD_PASTE_SHORTCUT),
     ("cmd.run_as_admin", CMD_RUN_AS),
+    ("cmd.rename_several", CMD_RENAME_SEVERAL),
+    ("cmd.copy_sha256", CMD_COPY_SHA256),
+    ("cmd.dual_pane", CMD_DUAL_PANE),
+    ("cmd.swap_panes", CMD_SWAP_PANES),
+    ("cmd.copy_to_other", CMD_COPY_TO_OTHER),
+    ("cmd.move_to_other", CMD_MOVE_TO_OTHER),
+    ("cmd.focus_other_pane", CMD_FOCUS_OTHER_PANE),
+    ("cmd.tags", CMD_TAGS),
+    ("cmd.remove_tags", CMD_REMOVE_TAGS),
+    ("cmd.compare", CMD_COMPARE),
+    ("cmd.sync", CMD_SYNC),
+    ("cmd.differences_only", CMD_DIFFERENCES_ONLY),
+    ("cmd.compare_content", CMD_COMPARE_CONTENT),
+    ("cmd.widen_pane", CMD_WIDEN_PANE),
 ];
 
 /// `Ctrl+Shift+X`, `F5`, `Alt+Left`: (modifier flags, virtual key); None when it is not one of those.
@@ -120,6 +134,14 @@ pub fn apply(defaults: &[ACCEL], overrides: &[(String, String)]) -> Vec<ACCEL> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_ids_clear_of_control_ids() {
+        // WM_COMMAND hands these ids to their control's branch (main.rs), so such a command would never run.
+        let controls = [ID_ADDR, ID_STATUS, ID_SEARCH].map(|i| i as u16);
+        let clash: Vec<_> = NAMES.iter().filter(|(_, c)| controls.contains(c)).collect();
+        assert!(clash.is_empty(), "{clash:?}");
+    }
 
     #[test]
     fn chords() {

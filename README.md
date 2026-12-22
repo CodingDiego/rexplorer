@@ -60,7 +60,8 @@ updates and drag and drop all come from the shell. rexplorer draws; the shell do
 ![Home](docs/screenshots/home.png)
 
 In the spirit of GNOME Files and the macOS Finder: one flat header bar, a sidebar of places, pill-shaped path and
-controls, the list and the preview in rounded cards, no 1 px borders. The frame, tab strip, header, sidebar and
+controls, the list and the preview in rounded cards, no 1 px borders except a thin outline on the fields and buttons
+you type in or press, and a two-pixel ring for keyboard focus. The frame, tab strip, header, sidebar and
 status bar share the theme's `background`; cards and fields use its `surface`; selections are `selection` pills.
 The system title bar takes the `background` color, so it reads as part of the header.
 The cards' corners (the list, the Home page, the preview) are painted antialiased in the frame color, with 4x4
@@ -69,15 +70,16 @@ command palette keep a plain GDI window region.
 
 ### Window
 
-Top to bottom: a tab strip of pill-shaped tabs; a 44 px header bar (a Back / Forward segment, Up, Refresh, the
+Top to bottom: a tab strip of pill-shaped tabs (an All tabs button lists those that do not fit); a 44 px header bar (a Back / Forward segment, Up, Refresh, the
 path bar, a 220 px search field, Terminal, Connect); a 44 px command bar (below); the places sidebar beside the
 list card (or the Home page) and the preview card; a status bar (centered item and selection counts, search progress; the profile on the
 right). The 8 px gaps between the left pane and the cards are splitters (drag to resize, 120 to 600 px). The window
 follows the theme (title bar color, Mica when the theme asks for it, themed list, header, Edits and fonts that follow
 the monitor DPI). Minimum size 640x400. Windows' Text size (Settings > Accessibility > Text size, 100-225%) grows
-the fonts and every bar, row and tile that holds text, live; icons and glyphs follow the display scale only, and
-fixed or user-set widths (the sidebar, the panes, the search field, a tab's maximum) do not grow, so long text gets
-an ellipsis. Folder options and Connect pick up a Text size change when reopened, and rebuild their fonts when
+the fonts, live, and every bar, row and heading is one measured line of its text plus its padding
+(a very short window trims the padding first); file icons follow the display scale only, command glyphs grow from 16 to 20 px. The
+sidebar and side panes grow at most a quarter and give way before the file list, which keeps room for its names;
+user-set widths and the search field do not grow, so long text gets an ellipsis. Folder options and Connect pick up a Text size change when reopened, and rebuild their fonts when
 dragged to a monitor with another scale. They never leave the screen's work area: where their content is larger
 than it (a large text size on a small screen) they scroll, and the palette shows the results there is room for.
 
@@ -187,7 +189,8 @@ Every change is written to the active profile in settings.ini and applies at onc
 ### What a tab can show
 
 - **A shell folder**: filesystem, virtual (This PC, Recycle Bin, Control Panel...), zip files (the shell browses
-  them as folders), network shares, `ftp://` URLs where the shell supports them. A filesystem folder the shell
+  them as folders), network shares, `ftp://` URLs where the shell supports them. `sftp://` addresses are listed by
+  rexplorer itself over Windows' own ssh.exe (OpenSSH Client). A filesystem folder the shell
   lists as empty but Windows refuses to read (`C:\System Volume Information`) says so in the status bar: "Access
   denied: <the error> (Ctrl+Shift+E opens it in Explorer)".
 - **Home**, where a first run starts: the shell's own Home folder, so the pinned folders (above, as folders sort
@@ -891,30 +894,49 @@ Not part of 1.0 (decided, not built):
 ## Benchmark
 
 `scripts\bench-vs-explorer.ps1 [-Runs 7] [-ShotDir <dir>]` opens the same folders in rexplorer and in Windows Explorer's
-folder windows, one program after the other, and writes the table to `scripts\bench-results.md`. Last run, 2026-10-10:
-12th Gen Intel Core i5-12450H (12 logical cores), 32 GB RAM, Windows 11 10.0.26200, Explorer 10.0.26100.8875,
-`target\release\rexplorer.exe` (1636 KB). 7 runs per cell after 1 warm-up (the cell is median, then min-max), generated
-folders of tiny `.txt` files under `%TEMP%` (removed afterwards), rexplorer on a scratch `%APPDATA%`.
+folder windows, one program after the other, and writes the tables to `scripts\bench-folders.md`. Last run, 2026-12-21:
+12th Gen Intel Core i5-12450H (12 logical cores), 32 GB RAM, Windows 11 10.0.26300, Explorer 10.0.26100.6713,
+`target\release\rexplorer.exe` (5337 KB, the Visual C++ runtime inside). 7 runs per cell after 1 warm-up (the cell is
+median, then min-max), generated folders of tiny `.txt` files under `%TEMP%` (removed afterwards), rexplorer on a
+scratch `%APPDATA%`. All 7 runs of every cell reached the folder's whole count in both programs.
 
 | Metric | rexplorer | Windows Explorer | rexplorer / Explorer |
 |---|---|---|---|
-| First window visible, 200-file folder (ms) | 153 (141-168) | 337 (316-782) | 0.45x |
-| Open a 200-file folder (ms) | 226 (214-240) | 899 (866-954) | 0.25x |
-| Open a 1,000-file folder (ms) | 243 (214-266) | 873 (858-927) | 0.28x |
-| Open a 20,000-file folder (ms) | 421 (419-452) | 925 (783-947) | 0.45x |
-| Navigate 200 -> 5000 files in the open window (ms) | 65 (64-70) | 166 (160-179) | 0.39x |
-| Private working set after opening 200 files (MB) | 5.3 (5.1-5.3) | 100.8 (100.3-101.4) | 0.05x |
-| Private working set after opening 1,000 files (MB) | 5.4 (5.4-5.5) | 100.8 (100.4-101.1) | 0.05x |
-| Private working set after opening 20,000 files (MB) | 8.3 (7.9-8.6) | 105.9 (105.4-106.5) | 0.08x |
+| First window visible, 200-file folder (ms) | 135 (131-180) | 354 (338-821) | 0.38x |
+| Open a 200-file folder (ms) | 230 (217-271) | 1,133 (1,118-1,313) | 0.20x |
+| Open a 1,000-file folder (ms) | 231 (218-244) | 1,128 (1,120-1,134) | 0.20x |
+| Open a 10,000-file folder (ms) | 273 (256-300) | 1,159 (1,121-1,181) | 0.24x |
+| Open a 20,000-file folder (ms) | 351 (307-388) | 1,189 (1,178-1,224) | 0.29x |
+| Open a 100,000-file folder (ms) | 742 (733-748) | 1,484 (1,448-1,612) | 0.50x |
+| Navigate 200 -> 5000 files in the open window (ms) | 48 (36-55) | 346 (210-366) | 0.14x |
+| Private working set after opening 200 files (MB) | 7.1 (6.8-7.5) | 100.3 (100.0-100.9) | 0.07x |
+| Private working set after opening 1,000 files (MB) | 7.4 (7.2-7.6) | 100.9 (100.1-101.1) | 0.07x |
+| Private working set after opening 10,000 files (MB) | 8.7 (8.4-8.9) | 101.4 (101.2-101.9) | 0.09x |
+| Private working set after opening 20,000 files (MB) | 10.6 (10.5-11.1) | 103.7 (103.5-104.7) | 0.10x |
+| Private working set after opening 100,000 files (MB) | 23.9 (23.6-24.6) | 122.8 (122.2-123.3) | 0.19x |
 
-Explorer windows hosted by a new explorer.exe process: 21 of 21 measured opens.
+Explorer windows hosted by a new explorer.exe process: 35 of 35 measured opens.
 
-rexplorer won every row here, by about 2x to 4x in time and about 12x to 20x in memory. The rows are not equally
-solid: see the caveats.
+Both open times end at the folder's whole count. Explorer draws its first rows before its count is read:
+
+| Files | Explorer first rows (ms) | rexplorer whole folder (ms) |
+|---:|---:|---:|
+| 200 | 920 (898-1,034) | 230 (217-271) |
+| 1,000 | 925 (898-945) | 231 (218-244) |
+| 10,000 | 945 (912-978) | 273 (256-300) |
+| 20,000 | 974 (959-987) | 351 (307-388) |
+| 100,000 | 1,244 (1,138-1,334) | 742 (733-748) |
+
+rexplorer won every row here. To the whole folder it is about 4x to 5x faster up to 10,000 files and 2x at 100,000;
+against Explorer's first rows, about 4x up to 1,000 files, 3.5x at 10,000 and 1.7x at 100,000. Most of the gap is the
+start: Explorer needs about 0.9 s before any folder shows, rexplorer about 0.23 s. From 200 to 100,000 files
+rexplorer's time grows by about 510 ms and Explorer's by about 350 ms, so listing itself is not where rexplorer
+wins. Memory is 5x to 14x lower. Explorer's whole-folder and navigation times are late by what reading its count
+costs (see the method), so read them as upper bounds. The rows are not equally solid: see the caveats.
 
 Method, the same for both programs (black box, wall clock from a `Stopwatch`):
 
-- **Open**: from starting the program on the folder to the folder's rows being on screen. rexplorer is
+- **Open**: from starting the program on the folder to the whole folder being listed. rexplorer is
   `rexplorer.exe "<folder>"`, started by the script; the clock stops when its list control (`LVM_GETITEMCOUNT`) holds
   the folder's count, which is set in the same frame as its rows (its list is owner-data, filled once the enumeration
   is done; checked with frame captures: "Loading..." in one frame, count and rows in the next). Explorer is
@@ -922,16 +944,19 @@ Method, the same for both programs (black box, wall clock from a `Stopwatch`):
   ink (pixels unlike the dominant colour) in the row slots of its folder view (`SHELLDLL_DefView`: 110 px below its
   top, 110 px tall, left 40 %, starting 50 px in, scaled by DPI; rows 4 to 6 at 125 %). Frames taken while the view's
   rect still sits at the client area's top are skipped: Explorer reports that during layout while the pixels are
-  drawn lower, and the band would read the column header. Explorer's status bar count (`System.StatusBarViewItemCount`
-  through UI Automation) is not used for the time: it usually lands one frame (230-280 ms) after the rows, sometimes
-  with them, and the first UI Automation lookup on a fresh window costs 200-250 ms by itself. It is awaited
-  afterwards, untimed, so a run only counts when the window reached the whole folder. "First window visible" stops at
-  the first visible top-level window, before any list.
+  drawn lower, and the band would read the column header. That frame is Explorer's "first rows" (the second table). The
+  same stopwatch then runs on until Explorer's status bar count (`System.StatusBarViewItemCount` through UI
+  Automation) is the folder's: that is its time in the main table, so both programs are timed to the whole folder.
+  The count is looked up only once the rows were seen, and the first UI Automation lookup on a fresh window costs
+  200-250 ms by itself: the two Explorer times are 203 to 240 ms apart at every size, 200 files included, so that
+  gap is mostly the lookup, and Explorer's whole-folder time lies between the two tables' figures. "First window
+  visible" stops at the first visible top-level window, before any list.
 - **Navigate**: one window per program on the 200-file folder, then sent to the 5,000-file folder. rexplorer: the
   address Edit's text (control id 100, not the search box) is set and its Enter command posted, the clock starts there
   and stops on the list count as above. Explorer: `Shell.Application` `Navigate2` on the window with that handle;
-  Explorer creates a new view window per folder, so the clock stops on the first frame with row ink in the new
-  view (the old one is skipped), then the count is awaited untimed. Both then go back.
+  Explorer creates a new view window per folder, so the first frame with row ink in the new view is waited for (the
+  old one is skipped), and the clock stops when the status bar count is the destination's, after a new lookup of that
+  element (the run of 2026-10-10 stopped at the rows and gave 166 ms). Both then go back.
 - **Memory**: private working set (performance counter `WorkingSetPrivate`) 1.5 s after the list showed the folder.
   rexplorer is its own process. For Explorer it is the process that owns the new window. On this machine every
   `explorer.exe "<folder>"` window opened in a new process (`explorer.exe /factory,{75dff2b7-...} -Embedding`, even with
@@ -954,9 +979,9 @@ Caveats:
 - "Rows on screen" is the first usable state, not a finished window. Explorer's rows are painted while its tab strip,
   address bar and command bar are not drawn yet and its status bar mostly still reads 0 items; rexplorer's sidebar is
   still empty when its count lands. On the 20,000-file folder Explorer shows its first rows while still counting
-  (its status bar reaches 20,000 about 250 ms later); rexplorer shows no rows until its enumeration is done and then
-  all of them at once, so its 421 ms is the whole folder. This favours neither program exactly, but it is not a "last
-  pixel" measurement.
+  (how much later its status bar reaches 20,000 cannot be told apart from the lookup's own cost); rexplorer shows no
+  rows until its enumeration is done and then all of them at once, so its 351 ms is the whole folder. This favours
+  neither program exactly, and it is not a "last pixel" measurement.
 - rexplorer renders icons and thumbnails lazily and the shell's per-item data (Date modified, Type, Size) only for
   visible rows; Explorer fills its columns lazily too. Neither clock waits for every cell.
 - Explorer's window appears at about 320 ms in some runs and about 750-800 ms in others (the mix varies from run to
@@ -969,9 +994,10 @@ Caveats:
   paint. The `Navigate2` COM calls and the `PrintWindow` renders compete with the shell for the CPU.
 - The windows differ: Explorer opens at its saved size (large here), rexplorer at its default; Explorer also loads a
   navigation pane and a tab strip.
-- Noise: earlier runs the same day, which stopped Explorer's clock on its status bar count instead of its rows, gave
-  Explorer open times of 1.07-1.13 s (and 1.6-1.9 s in one run under load) against 0.87-0.93 s here. Read the ratios
-  as "about 2x to 4x", not as exact figures. The machine ran other programs (the user's own desktop) during every run.
+- Noise: this is one run of the script (7 measured opens per cell, the two programs taking turns), on a machine that
+  ran other programs (the user's own desktop) throughout; the load was not measured. The run of 2026-10-10, which
+  stopped Explorer's clock at its rows, gave 0.87-0.93 s for the folders up to 20,000 files, against 0.92-0.97 s for
+  the first rows here. Read the ratios as "about 2x to 5x", not as exact figures.
 - Small, flat folders of tiny files only: no network, no cloud placeholders, no thumbnails or icon-heavy folders, no
   sorting or grouping, one machine. Idle CPU was not measured.
 - The `bench` example above times shell enumeration inside rexplorer alone and is not comparable to this table.

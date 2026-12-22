@@ -9,40 +9,6 @@ pub(crate) unsafe fn attach(edit: HWND) {
     let _ = SetWindowSubclass(edit, Some(subclass), SUBCLASS_ID, 0);
 }
 
-/// Takes `attach` back, to put it on again above a later subclass.
-pub(crate) unsafe fn detach(edit: HWND) {
-    let _ = RemoveWindowSubclass(edit, Some(subclass), SUBCLASS_ID);
-}
-
-/// Explorer's address bar suggestions: paths and typed URLs as you type; forced on/off so the per-user AutoSuggest/Append keys do not decide.
-pub(crate) unsafe fn autocomplete(edit: HWND) -> Result<()> {
-    use windows::Win32::UI::Shell::{SHACF_AUTOAPPEND_FORCE_OFF, SHACF_AUTOSUGGEST_FORCE_ON, SHACF_FILESYSTEM, SHACF_URLALL, SHAutoComplete};
-    SHAutoComplete(edit, SHACF_FILESYSTEM | SHACF_URLALL | SHACF_AUTOSUGGEST_FORCE_ON | SHACF_AUTOAPPEND_FORCE_OFF)
-}
-
-/// The search box's drop-down of past searches (the system's own, as the address bar's): suggested without appending,
-/// and Down in the empty box opens it. Nothing is offered while "Show recently used files" is off.
-pub(crate) unsafe fn search_suggestions(edit: HWND, app: *mut App) -> Result<()> {
-    source::share_searches(app);
-    rexplorer_core::suggest::attach(edit, (*app).search_items.clone())
-}
-
-/// Whether the address bar's suggestion list shows: SHAutoComplete's popup, a top-level window of this thread.
-pub(crate) unsafe fn suggestions_open() -> bool {
-    unsafe extern "system" fn find(h: HWND, found: LPARAM) -> windows::core::BOOL {
-        let mut class = [0u16; 32];
-        let n = unsafe { GetClassNameW(h, &mut class) }.max(0) as usize;
-        if String::from_utf16_lossy(&class[..n]) == "Auto-Suggest Dropdown" && unsafe { IsWindowVisible(h) }.as_bool() {
-            unsafe { *(found.0 as *mut bool) = true };
-            return windows::core::BOOL(0);
-        }
-        windows::core::BOOL(1)
-    }
-    let mut found = false;
-    let _ = EnumThreadWindows(windows::Win32::System::Threading::GetCurrentThreadId(), Some(find), LPARAM(&mut found as *mut bool as isize));
-    found
-}
-
 /// 0 blank, 1 word character, 2 punctuation.
 fn class(c: u16) -> u8 {
     match char::from_u32(c as u32) {
@@ -121,13 +87,11 @@ mod tests {
     }
 
     #[test]
-    fn address_autocomplete_attaches_and_keeps_typing() {
+    fn ctrl_backspace_deletes_a_word_in_a_real_edit() {
         unsafe {
-            let _com = rexplorer_core::com::ComInit::sta();
             let parent = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), PCWSTR::null(), WS_OVERLAPPEDWINDOW, 0, 0, 200, 100, None, None, None, None).unwrap();
             let edit = CreateWindowExW(WINDOW_EX_STYLE(0), WC_EDITW, PCWSTR::null(), WS_CHILD, 0, 0, 100, 20, Some(parent), None, None, None).unwrap();
-            assert!(autocomplete(edit).is_ok());
-            attach(edit); // after the autocomplete's own subclass, so it sees the key first
+            attach(edit);
             let text = HSTRING::from(r"C:\x y");
             SendMessageW(edit, WM_SETTEXT, None, Some(LPARAM(text.as_ptr() as isize)));
             SendMessageW(edit, EM_SETSEL, Some(WPARAM(6)), Some(LPARAM(6)));
@@ -136,24 +100,6 @@ mod tests {
             let n = SendMessageW(edit, WM_GETTEXT, Some(WPARAM(buf.len())), Some(LPARAM(buf.as_mut_ptr() as isize))).0 as usize;
             assert_eq!(String::from_utf16_lossy(&buf[..n]), r"C:\x ");
             let _ = DestroyWindow(parent);
-        }
-    }
-
-    #[test]
-    fn suggestions_open_sees_only_a_shown_dropdown() {
-        unsafe {
-            assert!(!suggestions_open());
-            let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap().into();
-            unsafe extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-                unsafe { DefWindowProcW(h, m, w, l) }
-            }
-            let wc = WNDCLASSW { lpfnWndProc: Some(plain), hInstance: hinst, lpszClassName: w!("Auto-Suggest Dropdown"), ..Default::default() };
-            RegisterClassW(&wc);
-            let popup = CreateWindowExW(WINDOW_EX_STYLE(0), w!("Auto-Suggest Dropdown"), PCWSTR::null(), WS_POPUP, 0, 0, 10, 10, None, None, Some(hinst), None).unwrap();
-            assert!(!suggestions_open(), "hidden");
-            let _ = ShowWindow(popup, SW_SHOWNOACTIVATE);
-            assert!(suggestions_open());
-            let _ = DestroyWindow(popup);
         }
     }
 

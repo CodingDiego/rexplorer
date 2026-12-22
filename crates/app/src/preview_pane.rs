@@ -437,7 +437,8 @@ unsafe fn clear_bitmap(s: *mut State) {
 /// The client area inside the card's 12 px padding.
 unsafe fn content_rect(hwnd: HWND) -> RECT {
     let rc = client(hwnd);
-    let p = scale(hwnd, 12);
+    // A narrow pane (under 240 px at 96 DPI) keeps 8 px of padding, a wider one 12.
+    let p = scale(hwnd, if rc.right < scale(hwnd, 240) { 8 } else { 12 });
     RECT { left: p, top: p, right: (rc.right - p).max(p), bottom: (rc.bottom - p).max(p) }
 }
 

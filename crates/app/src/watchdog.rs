@@ -204,6 +204,8 @@ fn main_app_message(message: u32) -> Option<&'static str> {
         (crate::source::WM_SEARCH_BATCH, "WM_SEARCH_BATCH"),
         (crate::source::WM_BROWSER_NAV, "WM_BROWSER_NAV"),
         (crate::source::WM_WORKER_ERROR, "WM_WORKER_ERROR"),
+        (crate::sftp_view::WM_SFTP_COPIED, "WM_SFTP_COPIED"),
+        (crate::sftp_view::WM_SFTP_CHANGED, "WM_SFTP_CHANGED"),
         (crate::views::WM_THUMB_DONE, "WM_THUMB_DONE"),
         (crate::panes::WM_SIDEBAR_ROWS, "WM_SIDEBAR_ROWS"),
         (crate::panes::WM_QUICK_ACCESS_DONE, "WM_QUICK_ACCESS_DONE"),

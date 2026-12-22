@@ -234,16 +234,17 @@ fn term_sql(term: &Term, pass: Pass) -> Option<String> {
 /// What SQL says of `query` in `pass`: one condition per group it can say whole, and the groups it cannot, as a query
 /// for the rows to be checked against. The rows of the conditions are trusted: their names are not checked again.
 fn split(query: &Query, pass: Pass) -> (Vec<String>, Query) {
-    let (mut conditions, mut rest) = (Vec::new(), Query::default());
+    let (mut conditions, mut rest) = (Vec::new(), Vec::new());
     for group in &query.groups {
         let parts: Option<Vec<String>> = group.iter().map(|t| term_sql(t, pass)).collect();
         match parts.as_deref() {
             Some([one]) => conditions.push(one.clone()),
             Some(many) => conditions.push(format!("({})", many.join(" OR "))),
-            None => rest.groups.push(group.clone()),
+            None => rest.push(group.clone()),
         }
     }
-    (conditions, rest)
+    // A `tag:` group stays in the rest, with the tags it looks in.
+    (conditions, query.with_groups(rest))
 }
 
 /// The query: items below `root` that answer every condition (all items without: the rest of the query is checked on

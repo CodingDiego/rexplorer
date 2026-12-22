@@ -1,4 +1,4 @@
-//! "Connect to server": an FTP URL builder + modal dialog, and discovery of cloud-sync roots.
+//! "Connect to server": an FTP or SFTP URL builder + modal dialog, and discovery of cloud-sync roots.
 #![allow(dead_code)] // wired into main.rs by a later integration step
 
 use std::ffi::c_void;
@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWM
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::FileSystem::{GetLogicalDrives, GetVolumeInformationW};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED};
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, SetWindowTheme};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -187,7 +187,10 @@ pub fn cloud_roots() -> Vec<(String, String)> {
 // ---- dialog ----
 
 const ID_HOST: i32 = 101; // edits are ID_HOST.. in label order
+const ID_CHOICE: i32 = 100;
 const LABELS: [&str; 5] = ["conn.host", "conn.port", "conn.user", "conn.password", "conn.path"];
+const PROTOCOLS: [&str; 2] = ["FTP", "SFTP"];
+const CBN_SELCHANGE: u32 = 1;
 const DM_GETDEFID: u32 = 0x0400; // WM_USER
 const DC_HASDEFID: isize = 0x534B;
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_CAPTION.0 | WS_SYSMENU.0);
@@ -203,16 +206,26 @@ pub struct Form<'a> {
     pub ok: String,
 }
 
+/// A drop-down list above a form's fields: its label's i18n key, its items, and what a new pick does to the fields.
+pub struct Choice<'a> {
+    pub label: &'static str,
+    pub items: &'a [&'a str],
+    pub changed: unsafe fn(usize, &[HWND]),
+}
+
 struct State {
     theme: Theme,
     font: HFONT,
     /// The dialog's own font (the same as `font`), deleted when it closes or a DPI change replaces it.
     own: HFONT,
-    /// The dialog is one surface card; fields are rounded wells in the background color.
+    /// The dialog is one surface card; fields are outlined on it.
     bg: HBRUSH,
-    field: HBRUSH,
     note: HWND,
+    /// The drop-down list, if the form has one: the first row; `labels` then starts with its label.
+    choice: HWND,
+    changed: Option<unsafe fn(usize, &[HWND])>,
     labels: Vec<HWND>,
+    metrics: Metrics,
     edits: Vec<HWND>,
     ok: HWND,
     cancel: HWND,
@@ -237,8 +250,37 @@ struct Layout {
 }
 
 /// Client size, in 96-DPI pixels, for `rows` fields (a note takes a row): 440 x 280 for Connect's five.
-fn client(rows: i32) -> (i32, i32) {
-    (440, 80 + 40 * rows)
+#[derive(Clone, Copy)]
+struct Metrics {
+    dpi: i32,
+    label: i32,
+    row: i32,
+    button: i32,
+    field: i32,
+}
+
+impl Metrics {
+    unsafe fn measure(dpi: u32, font: HFONT, labels: impl Iterator<Item = &'static str>, ok: &str) -> Self {
+        let d = |v: i32| v * dpi as i32 / 96;
+        let dc = CreateCompatibleDC(None);
+        let old = SelectObject(dc, font.into());
+        let width = |text: &str| {
+            let mut size = windows::Win32::Foundation::SIZE::default();
+            let _ = GetTextExtentPoint32W(dc, &text.encode_utf16().collect::<Vec<_>>(), &mut size);
+            size.cx
+        };
+        let label = d(112).max(labels.map(|key| width(tr(key))).max().unwrap_or(0) + d(12));
+        let button = d(96).max(width(ok).max(width(tr("conn.cancel"))) + d(24));
+        let field = d(240).max(12 * width("0"));
+        SelectObject(dc, old);
+        let _ = DeleteDC(dc);
+        Self { dpi: dpi as i32, label, button, field, row: theme::band(32, 10, dpi) }
+    }
+
+    fn client(self, rows: i32) -> (i32, i32) {
+        let d = |v: i32| v * self.dpi / 96;
+        (d(440).max(d(32) + self.label + self.field).max(d(40) + 2 * self.button), d(48) + rows * (self.row + d(8)) + self.row)
+    }
 }
 
 /// The DPI the dialog is laid out at: the window's, grown by the Windows text size (every control holds text).
@@ -247,9 +289,10 @@ fn dpi_of(h: HWND) -> i32 {
 }
 
 /// Edit rects are the rounded fields; the Edit itself sits inset in its field. The note, if any, is the first row.
-fn layout(cw: i32, ch: i32, dpi: i32, fields: usize, note: bool) -> Layout {
+fn layout(cw: i32, ch: i32, metrics: Metrics, fields: usize, note: bool) -> Layout {
+    let dpi = metrics.dpi;
     let s = |v: i32| v * dpi / 96;
-    let (pad, label_w, row_h, gap, btn_w, btn_h) = (s(16), s(112), s(32), s(8), s(96), s(32));
+    let (pad, label_w, row_h, gap, btn_w, btn_h) = (s(16), metrics.label, metrics.row, s(8), metrics.button, metrics.row);
     let first = i32::from(note);
     let mut l = Layout { note: (pad, pad, cw - 2 * pad, row_h), labels: Vec::new(), edits: Vec::new(), connect: (0, 0, 0, 0), cancel: (0, 0, 0, 0) };
     for i in 0..fields as i32 {
@@ -287,15 +330,44 @@ unsafe fn wide_text(h: HWND) -> Vec<u16> {
     buf
 }
 
-/// Connect's fields as its URL; None for a host that cannot go into one.
+/// Connect's protocol and fields as its URL; None for a host, user or path that cannot go into one.
 fn collect(t: &[Vec<u16>]) -> Option<String> {
     let t: Vec<String> = t.iter().map(|w| String::from_utf16_lossy(w)).collect();
-    let host = t[0].trim();
-    // An unparsable port is treated as absent.
-    valid_host(host).then(|| ftp_url(host, t[1].trim().parse().ok(), t[2].trim(), &t[3], t[4].trim()))
+    let host = t[1].trim();
+    // An unparsable port is treated as absent; the scheme's own is left out of the address.
+    let port = t[2].trim().parse().ok();
+    if t[0] == PROTOCOLS[1] {
+        // No password: ssh asks for it in the masked prompt when it needs one.
+        return sftp_url(host, port, t[3].trim(), t[5].trim());
+    }
+    valid_host(host).then(|| ftp_url(host, port.filter(|&p| p != 21), t[3].trim(), &t[4], t[5].trim()))
 }
 
-unsafe fn create_children(hwnd: HWND, st: &mut State, form: &Form) {
+/// `sftp://user@host:port/path` (port 22 left out), checked as an address typed in would be.
+pub fn sftp_url(host: &str, port: Option<u16>, user: &str, path: &str) -> Option<String> {
+    use rexplorer_core::sftp::Address;
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    let a = Address { user: user.to_string(), host: host.to_string(), port: port.unwrap_or(22), path: None };
+    let path = path.replace('\\', "/");
+    let a = if path.is_empty() { a } else { a.at(&format!("/{path}")) };
+    // Read back whole: a host such as `a/b` or `a:1` would come back as another address.
+    Address::parse(&a.to_url()).ok().filter(|b| *b == a).map(|a| a.to_url())
+}
+
+/// FTP or SFTP picked: the port follows unless one of the user's own is typed, and SFTP has no password field.
+unsafe fn protocol_changed(i: usize, edits: &[HWND]) {
+    let sftp = i == 1;
+    let (port, password) = (edits[1], edits[3]);
+    if matches!(String::from_utf16_lossy(&wide_text(port)).trim(), "" | "21" | "22") {
+        let _ = SetWindowTextW(port, if sftp { w!("22") } else { w!("21") });
+    }
+    if sftp {
+        let _ = SetWindowTextW(password, w!(""));
+    }
+    let _ = EnableWindow(password, !sftp);
+}
+
+unsafe fn create_children(hwnd: HWND, st: &mut State, form: &Form, choice: Option<&Choice>) {
     let hinst = GetModuleHandleW(None).map(Into::into).unwrap_or_default();
     let mk = |class: PCWSTR, text: PCWSTR, style: u32, ex: WINDOW_EX_STYLE, id: i32| {
         let h = CreateWindowExW(
@@ -321,6 +393,21 @@ unsafe fn create_children(hwnd: HWND, st: &mut State, form: &Form) {
         // SS_CENTERIMAGE | SS_ENDELLIPSIS: one line, cut with "..." when the archive name is long.
         st.note = mk(w!("STATIC"), PCWSTR(text.as_ptr()), 0x200 | 0x4000, WINDOW_EX_STYLE(0), -1);
     }
+    if let Some(c) = choice {
+        let label = HSTRING::from(tr(c.label));
+        st.labels.push(mk(w!("STATIC"), PCWSTR(label.as_ptr()), 0x200 /* SS_CENTERIMAGE */, WINDOW_EX_STYLE(0), -1));
+        let style = WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32;
+        st.choice = mk(w!("COMBOBOX"), PCWSTR::null(), style, WINDOW_EX_STYLE(0), ID_CHOICE);
+        for item in c.items {
+            SendMessageW(st.choice, CB_ADDSTRING, None, Some(LPARAM(HSTRING::from(*item).as_ptr() as isize)));
+        }
+        SendMessageW(st.choice, CB_SETCURSEL, Some(WPARAM(0)), None);
+        if st.theme.dark && st.theme.contrast.is_none() {
+            let _ = SetWindowTheme(st.choice, w!("DarkMode_CFD"), w!("Combobox"));
+        }
+        let _ = rexplorer_core::access::set_name(st.choice, tr(c.label));
+        st.changed = Some(c.changed);
+    }
     for (i, key) in form.labels.iter().enumerate() {
         let label = HSTRING::from(tr(key));
         st.labels.push(mk(w!("STATIC"), PCWSTR(label.as_ptr()), 0x200 /* SS_CENTERIMAGE */, WINDOW_EX_STYLE(0), -1));
@@ -328,7 +415,11 @@ unsafe fn create_children(hwnd: HWND, st: &mut State, form: &Form) {
         let style = WS_TABSTOP.0 | ES_AUTOHSCROLL as u32 | pw;
         let edit = mk(w!("EDIT"), PCWSTR::null(), style, WINDOW_EX_STYLE(0), ID_HOST + i as i32);
         crate::edit::attach(edit);
+        let _ = rexplorer_core::access::set_name(edit, tr(key));
         st.edits.push(edit);
+    }
+    if let Some(changed) = st.changed {
+        changed(0, &st.edits);
     }
     // Pills drawn on WM_DRAWITEM; Enter still means OK through DM_GETDEFID.
     let (connect, cancel) = (HSTRING::from(st.ok_text.as_str()), HSTRING::from(tr("conn.cancel")));
@@ -337,9 +428,8 @@ unsafe fn create_children(hwnd: HWND, st: &mut State, form: &Form) {
 }
 
 /// The size the form's content needs at the window's DPI.
-unsafe fn content(hwnd: HWND, st: &State) -> (i32, i32) {
-    let (dpi, size) = (dpi_of(hwnd), client(st.edits.len() as i32 + i32::from(!st.note.0.is_null())));
-    (size.0 * dpi / 96, size.1 * dpi / 96)
+unsafe fn content(_hwnd: HWND, st: &State) -> (i32, i32) {
+    st.metrics.client(st.labels.len() as i32 + i32::from(!st.note.0.is_null()))
 }
 
 /// Where everything is in the client area: the content's layout (the client area's where that is larger), moved by
@@ -348,7 +438,7 @@ unsafe fn layout_of(hwnd: HWND, st: &State) -> Layout {
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
     let (cw, ch) = content(hwnd, st);
-    let mut l = layout(cw.max(rc.right), ch.max(rc.bottom), dpi_of(hwnd), st.edits.len(), !st.note.0.is_null());
+    let mut l = layout(cw.max(rc.right), ch.max(rc.bottom), st.metrics, st.labels.len(), !st.note.0.is_null());
     let by = |r: &mut Rc4| (r.0, r.1) = (r.0 - st.scroll.x, r.1 - st.scroll.y);
     [&mut l.note, &mut l.connect, &mut l.cancel].into_iter().chain(&mut l.labels).chain(&mut l.edits).for_each(by);
     l
@@ -358,18 +448,31 @@ unsafe fn place(hwnd: HWND, st: &State) {
     let l = layout_of(hwnd, st);
     let dpi = dpi_of(hwnd);
     // A single-line Edit draws its text at the top: one line high, centered in its field.
-    let eh = st.theme.font_size * dpi / 72 * 4 / 3 + 4 * dpi / 96;
-    let inset = 8 * dpi / 96;
+    let eh = theme::line(GetDpiForWindow(hwnd)) + 2 * st.metrics.dpi / 96;
+    let inset = 8 * st.metrics.dpi / 96;
     let mv = |h: HWND, r: Rc4| {
         let _ = MoveWindow(h, r.0, r.1, r.2, r.3, true);
     };
     if !st.note.0.is_null() {
         mv(st.note, l.note);
     }
-    for i in 0..st.edits.len() {
-        mv(st.labels[i], l.labels[i]);
-        let (x, y, w, h) = l.edits[i];
-        mv(st.edits[i], (x + inset, y + (h - eh) / 2, w - 2 * inset, eh));
+    for (i, &label) in st.labels.iter().enumerate() {
+        mv(label, l.labels[i]);
+    }
+    // The drop-down list fills its row's field; the rows below it hold the edits.
+    let first = usize::from(!st.choice.0.is_null());
+    if first == 1 {
+        let (x, y, w, h) = l.edits[0];
+        SendMessageW(st.choice, CB_SETITEMHEIGHT, Some(WPARAM(usize::MAX)), Some(LPARAM((h - 6 * dpi / 96) as isize)));
+        mv(st.choice, (x, y, w, h + 4 * h));
+        // A drop-down list keeps the closed height its font gives it: centered in its row, like the label beside it.
+        let mut r = RECT::default();
+        let _ = GetWindowRect(st.choice, &mut r);
+        mv(st.choice, (x, y + (h - (r.bottom - r.top)).max(0) / 2, w, h + 4 * h));
+    }
+    for (i, &edit) in st.edits.iter().enumerate() {
+        let (x, y, w, h) = l.edits[i + first];
+        mv(edit, (x + inset, y + (h - eh) / 2, w - 2 * inset, eh));
     }
     mv(st.ok, l.connect);
     mv(st.cancel, l.cancel);
@@ -381,31 +484,45 @@ unsafe fn draw_button(st: &State, di: &DRAWITEMSTRUCT) {
     draw_pill(&st.theme, st.font, if ok { &st.ok_text } else { tr("conn.cancel") }, di);
 }
 
-/// An owner-drawn dialog button: IDOK's is the accent pill with white text, any other a background-colored one.
+/// An owner-drawn dialog button: IDOK's is the accent pill with white text, any other (and a disabled OK) a
+/// background-colored one.
 pub(crate) unsafe fn draw_pill(t: &Theme, font: HFONT, text: &str, di: &DRAWITEMSTRUCT) {
-    let ok = di.CtlID as i32 == IDOK.0;
-    let base = if ok { t.accent } else { t.background };
-    let fill = if di.itemState.0 & ODS_SELECTED.0 != 0 {
-        theme::blend(base, 0, 0.2)
-    } else if di.itemState.0 & ODS_FOCUS.0 != 0 {
-        theme::blend(base, t.text, 0.1)
-    } else {
-        base
-    };
+    let disabled = di.itemState.0 & ODS_DISABLED.0 != 0;
+    let pressed = di.itemState.0 & ODS_SELECTED.0 != 0;
+    // The keyboard focus shows once the keyboard is in use (ODS_NOFOCUSRECT clear).
+    let focus = di.itemState.0 & ODS_FOCUS.0 != 0 && di.itemState.0 & 0x0200 /* ODS_NOFOCUSRECT */ == 0;
+    let ok = di.CtlID as i32 == IDOK.0 && !disabled;
     let dc = di.hDC;
     let surface = CreateSolidBrush(COLORREF(t.surface));
     FillRect(dc, &di.rcItem, surface);
     let _ = DeleteObject(surface.into());
     let dpi = dpi_of(di.hwndItem);
-    let focus = di.itemState.0 & ODS_FOCUS.0 != 0;
+    let radius = 6 * GetDpiForWindow(di.hwndItem) as i32 / 96;
     // One pixel in: the outline includes its right and bottom edge.
     let inner = RECT { right: di.rcItem.right - 1, bottom: di.rcItem.bottom - 1, ..di.rcItem };
-    let contrast = theme::contrast_button(dc, &inner, t, di.itemState.0 & ODS_SELECTED.0 != 0, focus, false, 8 * dpi / 96);
-    if contrast.is_none() {
-        theme::fill_round(dc, &di.rcItem, fill, 8 * dpi / 96);
-    }
+    let contrast = theme::contrast_button(dc, &inner, t, pressed, focus, disabled, radius);
+    let ink = match contrast {
+        Some(c) => c,
+        // The primary action: the accent fill and its own label ink (a 2 px stroke in that ink inside it for the focus).
+        None if ok => {
+            theme::fill_round(dc, &di.rcItem, theme::primary_fill(t, false, pressed), radius);
+            if focus {
+                theme::outline_round(dc, &RECT { left: inner.left + 2, top: inner.top + 2, right: inner.right - 2, bottom: inner.bottom - 2 }, theme::on_accent(t), (radius - 2).max(0), (2 * dpi / 96).max(1));
+            }
+            theme::on_accent(t)
+        }
+        // Secondary: the background fill (pressed darker), a field edge, the text.
+        None => {
+            theme::fill_round(dc, &di.rcItem, if pressed { theme::pressed(t) } else { t.background }, radius);
+            theme::outline_round(dc, &inner, if disabled { theme::disabled_ink(t) } else { theme::field_edge(t) }, radius, 1);
+            if focus {
+                theme::focus_ring(dc, &inner, t, t.background, radius, GetDpiForWindow(di.hwndItem));
+            }
+            if disabled { theme::disabled_ink(t) } else { t.text }
+        }
+    };
     SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, COLORREF(contrast.unwrap_or(if ok { 0x00FF_FFFF } else { t.text })));
+    SetTextColor(dc, COLORREF(ink));
     let old = SelectObject(dc, font.into());
     let mut r = di.rcItem;
     let mut text: Vec<u16> = text.encode_utf16().collect();
@@ -446,12 +563,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // The font is sized for the previous monitor: make one for this one.
             let frame_dpi = (wparam.0 & 0xFFFF) as u32;
             let f = theme::ui_font(&st.theme, frame_dpi);
-            for h in st.labels.iter().chain(&st.edits).copied().chain([st.note, st.ok, st.cancel]).filter(|h| !h.0.is_null()) {
+            for h in st.labels.iter().chain(&st.edits).copied().chain([st.note, st.choice, st.ok, st.cancel]).filter(|h| !h.0.is_null()) {
                 SendMessageW(h, WM_SETFONT, Some(WPARAM(f.0 as usize)), Some(LPARAM(1)));
             }
             if !st.own.is_invalid() {
                 let _ = DeleteObject(st.own.into());
             }
+            let scale = |n: i32| n * frame_dpi as i32 / st.metrics.dpi.max(1);
+            st.metrics = Metrics { dpi: frame_dpi as i32, row: theme::band(32, 10, frame_dpi), label: scale(st.metrics.label), field: scale(st.metrics.field), button: scale(st.metrics.button) };
             (st.own, st.font) = (f, f);
             let r = crate::fit::window_rect(content(hwnd, st), STYLE, frame_dpi, &*(lparam.0 as *const RECT));
             let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -463,22 +582,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
             FillRect(dc, &rc, st.bg);
-            let radius = 8 * dpi_of(hwnd) / 96;
-            for (x, y, w, h) in layout_of(hwnd, st).edits {
-                let field = RECT { left: x, top: y, right: x + w, bottom: y + h };
-                theme::fill_round(dc, &field, st.theme.background, radius);
-                if st.theme.contrast.is_some() {
-                    theme::outline_round(dc, &field, st.theme.text, radius, 1);
+            let dpi = GetDpiForWindow(hwnd);
+            let radius = 8 * dpi as i32 / 96;
+            let focus = GetFocus();
+            // Each field: the surface with a 1 px field edge, 2 px in the focus colour on the one taking typing.
+            // The drop-down list's row comes first and draws its own frame.
+            let first = usize::from(!st.choice.0.is_null());
+            for (i, (x, y, w, h)) in layout_of(hwnd, st).edits.into_iter().skip(first).enumerate() {
+                let field = RECT { left: x, top: y, right: x + w - 1, bottom: y + h - 1 };
+                if st.edits.get(i) == Some(&focus) {
+                    theme::outline_round(dc, &field, theme::focus_color(&st.theme, st.theme.surface), radius, (2 * dpi as i32 / 96).max(1));
+                } else {
+                    theme::outline_round(dc, &field, theme::field_edge(&st.theme), radius, 1);
                 }
             }
             LRESULT(1)
         }
-        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
             let hdc = HDC(wparam.0 as *mut c_void);
-            let in_field = st.edits.contains(&HWND(lparam.0 as *mut c_void));
+            // A disabled Edit asks as a static one; the drop-down's list is a field too.
+            let in_field = msg == WM_CTLCOLORLISTBOX || st.edits.contains(&HWND(lparam.0 as *mut c_void));
             SetTextColor(hdc, COLORREF(if in_field { st.theme.text } else { st.theme.secondary_text }));
-            SetBkColor(hdc, COLORREF(if in_field { st.theme.background } else { st.theme.surface }));
-            LRESULT(if in_field { st.field.0 } else { st.bg.0 } as isize)
+            SetBkColor(hdc, COLORREF(st.theme.surface));
+            LRESULT(st.bg.0 as isize)
         }
         WM_DRAWITEM => {
             draw_button(st, &*(lparam.0 as *const DRAWITEMSTRUCT));
@@ -487,9 +613,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         // IsDialogMessageW asks this to find the Enter button; without it Enter does nothing in a plain window.
         DM_GETDEFID => LRESULT((DC_HASDEFID << 16) | IDOK.0 as isize),
         WM_COMMAND => {
+            // A field took or lost the focus: both fields' edges change.
+            let code = (wparam.0 >> 16) as u32;
+            if code == EN_SETFOCUS || code == EN_KILLFOCUS {
+                let _ = InvalidateRect(Some(hwnd), None, true);
+            }
             match (wparam.0 & 0xFFFF) as i32 {
+                ID_CHOICE if (wparam.0 >> 16) as u32 == CBN_SELCHANGE => {
+                    if let Some(changed) = st.changed {
+                        changed(SendMessageW(st.choice, CB_GETCURSEL, None, None).0.max(0) as usize, &st.edits);
+                    }
+                }
                 x if x == IDOK.0 => {
-                    st.result = Some(st.edits.iter().map(|&e| wide_text(e)).collect());
+                    // The drop-down's pick comes first, as its text.
+                    let picked = (!st.choice.0.is_null()).then(|| wide_text(st.choice));
+                    st.result = Some(picked.into_iter().chain(st.edits.iter().map(|&e| wide_text(e))).collect());
                     // The masked field's text is overwritten in the Edit's own buffer before it goes.
                     if let Some(&e) = st.masked.and_then(|i| st.edits.get(i)) {
                         let blank: Vec<u16> = std::iter::repeat_n(u16::from(b' '), GetWindowTextLengthW(e) as usize).chain([0]).collect();
@@ -515,14 +653,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
-/// The Connect dialog: the FTP URL its fields make, None when cancelled or the host cannot be used.
+/// The Connect dialog: the FTP or SFTP URL its fields make, None when cancelled or the address cannot be used.
 pub fn dialog(parent: HWND, t: &Theme) -> Option<String> {
     let f = Form { title: tr("conn.title").into(), note: None, labels: &LABELS, masked: Some(3), ok: tr("conn.connect").into() };
-    collect(&form(parent, t, &f)?)
+    let c = Choice { label: "conn.protocol", items: &PROTOCOLS, changed: protocol_changed };
+    collect(&form_with(parent, t, &f, Some(&c))?)
+}
+
+fn same_process(h: HWND) -> bool {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    pid == std::process::id()
 }
 
 /// Shows `f` modally over `parent`: each field's text on OK, None on Cancel or close.
 pub fn form(parent: HWND, t: &Theme, f: &Form) -> Option<Vec<Vec<u16>>> {
+    form_with(parent, t, f, None)
+}
+
+/// `form` with a drop-down list as its first row; its pick's text comes first in the result.
+fn form_with(parent: HWND, t: &Theme, f: &Form, choice: Option<&Choice>) -> Option<Vec<Vec<u16>>> {
     register();
     unsafe {
         let has_parent = !parent.0.is_null();
@@ -535,9 +685,11 @@ pub fn form(parent: HWND, t: &Theme, f: &Form) -> Option<Vec<Vec<u16>>> {
             font,
             own: font,
             bg: CreateSolidBrush(COLORREF(t.surface)),
-            field: CreateSolidBrush(COLORREF(t.background)),
             note: HWND::default(),
+            choice: HWND::default(),
+            changed: None,
             labels: Vec::new(),
+            metrics: Metrics::measure(frame_dpi, font, f.labels.iter().copied().chain(choice.map(|c| c.label)), &f.ok),
             edits: Vec::new(),
             ok: HWND::default(),
             cancel: HWND::default(),
@@ -547,14 +699,13 @@ pub fn form(parent: HWND, t: &Theme, f: &Form) -> Option<Vec<Vec<u16>>> {
             done: false,
             scroll: Default::default(),
         });
-        let dpi = theme::text_dpi(frame_dpi) as i32;
-        let size = client(f.labels.len() as i32 + i32::from(f.note.is_some()));
+        let size = st.metrics.client((f.labels.len() + usize::from(choice.is_some())) as i32 + i32::from(f.note.is_some()));
         let mut pr = RECT::default();
         if !has_parent || GetWindowRect(parent, &mut pr).is_err() {
             pr = RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) };
         }
         // Over the parent, inside its monitor's work area; the frame itself follows the display scale only.
-        let wr = crate::fit::window_rect((size.0 * dpi / 96, size.1 * dpi / 96), STYLE, frame_dpi, &pr);
+        let wr = crate::fit::window_rect(size, STYLE, frame_dpi, &pr);
         let (x, y, w, h) = (wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top);
         let hinst = GetModuleHandleW(None).map(Into::into).unwrap_or_default();
         let created = CreateWindowExW(
@@ -583,16 +734,21 @@ pub fn form(parent: HWND, t: &Theme, f: &Form) -> Option<Vec<Vec<u16>>> {
                         let _ = DwmSetWindowAttribute(hwnd, attr, &t.surface as *const u32 as *const c_void, 4);
                     }
                 }
-                create_children(hwnd, &mut st, f);
+                create_children(hwnd, &mut st, f, choice);
                 // The WM_SIZE of creation came before the controls: the scroll range and the first layout are set here.
                 let size = content(hwnd, &st);
                 st.scroll.fit(hwnd, size);
                 place(hwnd, &st);
-                if has_parent {
+                // A parent of another process (the askpass prompt over the main window) stays enabled: if this
+                // process were ended, nothing would enable it again.
+                let own = has_parent && same_process(parent);
+                if own {
                     let _ = EnableWindow(parent, false);
+                } else {
+                    let _ = SetForegroundWindow(hwnd);
                 }
                 let _ = ShowWindow(hwnd, SW_SHOW);
-                let _ = SetFocus(Some(st.edits[0]));
+                let _ = SetFocus(Some(if st.choice.0.is_null() { st.edits[0] } else { st.choice }));
                 let mut msg = MSG::default();
                 #[allow(clippy::while_immutable_condition)] // st.done is set by the window procedure during GetMessageW
                 while !st.done {
@@ -610,7 +766,7 @@ pub fn form(parent: HWND, t: &Theme, f: &Form) -> Option<Vec<Vec<u16>>> {
                         let _ = InvalidateRect(Some(hwnd), None, true);
                     }
                 }
-                if has_parent {
+                if own {
                     let _ = EnableWindow(parent, true); // before destroy, so activation returns to the parent
                 }
                 let _ = DestroyWindow(hwnd);
@@ -619,7 +775,6 @@ pub fn form(parent: HWND, t: &Theme, f: &Form) -> Option<Vec<Vec<u16>>> {
             Err(_) => None,
         };
         let _ = DeleteObject(st.bg.into());
-        let _ = DeleteObject(st.field.into());
         if !st.own.is_invalid() {
             let _ = DeleteObject(st.own.into());
         }
@@ -639,6 +794,38 @@ mod tests {
         assert_eq!(ftp_url("h", None, "me@x.org", "p:w@d/1", ""), "ftp://me%40x.org:p%3Aw%40d%2F1@h/");
         assert_eq!(ftp_url("h", Some(2121), "u", "p", "\\\\dir\\sub"), "ftp://u:p@h:2121/dir/sub");
         assert_eq!(ftp_url("h", None, "\u{f1}", "", ""), "ftp://%C3%B1@h/");
+    }
+
+    fn fields(t: &[&str]) -> Vec<Vec<u16>> {
+        t.iter().map(|s| s.encode_utf16().collect()).collect()
+    }
+
+    #[test]
+    fn sftp_url_table() {
+        assert_eq!(sftp_url("h.example", None, "", "").as_deref(), Some("sftp://h.example"));
+        assert_eq!(sftp_url("h", Some(22), "bob", "docs/sub").as_deref(), Some("sftp://bob@h/docs/sub"));
+        assert_eq!(sftp_url("h", Some(2222), "bob", "\\a\\b").as_deref(), Some("sftp://bob@h:2222/a/b"));
+        assert_eq!(sftp_url("[::1]", Some(2222), "u", "/x").as_deref(), Some("sftp://u@[::1]:2222/x"));
+        assert_eq!(sftp_url("::1", None, "", "").as_deref(), Some("sftp://[::1]"));
+        assert_eq!(sftp_url("h", None, "me@x.org", "").as_deref(), Some("sftp://me%40x.org@h"));
+        // Refused as a typed address would be: an option for ssh, a host that is not one, a user ssh would misread.
+        for (host, user) in [("-oProxyCommand=x", ""), ("a b", ""), ("a/b", ""), ("", ""), ("h", "-oX=y"), ("h", "a\tb")] {
+            assert_eq!(sftp_url(host, None, user, ""), None, "{host:?} {user:?}");
+        }
+    }
+
+    #[test]
+    fn connect_builds_the_picked_protocol() {
+        assert_eq!(collect(&fields(&["FTP", "h", "21", "u", "p", "x"])).as_deref(), Some("ftp://u:p@h/x"));
+        assert_eq!(collect(&fields(&["FTP", "h", "2121", "", "", ""])).as_deref(), Some("ftp://h:2121/"));
+        assert_eq!(collect(&fields(&["SFTP", "h", "22", "u", "", "/home/u"])).as_deref(), Some("sftp://u@h/home/u"));
+        assert_eq!(collect(&fields(&["SFTP", " h ", "2222", "u", "", ""])).as_deref(), Some("sftp://u@h:2222"));
+        // A password is never put in an SFTP address (ssh asks for it at login), even if one got into the field.
+        let url = collect(&fields(&["SFTP", "h", "22", "u", "s3cret", ""])).unwrap_or_default();
+        assert!(!url.contains("s3cret") && url == "sftp://u@h", "{url}");
+        assert_eq!(redact(&url), url, "nothing to hide");
+        assert_eq!(collect(&fields(&["SFTP", "-h", "22", "", "", ""])), None);
+        assert_eq!(collect(&fields(&["FTP", "a@b", "", "", "", ""])), None);
     }
 
     #[test]
@@ -762,11 +949,13 @@ mod tests {
 
     #[test]
     fn layout_rows_do_not_overlap() {
-        assert_eq!(client(5), (440, 280), "Connect keeps its size");
+
         for dpi in [96, 144, 192] {
             for (fields, note) in [(5, false), (1, true)] {
-                let size = client(fields as i32 + i32::from(note));
-                let l = layout(size.0 * dpi / 96, size.1 * dpi / 96, dpi, fields, note);
+                let m = Metrics { dpi, label: 140 * dpi / 96, row: 42 * dpi / 96, field: 240 * dpi / 96, button: 112 * dpi / 96 };
+                let size = m.client(fields as i32 + i32::from(note));
+                let l = layout(size.0, size.1, m, fields, note);
+                assert!(l.edits[0].2 >= m.field && l.labels[0].2 >= m.label);
                 for i in 1..fields {
                     assert!(l.edits[i].1 >= l.edits[i - 1].1 + l.edits[i - 1].3);
                 }

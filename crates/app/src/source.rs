@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::UI::Shell::Common::{ITEMIDLIST, SHCOLSTATE_TYPE_STR};
 use windows::Win32::UI::Shell::{
-    BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, ILClone, ILIsEqual, ILRemoveLastID, IShellFolder,
+    BFFM_INITIALIZED, BFFM_SETSELECTIONW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, ILClone, ILIsEqual, ILRemoveLastID, IShellFolder,
     SHBindToParent, SHBrowseForFolderW, SHGFI_USEFILEATTRIBUTES, SHGetNameFromIDList, SHParseDisplayName, SIGDN_FILESYSPATH,
 };
 use windows::core::Interface;
@@ -33,8 +33,8 @@ pub(crate) static BROWSER_NAV: Mailbox<Box<Pidl>> = Mailbox::new();
 /// A worker failed (archive extraction): the text in WORKER_ERROR is shown as an error box.
 pub(crate) const WM_WORKER_ERROR: u32 = WM_APP + 6;
 pub(crate) static WORKER_ERROR: Mailbox<String> = Mailbox::new();
-/// Most results the volume index returns per search.
-const USN_LIMIT: usize = 5000;
+/// Most results the volume index returns per search; also the most rows a duplicate search lists.
+pub(crate) const USN_LIMIT: usize = 5000;
 
 /// Volume indexes per drive letter. Each drive has its own slot, so a build (seconds) stalls only searches of that
 /// drive, which then share its index instead of building their own.
@@ -48,6 +48,9 @@ pub(crate) enum Source {
     Search(SearchListing),
     /// The folder exists but cannot be listed: the embedded Explorer view shows it.
     Browser(BrowserPlace),
+    /// More > Disk usage: the folder's sizes as a map (`usage.rs`); no list rows.
+    Usage(crate::usage::UsageView),
+    Sftp(crate::sftp_view::SftpView),
 }
 
 /// One directory of an archive, rows cached (the listing sorts on every `rows()` call).
@@ -69,6 +72,9 @@ pub(crate) struct SearchRow {
     pub bytes: Option<u64>,
     /// The containing folder's absolute PIDL, to parse it again on the UI thread.
     pub folder_pidl: Pidl,
+    /// A duplicate search's set the row belongs to (`Dups::labels`); 0 in a search.
+    pub set: usize,
+    pub duplicate_stamp: Option<std::time::SystemTime>,
 }
 
 pub(crate) struct SearchListing {
@@ -86,10 +92,17 @@ pub(crate) struct SearchListing {
     /// "Current folder only": the root folder alone is searched, not what is below it. Kept by every search this tab
     /// makes from these results.
     pub shallow: bool,
-    cancel: Arc<AtomicBool>,
+    /// Set for the results of "Find duplicates" (no needle): files with the same contents, in sets.
+    pub dups: Option<crate::dups::Dups>,
+    pub(crate) cancel: Arc<AtomicBool>,
 }
 
 impl SearchListing {
+    /// The tab's title: the search's text, or "Duplicates".
+    pub fn title(&self) -> String {
+        if self.dups.is_some() { tr("tabs.dups").to_string() } else { trf("tabs.search", &[("needle", &self.needle)]) }
+    }
+
     pub fn stop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
         self.running = false;
@@ -208,8 +221,9 @@ impl Source {
         match self {
             Source::Shell(l) => l.items.len(),
             Source::Archive(a) => a.rows.len(),
+            Source::Sftp(v) => v.rows.len(),
             Source::Search(s) => s.rows.len(),
-            Source::Browser(_) => 0,
+            Source::Browser(_) | Source::Usage(_) => 0,
         }
     }
 
@@ -227,6 +241,7 @@ impl Source {
                 _ => String::new(),
             },
             Source::Archive(a) => a.rows.get(i).map(|e| ArchiveListing::detail(e, sub)).unwrap_or_default(),
+            Source::Sftp(v) => v.rows.get(i).map(|e| crate::sftp_view::SftpView::detail(e, sub)).unwrap_or_default(),
             Source::Search(s) => s
                 .rows
                 .get(i)
@@ -238,18 +253,18 @@ impl Source {
                     _ => r.size.clone(),
                 })
                 .unwrap_or_default(),
-            Source::Browser(_) => String::new(),
+            Source::Browser(_) | Source::Usage(_) => String::new(),
         }
     }
 
     pub fn columns(&self) -> Vec<Column> {
         match self {
             Source::Shell(l) => l.columns.iter().map(|c| col(c.index, &c.title, c.width_chars, c.right_align)).collect(),
-            Source::Archive(_) => {
+            Source::Archive(_) | Source::Sftp(_) => {
                 vec![col(0, tr("col.name"), 40, false), col(1, tr("col.date_modified"), 20, false), col(2, tr("col.type"), 20, false), col(3, tr("col.size"), 12, true)]
             }
             Source::Search(_) => vec![col(0, tr("col.name"), 40, false), col(1, tr("col.folder"), 60, false), col(2, tr("col.type"), 20, false), col(3, tr("col.size"), 12, true)],
-            Source::Browser(_) => Vec::new(),
+            Source::Browser(_) | Source::Usage(_) => Vec::new(),
         }
     }
 
@@ -257,8 +272,8 @@ impl Source {
     pub fn column_count(&self) -> usize {
         match self {
             Source::Shell(l) => l.columns.len(),
-            Source::Archive(_) | Source::Search(_) => 4,
-            Source::Browser(_) => 0,
+            Source::Archive(_) | Source::Search(_) | Source::Sftp(_) => 4,
+            Source::Browser(_) | Source::Usage(_) => 0,
         }
     }
 
@@ -266,8 +281,10 @@ impl Source {
         match self {
             Source::Shell(l) => l.folder.name.clone(),
             Source::Archive(a) => a.listing.title(),
-            Source::Search(s) => trf("tabs.search", &[("needle", &s.needle)]),
+            Source::Sftp(v) => v.title(),
+            Source::Search(s) => s.title(),
             Source::Browser(b) => b.name.clone(),
+            Source::Usage(u) => u.title(),
         }
     }
 
@@ -276,8 +293,10 @@ impl Source {
         match self {
             Source::Shell(l) => l.folder.editing_name.clone(),
             Source::Archive(a) => a.listing.editing_name(),
+            Source::Sftp(v) => v.url(),
             Source::Search(s) => s.root_editing.clone(),
             Source::Browser(b) => b.editing.clone(),
+            Source::Usage(u) => u.editing.clone(),
         }
     }
 
@@ -286,8 +305,10 @@ impl Source {
         match self {
             Source::Shell(l) => l.folder.parsing_name.clone(),
             Source::Archive(a) => a.listing.editing_name(),
+            Source::Sftp(v) => v.url(),
             Source::Search(s) => s.root_parsing.clone(),
             Source::Browser(b) => b.parsing.clone(),
+            Source::Usage(u) => u.parsing.clone(),
         }
     }
 
@@ -295,6 +316,8 @@ impl Source {
     pub fn explorer_name(&self) -> String {
         match self {
             Source::Archive(a) => a.listing.archive.parent().map(|p| p.display().to_string()).unwrap_or_default(),
+            // Explorer has no SFTP; a handler another program registered for sftp: is never started from here.
+            Source::Sftp(_) => String::new(),
             _ => self.parsing_name(),
         }
     }
@@ -304,8 +327,10 @@ impl Source {
         match self {
             Source::Shell(l) => Target::Pidl(l.folder.pidl.clone()),
             Source::Archive(a) => Target::Name(a.listing.editing_name()),
+            Source::Sftp(v) => Target::Name(v.url()),
             Source::Search(s) => Target::Pidl(s.root.clone()),
             Source::Browser(b) => Target::Pidl(b.pidl.clone()),
+            Source::Usage(u) => Target::Pidl(u.pidl.clone()),
         }
     }
 
@@ -318,8 +343,11 @@ impl Source {
             }
             Source::Shell(l) => l.folder.parent_pidl().map(Target::Pidl),
             Source::Archive(a) => archive_parent(&a.listing.archive, &a.listing.dir).map(Target::Name),
+            Source::Sftp(v) => v.parent(),
             Source::Search(s) => Some(Target::Pidl(s.root.clone())),
             Source::Browser(b) => parent_pidl(&b.pidl).map(Target::Pidl),
+            // As from search results: the folder itself.
+            Source::Usage(u) => Some(Target::Pidl(u.pidl.clone())),
         }
     }
 }
@@ -343,12 +371,22 @@ fn shell_text(e: &ShellItem, column: Option<u32>) -> String {
 /// borrow of the listing held: the shell calls may pump messages, and a reload, a search batch or a tab change may
 /// replace or drop the listing meanwhile. The text is kept only when the row still holds that item.
 pub(crate) unsafe fn row_text(app: *mut App, i: usize, sub: usize) -> String {
-    if let Some(t) = crate::places::tile_text(app, i, sub) {
+    row_text_in(app, &mut dual::focused(app), i, sub)
+}
+
+/// `row_text` of a row of pane `p`'s tab.
+pub(crate) unsafe fn row_text_in(app: *mut App, p: &mut dual::PaneRef, i: usize, sub: usize) -> String {
+    if let Some(t) = crate::places::tile_text(app, p, i, sub) {
         return t;
     }
-    let (item, folder, column) = match source(app) {
+    let (item, folder, column) = match nav::source_of(app, p.tab) {
         Some(Source::Shell(l)) => {
             let (Some(e), Some(cell)) = (l.items.get(i), cell_of(l, i, sub)) else { return String::new() };
+            // Not kept in the row's cells: a value still pending changes when it arrives.
+            if let Some(own) = column_of(l, sub).and_then(crate::own_cols::Own::of) {
+                let e = e.clone();
+                return crate::own_cols::text(app, p, own, i, &e);
+            }
             if let Some(t) = cell.get() {
                 return t.clone();
             }
@@ -358,16 +396,16 @@ pub(crate) unsafe fn row_text(app: *mut App, i: usize, sub: usize) -> String {
         None => return String::new(),
     };
     let text = shell_text(&item, column);
-    if let Some(cell) = same_row(app, i, &folder, &item.pidl).and_then(|l| cell_of(l, i, sub)) {
+    if let Some(cell) = same_row(app, p.tab, i, &folder, &item.pidl).and_then(|l| cell_of(l, i, sub)) {
         let _ = cell.set(text.clone());
     }
     text
 }
 
-/// The active tab's listing, when it is still of `folder` and row `i` still holds `child`.
-unsafe fn same_row<'a>(app: *mut App, i: usize, folder: &Pidl, child: &Pidl) -> Option<&'a mut Listing> {
+/// Tab `t`'s listing, when it is still of `folder` and row `i` still holds `child`.
+pub(crate) unsafe fn same_row<'a>(app: *mut App, t: usize, i: usize, folder: &Pidl, child: &Pidl) -> Option<&'a mut Listing> {
     let a = &mut *app;
-    match a.tabs.get_mut(a.active)?.source.as_mut()? {
+    match a.tabs.get_mut(t)?.source.as_mut()? {
         Source::Shell(l) if same_pidl(&l.folder.pidl, folder) && l.items.get(i).is_some_and(|e| same_pidl(&e.pidl, child)) => Some(l),
         _ => None,
     }
@@ -430,13 +468,13 @@ pub(crate) fn sys_icon(name: &str, dir: bool) -> (usize, i32) {
 }
 
 /// Icon-theme icon, else the system icon for the name (the system list goes into the ListView on first use).
-unsafe fn name_icon(app: *mut App, name: &str, dir: bool) -> i32 {
-    if let Some(i) = views::theme_icon_for(app, name, dir) {
+unsafe fn name_icon(app: *mut App, p: &mut dual::PaneRef, name: &str, dir: bool) -> i32 {
+    if let Some(i) = views::theme_icon_for(p.views, name, dir) {
         return i;
     }
     let (himl, index) = sys_icon(name, dir);
-    if himl != 0 && !(*app).image_list_set {
-        views::set_small_source(app, HIMAGELIST(himl as isize));
+    if himl != 0 && !p.views.small_set {
+        views::set_small_source_in(app, p, HIMAGELIST(himl as isize));
     }
     index
 }
@@ -453,30 +491,38 @@ pub(crate) fn shell_icon(item: &ShellItem, folder: &Pidl) -> i32 {
     item.icon_index(folder).1
 }
 
-/// Details-view small icon of row `i` of the active tab, cached per row.
-pub(crate) unsafe fn small_icon(app: *mut App, i: usize) -> i32 {
+/// Details-view small icon of row `i` of pane `p`'s tab, cached per row.
+pub(crate) unsafe fn small_icon(app: *mut App, p: &mut dual::PaneRef, i: usize) -> i32 {
     // A shell row's icon comes from shell calls that may pump messages: worked out from copies as in `row_text`.
-    if let Some(Source::Shell(l)) = source(app) {
+    if let Some(Source::Shell(l)) = nav::source_of(app, p.tab) {
         let (Some(&known), Some(item)) = (l.icons.get(i), l.items.get(i)) else { return 0 };
         if known != ICON_UNKNOWN {
             return known;
         }
         let (id, item, folder) = (item.pidl.as_ptr() as usize, item.clone(), l.folder.pidl.clone());
         // A theme's icon goes by name; the shell's own is looked up on the worker: a slow file holds only the worker.
-        let icon = match (views::theme_icon(app, &item), &mut (*app).views.row_icons) {
-            (Some(icon), _) => icon,
-            (None, Some(worker)) => return worker.ask(i, id, &item, &folder),
-            (None, None) => shell_icon(&item, &folder),
+        let icon = match views::theme_icon(p.views, &item) {
+            Some(icon) => icon,
+            None => match &mut p.views.row_icons {
+                Some(worker) => return worker.ask(i, id, &item, &folder),
+                None => shell_icon(&item, &folder),
+            },
         };
-        if let Some(slot) = same_row(app, i, &folder, &item.pidl).and_then(|l| l.icons.get_mut(i)) {
+        if let Some(slot) = same_row(app, p.tab, i, &folder, &item.pidl).and_then(|l| l.icons.get_mut(i)) {
             *slot = icon;
         }
         return icon;
     }
-    let (cache, name, dir, own): (&mut Vec<i32>, String, bool, Option<i32>) = match &mut cur(app).source {
+    let a = &mut *app;
+    let Some(tab) = a.tabs.get_mut(p.tab) else { return 0 };
+    let (cache, name, dir, own): (&mut Vec<i32>, String, bool, Option<i32>) = match &mut tab.source {
         Some(Source::Archive(a)) => {
             let Some(e) = a.rows.get(i) else { return 0 };
             (&mut a.icons, e.name.clone(), e.is_dir, None)
+        }
+        Some(Source::Sftp(v)) => {
+            let Some(e) = v.rows.get(i) else { return 0 };
+            (&mut v.icons, e.name.clone(), e.dir, None)
         }
         Some(Source::Search(s)) => {
             let Some(r) = s.rows.get(i) else { return 0 };
@@ -488,13 +534,13 @@ pub(crate) unsafe fn small_icon(app: *mut App, i: usize) -> i32 {
     if *slot == ICON_UNKNOWN {
         *slot = match own {
             // A search row has its file's own system icon already; the name only decides on a theme or on the list source.
-            Some(icon) => views::theme_icon_for(app, &name, dir).unwrap_or_else(|| {
-                if !(*app).image_list_set {
-                    name_icon(app, &name, dir);
+            Some(icon) => views::theme_icon_for(p.views, &name, dir).unwrap_or_else(|| {
+                if !p.views.small_set {
+                    name_icon(app, p, &name, dir);
                 }
                 icon
             }),
-            None => name_icon(app, &name, dir),
+            None => name_icon(app, p, &name, dir),
         };
     }
     *slot
@@ -503,11 +549,17 @@ pub(crate) unsafe fn small_icon(app: *mut App, i: usize) -> i32 {
 /// WM_ROW_ICON: a row's icon from the worker, into its row when that still holds the item it was asked for.
 pub(crate) unsafe fn on_row_icon(app: *mut App) {
     let Some(f) = crate::row_icons::FOUND.take((*app).hwnd) else { return };
-    let Some(slot) = same_row(app, f.row, &f.folder, &f.child).and_then(|l| l.icons.get_mut(f.row)) else { return };
-    *slot = f.icon;
-    // Most types look as their placeholder did: only a row whose icon changes is drawn again.
-    if (*app).views.row_icons.as_mut().and_then(|r| r.answered(f.row)) != Some(f.icon) {
-        SendMessageW((*app).list, LVM_REDRAWITEMS, Some(WPARAM(f.row)), Some(LPARAM(f.row as isize)));
+    // Into each pane that shows the folder (each has its own worker; both panes may show one folder).
+    let tabs: Vec<usize> = [Some((*app).active), dual::other_tab(app)].into_iter().flatten().collect();
+    for t in tabs {
+        let Some(slot) = same_row(app, t, f.row, &f.folder, &f.child).and_then(|l| l.icons.get_mut(f.row)) else { continue };
+        *slot = f.icon;
+        for p in dual::panes_showing(app, t) {
+            // Most types look as their placeholder did: only a row whose icon changes is drawn again.
+            if p.views.row_icons.as_mut().and_then(|r| r.answered(f.row)) != Some(f.icon) {
+                SendMessageW(p.list, LVM_REDRAWITEMS, Some(WPARAM(f.row)), Some(LPARAM(f.row as isize)));
+            }
+        }
     }
 }
 
@@ -517,7 +569,7 @@ pub(crate) unsafe fn archive_menu(app: *mut App, pt: POINT) {
     let archive = a.listing.archive.clone();
     let entries = [(1, tr("menu.source.extract_all_to").to_string()), (2, tr("menu.source.extract_here").to_string())];
     let dest = match ui::popup(app, &entries, &[], pt.x, pt.y) {
-        1 => pick_folder((*app).hwnd),
+        1 => pick_folder((*app).hwnd, archive.parent().unwrap_or(&archive)),
         2 => archive.parent().map(|p| p.to_path_buf()),
         _ => None,
     };
@@ -539,15 +591,9 @@ pub(crate) static ARCHIVE_PASSWORD: Mailbox<Box<(PathBuf, bool, ArchiveJob)>> = 
 /// Runs `job` on a worker; an error goes back to window `hwnd` as a message box, a missing or wrong password as
 /// WM_ARCHIVE_PASSWORD.
 pub(crate) fn run_job(hwnd: isize, archive: PathBuf, job: ArchiveJob) {
-    struct Running;
-    impl Drop for Running {
-        fn drop(&mut self) {
-            JOBS.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-    JOBS.fetch_add(1, Ordering::SeqCst);
+    let running = job_started();
     std::thread::spawn(move || {
-        let _running = Running;
+        let _running = running;
         let _com = ComInit::sta();
         let r = match &job {
             ArchiveJob::Open(e) => archive_view::open(&archive, "").and_then(|l| l.extract_for_open(e)).and_then(|p| instance::open_default_app(&p)),
@@ -569,8 +615,22 @@ pub(crate) fn run_job(hwnd: isize, archive: PathBuf, job: ArchiveJob) {
     });
 }
 
-/// Archive jobs still running.
-static JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Jobs still running (archive jobs, copies to the other pane, SFTP transfers).
+pub(crate) static JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counts a job in `JOBS` until it is dropped, on the job's thread.
+pub(crate) struct Running(());
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        JOBS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn job_started() -> Running {
+    JOBS.fetch_add(1, Ordering::SeqCst);
+    Running(())
+}
 
 /// Called after the window closed, before the process ends: a job stopped midway leaves a member cut short, and the
 /// next "Extract all" keeps that file as one that was already there.
@@ -619,15 +679,25 @@ pub(crate) unsafe fn with_password<T>(app: *mut App, archive: &Path, op: impl Fn
     }
 }
 
-unsafe fn pick_folder(owner: HWND) -> Option<PathBuf> {
+/// The folder dialog of "Extract all to...", opened on `start` (the archive's folder, as Explorer's Extract all offers).
+unsafe fn pick_folder(owner: HWND, start: &Path) -> Option<PathBuf> {
+    unsafe extern "system" fn select(hwnd: HWND, msg: u32, _: LPARAM, start: LPARAM) -> i32 {
+        if msg == BFFM_INITIALIZED {
+            SendMessageW(hwnd, BFFM_SETSELECTIONW, Some(WPARAM(1)), Some(start));
+        }
+        0
+    }
     // The API's fixed MAX_PATH display-name buffer; the path itself comes from SHGetNameFromIDList below.
     let mut name = [0u16; 260];
     let title = HSTRING::from(tr("dlg.extract_title"));
+    let start = HSTRING::from(start.as_os_str());
     let bi = BROWSEINFOW {
         hwndOwner: owner,
         pszDisplayName: PWSTR(name.as_mut_ptr()),
         lpszTitle: PCWSTR(title.as_ptr()),
         ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+        lpfn: Some(select),
+        lParam: LPARAM(start.as_ptr() as isize),
         ..Default::default()
     };
     let p = SHBrowseForFolderW(&bi);
@@ -667,6 +737,7 @@ pub(crate) unsafe fn activate(app: *mut App, index: usize) {
             }
             run_job(hwnd.0 as isize, archive, ArchiveJob::Open(e));
         }
+        Some(Source::Sftp(_)) => crate::sftp_view::open(app, index),
         Some(Source::Search(s)) => {
             let Some(r) = s.rows.get(index) else { return };
             let parsing = r.item.parsing_name();
@@ -721,7 +792,9 @@ pub(crate) unsafe fn start_search(app: *mut App, t: usize, needle: &str, push: b
     if query.is_empty() {
         return;
     }
-    let query = query.with_deep((*app).profile.search_contents);
+    // A `tag:` term looks in this window's tags, read again first if another window wrote them.
+    crate::tags::fresh(app);
+    let query = query.with_deep((*app).profile.search_contents).with_tags((*app).tags.tagged());
     let (root, root_parsing, root_editing, root_crumbs) = match &tab.source {
         Some(Source::Shell(l)) => (l.folder.pidl.clone(), l.folder.parsing_name.clone(), l.folder.editing_name.clone(), tab.crumbs.clone()),
         Some(Source::Search(s)) => (s.root.clone(), s.root_parsing.clone(), s.root_editing.clone(), s.root_crumbs.clone()),
@@ -765,6 +838,7 @@ pub(crate) unsafe fn start_search(app: *mut App, t: usize, needle: &str, push: b
         generation,
         running: true,
         shallow,
+        dups: None,
         cancel: cancel.clone(),
     };
     tabs::set_title((*app).strip, t, &trf("tabs.search", &[("needle", &needle)]));
@@ -940,7 +1014,7 @@ pub(crate) fn hit_for_path(path: &Path) -> Option<Hit> {
 }
 
 /// Worker side: the text the list shows, computed once per hit.
-fn rows_of(hits: Vec<Hit>) -> Vec<SearchRow> {
+pub(crate) fn rows_of(hits: Vec<Hit>) -> Vec<SearchRow> {
     // Hits of one walker batch share a parent folder: map its Size and Type columns once.
     #[allow(clippy::type_complexity)] // a one-off tuple of borrows out of the match below
     let mut last: Option<(*mut c_void, (Option<u32>, Option<u32>))> = None;
@@ -967,6 +1041,8 @@ fn rows_of(hits: Vec<Hit>) -> Vec<SearchRow> {
                 folder: h.folder,
                 folder_pidl: h.pidl,
                 item: h.item,
+                set: 0,
+                duplicate_stamp: None,
             }
         })
         .collect()
@@ -986,12 +1062,21 @@ pub(crate) unsafe fn on_search_batch(app: *mut App, batch: Box<SearchBatch>) {
         s.running = false;
     }
     let count = s.rows.len();
+    // The other pane's search fills its own list.
+    if dual::in_other(app, t, |app| show_batch(app, before, count, done)) {
+        return;
+    }
     if t != (*app).active {
         if let Some((c, d)) = s.sort {
             sort_rows(s, c, d);
         }
         return;
     }
+    show_batch(app, before, count, done);
+}
+
+/// The active tab's search grew from `before` to `count` rows: the list follows.
+unsafe fn show_batch(app: *mut App, before: usize, count: usize, done: bool) {
     let list = (*app).list;
     if count > 0 || done {
         nav::stop_skeleton(app);
@@ -1006,7 +1091,9 @@ pub(crate) unsafe fn on_search_batch(app: *mut App, batch: Box<SearchBatch>) {
                 sort_search(app, c, d);
             }
     }
-    ui::update_status(app);
+    if !dual::lent(app) {
+        ui::update_status(app);
+    }
 }
 
 /// Search rows by column `col` (0 name, 1 folder, 2 type, 3 size): folders first, then the column, then the name, natural order (StrCmpLogicalW, as Explorer).
@@ -1026,11 +1113,12 @@ pub(crate) fn search_cmp(col: usize, a: &SearchRow, b: &SearchRow) -> std::cmp::
 }
 
 /// Stable, so batches arriving later do not flip equal rows; the icon cache goes with the order.
-fn sort_rows(s: &mut SearchListing, col: usize, desc: bool) {
+pub(crate) fn sort_rows(s: &mut SearchListing, col: usize, desc: bool) {
     // Its comparison ends in StrCmpLogicalW, not proven a total order: the shared sort cannot panic on it.
+    // Duplicates sort inside their sets; the sets keep their order.
     rexplorer_core::folder::stable_sort_by(&mut s.rows, |a, b| {
         let o = search_cmp(col, a, b);
-        if desc { o.reverse() } else { o }
+        a.set.cmp(&b.set).then(if desc { o.reverse() } else { o })
     });
     s.sort = Some((col, desc));
     s.icons.fill(ICON_UNKNOWN);
@@ -1096,7 +1184,12 @@ pub(crate) unsafe fn prune_search(app: *mut App, picks: &[(usize, String)]) {
     remove_indices(&mut s.rows, &gone);
     let len = s.rows.len();
     s.icons = vec![ICON_UNKNOWN; len];
+    if let Some(d) = &mut s.dups {
+        d.groups = crate::dups::runs(&s.rows, &d.labels);
+    }
+    list::set_groups(app, false);
     SendMessageW(list, LVM_SETITEMCOUNT, Some(WPARAM(len)), Some(LPARAM(LVSICF_NOSCROLL as isize)));
+    list::set_groups(app, true);
     list::set_item_state(list, usize::MAX, LIST_VIEW_ITEM_STATE_FLAGS(0), LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0));
     if let Some(i) = next {
         list::select_after_delete(list, i, len);
@@ -1139,9 +1232,28 @@ pub(crate) unsafe fn cancel_search(app: *mut App) -> bool {
 /// The past searches kept.
 pub(crate) const PAST_SEARCHES: usize = 20;
 
-/// What a search is kept as in the past searches: its text, trimmed; None for nothing to search for.
+/// What a search is kept as in the past searches: its text, trimmed; None for nothing to search for, and for an
+/// address with a password in it.
 fn kept_search(needle: &str) -> Option<&str> {
-    Some(needle.trim()).filter(|n| !n.is_empty())
+    Some(needle.trim()).filter(|n| !n.is_empty() && crate::suggest_list::may_offer(n))
+}
+
+/// Drops the past searches that hold a password (kept by versions that kept any search); true when there were some.
+fn scrub_searches(r: &mut Recent) -> bool {
+    let bad: Vec<String> = r.items().iter().filter(|t| !crate::suggest_list::may_offer(t)).cloned().collect();
+    for t in &bad {
+        r.remove(t);
+    }
+    !bad.is_empty()
+}
+
+/// The past searches kept in `path`, the file rewritten without any that holds a password.
+pub(crate) fn load_searches(path: std::path::PathBuf) -> Recent {
+    let mut r = Recent::load_capped(path, PAST_SEARCHES);
+    if scrub_searches(&mut r) {
+        r.save();
+    }
+    r
 }
 
 /// Keeps `needle` as the newest past search (the user pressed Enter in the box, or opened or selected one of its
@@ -1152,20 +1264,11 @@ pub(crate) unsafe fn keep_search(app: *mut App, needle: &str) {
         // Another window may have cleared or added since: write back the file's list, not this window's old copy.
         (*app).searches.reload();
     }
-    if (*app).searches.items().first().is_none_or(|s| s != needle) {
+    if scrub_searches(&mut (*app).searches) | (*app).searches.items().first().is_none_or(|s| s != needle) {
         (*app).searches.push(needle);
         if !(*app).secondary {
             (*app).searches.save();
         }
-    }
-    share_searches(app);
-}
-
-/// Hands the search box's drop-down what it may offer now. Call after any change to `searches` or to show_recent.
-pub(crate) unsafe fn share_searches(app: *mut App) {
-    let list = if (*app).profile.show_recent { (*app).searches.items().to_vec() } else { Vec::new() };
-    if let Ok(mut items) = (*app).search_items.lock() {
-        *items = list;
     }
 }
 
@@ -1177,6 +1280,11 @@ pub(crate) unsafe fn keep_shown_search(app: *mut App) {
     }
 }
 
+/// Whether `source` holds the results of a search typed in the box (not of "Find duplicates").
+pub(crate) fn is_search(source: &Option<Source>) -> bool {
+    matches!(source, Some(Source::Search(s)) if s.dups.is_none())
+}
+
 /// As-you-type searches start at this many characters; Enter searches any non-empty text. Below it a showing search
 /// stays: going back to the folder would rewrite the box under the user's typing.
 const MIN_TYPED: usize = 2;
@@ -1186,7 +1294,7 @@ const MIN_TYPED: usize = 2;
 pub(crate) unsafe fn on_search_timer(app: *mut App) {
     let text = window_text((*app).search);
     let text = text.trim();
-    let (active, searching) = ((*app).active, matches!(&cur(app).source, Some(Source::Search(_))));
+    let (active, searching) = ((*app).active, is_search(&cur(app).source));
     let same = matches!(&cur(app).source, Some(Source::Search(s)) if s.needle == text);
     if text.is_empty() {
         if searching {
@@ -1201,21 +1309,24 @@ pub(crate) unsafe fn on_search_timer(app: *mut App) {
     }
 }
 
+/// Enter in the search box on `text`, typed there or a past search taken from its suggestions: searches the active
+/// tab, keeps `text` as the newest search and returns to the list.
+pub(crate) unsafe fn search_enter(app: *mut App, text: &str) {
+    keep_search(app, text);
+    let _ = SetFocus(Some(ui::view_hwnd(app)));
+    // A search's own place in the history is its root folder, already recorded when it started.
+    let push = !is_search(&cur(app).source);
+    start_search(app, (*app).active, text, push);
+}
+
 /// The search box: Enter searches the active tab, Escape stops the search; both return to the list.
 pub(crate) unsafe extern "system" fn search_subclass(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _id: usize, data: usize) -> LRESULT {
     let app = data as *mut App;
     match msg {
         WM_KEYDOWN if wparam.0 == VK_RETURN.0 as usize => {
-            let text = window_text(hwnd);
-            keep_search(app, &text);
-            let _ = SetFocus(Some(ui::view_hwnd(app)));
-            // A search's own place in the history is its root folder, already recorded when it started.
-            let push = !matches!(cur(app).source, Some(Source::Search(_)));
-            start_search(app, (*app).active, &text, push);
+            search_enter(app, &window_text(hwnd));
             LRESULT(0)
         }
-        // An open list of past searches closes first; the next Escape leaves the box.
-        WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize && edit::suggestions_open() => DefSubclassProc(hwnd, msg, wparam, lparam),
         WM_KEYDOWN if wparam.0 == VK_ESCAPE.0 as usize => {
             let _ = KillTimer(Some((*app).hwnd), crate::TIMER_SEARCH);
             cancel_search(app);
@@ -1224,7 +1335,47 @@ pub(crate) unsafe extern "system" fn search_subclass(hwnd: HWND, msg: u32, wpara
         }
         // No beep for Enter and Escape in a single-line Edit.
         WM_CHAR if wparam.0 == 0x0D || wparam.0 == 0x1B => LRESULT(0),
+        WM_MOUSEMOVE | WM_MOUSELEAVE => {
+            let hot = msg == WM_MOUSEMOVE;
+            if hot && !(*app).search_hot {
+                let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                let _ = TrackMouseEvent(&mut tme);
+            }
+            if (*app).search_hot != hot {
+                (*app).search_hot = hot;
+                let _ = InvalidateRect(Some((*app).hwnd), Some(&(*app).search_field as *const RECT), true);
+            }
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
+        WM_PAINT | WM_PRINTCLIENT => {
+            let r = DefSubclassProc(hwnd, msg, wparam, lparam);
+            search_prompt(app, hwnd, (msg == WM_PRINTCLIENT).then_some(HDC(wparam.0 as *mut c_void)));
+            r
+        }
         _ => DefSubclassProc(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// The search box's prompt over its empty, unfocused Edit, in its font and formatting rectangle, in the secondary
+/// text (WINDOWTEXT in a contrast theme). Never part of the Edit's text, so the caret, IME and value are untouched.
+unsafe fn search_prompt(app: *mut App, edit: HWND, dc: Option<HDC>) {
+    use windows::Win32::Graphics::Gdi::{DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, GetDC, HGDIOBJ, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT};
+    if GetFocus() == edit || GetWindowTextLengthW(edit) > 0 {
+        return;
+    }
+    let own = dc.is_none();
+    let dc = dc.unwrap_or_else(|| GetDC(Some(edit)));
+    let mut r = RECT::default();
+    SendMessageW(edit, EM_GETRECT, None, Some(LPARAM(&mut r as *mut RECT as isize)));
+    let font = SendMessageW(edit, WM_GETFONT, None, None).0;
+    let old = SelectObject(dc, HGDIOBJ(font as *mut c_void));
+    let t = &(*app).theme;
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, windows::Win32::Foundation::COLORREF(if t.contrast.is_some() { t.text } else { t.secondary_text }));
+    theme::draw_text(dc, tr("tb.search_cue"), &mut r, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    SelectObject(dc, old);
+    if own {
+        ReleaseDC(Some(edit), dc);
     }
 }
 
@@ -1235,11 +1386,11 @@ pub(crate) unsafe fn enter_browser(app: *mut App, place: &BrowserPlace) {
     let a = &mut *app;
     if a.browser.is_none() {
         // Creating the view blocks this thread for a moment: the skeleton stands in for it meanwhile.
-        a.skeleton = true;
+        a.view.skeleton = true;
         SendMessageW(a.list, LVM_SETITEMCOUNT, Some(WPARAM(0)), Some(LPARAM(0)));
         let _ = InvalidateRect(Some(a.list), None, true);
         let _ = windows::Win32::Graphics::Gdi::UpdateWindow(a.list);
-        a.skeleton = false;
+        a.view.skeleton = false;
         let hwnd = a.hwnd.0 as isize;
         // Runs inside the browser's own message handling: only post.
         let post = move |p: Pidl| {
@@ -1306,6 +1457,8 @@ mod tests {
     fn a_past_search_is_its_trimmed_text() {
         assert_eq!(kept_search("  budget 2026 "), Some("budget 2026"));
         assert_eq!(kept_search("   "), None);
+        assert_eq!(kept_search(" ftp://bob:s3cret@h/docs/ "), None, "an address with a password is never kept");
+        assert_eq!(kept_search("ftp://bob@h/docs/"), Some("ftp://bob@h/docs/"));
         assert_eq!(kept_search(""), None);
         assert_eq!(PAST_SEARCHES, 20);
     }
@@ -1483,6 +1636,7 @@ mod tests {
             generation,
             running: true,
             shallow: false,
+            dups: None,
             cancel: Arc::new(AtomicBool::new(false)),
         };
         let mut tab = nav::Tab {
@@ -1497,6 +1651,7 @@ mod tests {
             latest: Arc::default(),
             top: 7,
             selected: vec![r"C:\x\needle.txt".into()],
+            forget_view: false,
             select_after: Vec::new(),
             search_after: None,
             crumbs: Vec::new(),

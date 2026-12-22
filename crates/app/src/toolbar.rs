@@ -113,8 +113,9 @@ fn labelled_width(text_w: i32, dropdown: bool, dpi: u32) -> i32 {
     if text_w == 0 && !dropdown {
         return button_width(dpi);
     }
+    let (g, dd) = (theme::glyph_px(), theme::chevron_px(theme::glyph_px()));
     let text = if text_w > 0 { scale(8, dpi) + text_w } else { 0 };
-    scale(12 + 16, dpi) + text + if dropdown { scale(6 + 10, dpi) } else { 0 } + scale(12, dpi)
+    scale(12 + g, dpi) + text + if dropdown { scale(6 + dd, dpi) } else { 0 } + scale(12, dpi)
 }
 
 /// Left edge of each entry and the total width: entries side by side, `gap` wherever a group starts or ends.
@@ -170,6 +171,15 @@ unsafe fn geometry(hwnd: HWND, s: &State) -> (Vec<i32>, Vec<i32>, i32) {
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
     let mut over = need - rc.right;
+    if over > 0 && rc.right > 0 {
+        for (w, b) in widths.iter_mut().zip(&s.buttons) {
+            if !b.hidden && !b.label.is_empty() {
+                let saving = (2 * (scale(12, dpi) - scale(8, dpi))).min((*w - labelled_width(0, b.dropdown, dpi) - 1).max(0));
+                *w -= saving;
+                over -= saving;
+            }
+        }
+    }
     for (w, b) in widths.iter_mut().zip(&s.buttons).rev() {
         // No client width: not laid out yet.
         if over <= 0 || rc.right == 0 {
@@ -536,17 +546,19 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
     let _ = GetClientRect(hwnd, &mut rc);
     let (cw, ch) = (rc.right.max(1), rc.bottom.max(1));
     let dpi = GetDpiForWindow(hwnd);
-    if s.font_dpi != dpi {
+    // Keyed on the text size too: the glyphs grow a little with it (theme::glyph_px).
+    let gpx = theme::glyph_px();
+    if s.font_dpi != dpi * 100 + gpx as u32 {
         for f in [s.font, s.small] {
             if !f.is_invalid() {
                 let _ = DeleteObject(f.into());
             }
         }
-        s.font = theme::icon_font(dpi, 16);
-        s.small = theme::icon_font(dpi, 10);
-        s.font_dpi = dpi;
+        s.font = theme::icon_font(dpi, gpx);
+        s.small = theme::icon_font(dpi, theme::chevron_px(gpx));
+        s.font_dpi = dpi * 100 + gpx as u32;
     }
-    let (lefts, widths, _) = geometry(hwnd, s);
+    let (lefts, widths, need) = geometry(hwnd, s);
     let rect = |i: usize| RECT { left: lefts[i], top: 0, right: lefts[i] + widths[i], bottom: ch };
     let dc = CreateCompatibleDC(Some(wdc));
     let bmp = CreateCompatibleBitmap(wdc, cw, ch);
@@ -567,6 +579,8 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
         }
     }
     let ui_font = if s.ui_font.is_invalid() { HFONT(GetStockObject(DEFAULT_GUI_FONT).0) } else { s.ui_font };
+    // The focused button's fill rectangle, corner radius and fill: its ring is drawn last.
+    let mut ring = None;
     for (i, b) in s.buttons.iter().enumerate() {
         let r = rect(i);
         if b.is_spacer() || b.hidden {
@@ -585,19 +599,28 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
             _ if b.checked => Some(t.selection),
             _ => None,
         };
+        // Inside a segment the fill is inset on every side; a lone button's fill is the whole pill.
+        let (my, rad) = if b.group.is_some() { (m, inner) } else { (0, radius) };
+        let fr = RECT { left: r.left + m, top: r.top + my, right: r.right - m, bottom: r.bottom - my };
         if let Some(c) = fill {
-            // Inside a segment the fill is inset on every side; a lone button's fill is the whole pill.
-            let (my, rad) = if b.group.is_some() { (m, inner) } else { (0, radius) };
-            let fr = RECT { left: r.left + m, top: r.top + my, right: r.right - m, bottom: r.bottom - my };
             theme::fill_round(dc, &fr, c, rad);
             if b.enabled && s.hover == Some(i) && s.pressed != Some(i) {
                 theme::hot_outline(dc, &fr, t, rad, dpi);
             }
         }
+        // A checked toggle keeps its mark under hover and press: a 2 px accent line along the fill's lower edge.
+        if b.checked {
+            let inset = scale(12, dpi).min((fr.right - fr.left) / 5);
+            let bar = RECT { left: fr.left + inset, top: fr.bottom - scale(2, dpi).max(1), right: fr.right - inset, bottom: fr.bottom };
+            theme::fill_round(dc, &bar, theme::on_selection(t, t.accent), 0);
+        }
+        if s.focused && s.focus == i && b.is_item() {
+            ring = Some((fr, rad, fill.unwrap_or(if b.group.is_some() { t.surface } else { t.background })));
+        }
         let lit = fill == Some(t.selection); // glyph on a selection fill (pressed is selection too in contrast)
         let text = match t.contrast {
             Some(c) if !b.enabled => c.gray,
-            _ if !b.enabled => theme::blend(t.background, t.secondary_text, 0.5),
+            _ if !b.enabled => theme::disabled_ink(t),
             _ if lit => theme::on_selection(t, t.text),
             _ => t.text,
         };
@@ -612,8 +635,8 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
             continue;
         }
         // Glyph, label, chevron, left to right.
-        let mut x = r.left + scale(12, dpi);
-        let mut tr = RECT { left: x, right: x + scale(16, dpi), ..r };
+        let mut x = r.left + scale(if label && need > cw { 8 } else { 12 }, dpi);
+        let mut tr = RECT { left: x, right: x + scale(gpx, dpi), ..r };
         DrawTextW(dc, &mut g, &mut tr, DT_CENTER | flags);
         x = tr.right;
         if label {
@@ -629,18 +652,14 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
         if b.dropdown {
             SelectObject(dc, s.small.into());
             let mut c = glyph(0xE70D);
-            let mut tr = RECT { left: x + scale(6, dpi), right: x + scale(16, dpi), ..r };
+            let mut tr = RECT { left: x + scale(6, dpi), right: x + scale(6 + theme::chevron_px(gpx), dpi), ..r };
             DrawTextW(dc, &mut c, &mut tr, DT_CENTER | flags);
         }
         SelectObject(dc, s.font.into());
     }
-    if s.focused && s.focus < s.buttons.len() && s.buttons[s.focus].is_item() {
-        // DrawFocusRect inverts what is under it, so it shows on every fill and in the contrast themes.
-        let r = rect(s.focus);
-        let i = scale(4, dpi);
-        SetTextColor(dc, COLORREF(t.text));
-        SetBkColor(dc, COLORREF(t.background));
-        let _ = DrawFocusRect(dc, &RECT { left: r.left + i, top: r.top + i, right: r.right - i, bottom: r.bottom - i });
+    // The shared focus ring, last, on the focused button's own fill.
+    if let Some((fr, rad, fill)) = ring {
+        theme::focus_ring(dc, &fr, &s.theme, fill, rad, dpi);
     }
     SelectObject(dc, old_font);
     let _ = BitBlt(wdc, 0, 0, cw, ch, Some(dc), 0, 0, SRCCOPY);
@@ -910,7 +929,11 @@ mod tests {
             assert_eq!(right, bar);
             assert!(wide(4) > bare, "every label fits");
             let (right, bar) = end(need - 1);
-            assert!(right <= bar && wide(4) == bare && wide(2) > bare_menu, "the last label goes first");
+            assert!(right <= bar && wide(4) > bare, "the labels move closer before any goes");
+            // The four labelled buttons each give up their wide padding first.
+            let tight = need - 4 * 2 * (scale(12, dpi) - scale(8, dpi));
+            let (right, bar) = end(tight - 1);
+            assert!(right <= bar && wide(4) == bare && wide(2) > bare_menu, "then the last label goes first");
             let least = 2 * bare_menu + 2 * bare;
             let (right, bar) = end(least);
             assert_eq!((right, wide(1), wide(2)), (bar, bare_menu, bare_menu), "no label left, every button in view");

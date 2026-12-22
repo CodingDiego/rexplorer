@@ -386,6 +386,76 @@ pub fn ui_font(t: &Theme, dpi: u32) -> HFONT {
     if f.is_invalid() { create_font(h, "Segoe UI") } else { f }
 }
 
+/// (face, points, dpi, text size): what one `line` measure depends on.
+type LineKey = (String, i32, u32, u32, bool);
+
+thread_local! {
+    /// The main window's UI font (face, points), set with its theme; `line` measures it.
+    static LINE_FONT: std::cell::RefCell<(String, i32)> = std::cell::RefCell::new((Theme::light().font, Theme::light().font_size));
+    /// `line` results by (face, points, dpi, text size).
+    static LINES: std::cell::RefCell<Vec<(LineKey, i32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The theme whose UI font sizes the bars and rows (`line`, `band`): call when the main window's theme changes.
+pub fn set_line_font(t: &Theme) {
+    LINE_FONT.with(|f| *f.borrow_mut() = (t.font.clone(), t.font_size));
+}
+
+/// One line of the UI font at display `dpi` and the Windows text size, in physical px: its measured tmHeight.
+/// Measured once per font, DPI and text size.
+pub fn line(dpi: u32) -> i32 {
+    let (face, pt) = LINE_FONT.with(|f| f.borrow().clone());
+    measured_line(face, pt, dpi, false)
+}
+
+pub fn heading_line(dpi: u32) -> i32 {
+    let (face, pt) = LINE_FONT.with(|f| f.borrow().clone());
+    measured_line(face, (pt - 1).clamp(6, 72), dpi, true)
+}
+
+fn measured_line(face: String, pt: i32, dpi: u32, heading: bool) -> i32 {
+    let key = (face, pt, dpi, text_scale(), heading);
+    if let Some(h) = LINES.with(|l| l.borrow().iter().find(|(k, _)| *k == key).map(|(_, h)| *h)) {
+        return h;
+    }
+    let t = Theme { font: key.0.clone(), font_size: pt, ..Theme::light() };
+    let h = unsafe {
+        let font = if heading { header_font(&t, dpi, pt) } else { ui_font(&t, dpi) };
+        let dc = CreateCompatibleDC(None);
+        let old = SelectObject(dc, font.into());
+        let mut tm = TEXTMETRICW::default();
+        let ok = GetTextMetricsW(dc, &mut tm).as_bool();
+        SelectObject(dc, old);
+        let _ = DeleteDC(dc);
+        let _ = DeleteObject(font.into());
+        // A failed measure: the font's nominal height.
+        if ok { tm.tmHeight } else { muldiv(pt, scaled_dpi(dpi, text_scale()) as i32, 72) * 4 / 3 }
+    };
+    LINES.with(|l| l.borrow_mut().push((key, h)));
+    h
+}
+
+/// A band or control that holds one line of text: `min` px at 96 DPI, or the measured line plus `pad`, whichever
+/// is taller, in physical px at `dpi`. Text size grows the line, not the whitespace around it.
+pub fn band(min: i32, pad: i32, dpi: u32) -> i32 {
+    muldiv(min, dpi as i32, 96).max(line(dpi) + muldiv(pad, dpi as i32, 96))
+}
+
+/// The command glyph size G (96-DPI px) at `pct` percent text size: 16, growing to 20 at 225 %.
+pub fn glyph_px_at(pct: u32) -> i32 {
+    (16.0 + 4.0 * (pct as f32 / 100.0 - 1.0) / 1.25).round().clamp(16.0, 20.0) as i32
+}
+
+/// G at the current text size; drop-down chevrons are 0.6 G (at least 10).
+pub fn glyph_px() -> i32 {
+    glyph_px_at(text_scale())
+}
+
+/// The drop-down chevron for glyph size `g`.
+pub fn chevron_px(g: i32) -> i32 {
+    ((g * 6 + 5) / 10).max(10)
+}
+
 pub fn icon_font(dpi: u32, px: i32) -> HFONT {
     first_existing(-muldiv(px, dpi as i32, 96), "Segoe Fluent Icons", "Segoe MDL2 Assets")
 }
@@ -406,8 +476,154 @@ pub fn hover(t: &Theme) -> u32 {
     if t.contrast.is_some() { t.background } else { blend(t.background, t.text, 0.08) }
 }
 
+/// The row tint of a folder compare's mark, `kind` 0 only here, 1 newer or older, 2 different or clash: the card's
+/// colour moved a little toward green, blue or amber. None in a contrast theme, where the Compare column's text alone
+/// carries the state.
+pub fn compare_tint(t: &Theme, kind: u8) -> Option<u32> {
+    // 0x00BBGGRR.
+    const HUES: [u32; 3] = [0x0040_A040, 0x00D0_8030, 0x0020_A0E0];
+    if t.contrast.is_some() {
+        return None;
+    }
+    Some(blend(t.surface, *HUES.get(kind as usize)?, if t.dark { 0.24 } else { 0.16 }))
+}
+
 pub fn pressed(t: &Theme) -> u32 {
     if t.contrast.is_some() { t.selection } else { blend(t.background, t.text, 0.14) }
+}
+
+/// Which built-in palette `t` shows unchanged (Some(dark)), or None for a person's own colors.
+fn stock(t: &Theme) -> Option<bool> {
+    let same = |b: &Theme| {
+        [t.background, t.surface, t.text, t.secondary_text, t.accent] == [b.background, b.surface, b.text, b.secondary_text, b.accent]
+    };
+    if t.contrast.is_some() {
+        None
+    } else if same(&Theme::light()) {
+        Some(false)
+    } else if same(&Theme::dark()) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// A COLORREF from the design table's #RRGGBB.
+const fn rgb(v: u32) -> u32 {
+    (v & 0xFF) << 16 | (v & 0xFF00) | (v >> 16) & 0xFF
+}
+
+/// WCAG relative luminance of a COLORREF.
+fn luminance(c: u32) -> f32 {
+    let ch = |i: u32| {
+        let v = ((c >> (8 * i)) & 0xFF) as f32 / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * ch(0) + 0.7152 * ch(1) + 0.0722 * ch(2)
+}
+
+/// WCAG contrast ratio of two COLORREFs (1 to 21).
+pub fn contrast_ratio(a: u32, b: u32) -> f32 {
+    let (x, y) = (luminance(a), luminance(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+/// Black or white, whichever reads better on `fill`.
+fn black_or_white(fill: u32) -> u32 {
+    if contrast_ratio(0xFF_FFFF, fill) >= contrast_ratio(0, fill) { 0xFF_FFFF } else { 0 }
+}
+
+/// Outline of text fields and secondary buttons: WINDOWTEXT in a contrast theme, the secondary text in a custom one.
+pub fn field_edge(t: &Theme) -> u32 {
+    match stock(t) {
+        Some(false) => rgb(0x687789),
+        Some(true) => rgb(0x8996A6),
+        None => t.secondary_text,
+    }
+}
+
+/// Ink of controls that cannot be used now (inactive toolbar commands and their labels); GRAYTEXT in a contrast
+/// theme. Never for descriptive text.
+pub fn disabled_ink(t: &Theme) -> u32 {
+    match (t.contrast, stock(t)) {
+        (Some(c), _) => c.gray,
+        (None, Some(false)) => rgb(0x939EAC),
+        (None, Some(true)) => rgb(0x777F89),
+        (None, None) => blend(t.background, t.secondary_text, 0.70),
+    }
+}
+
+/// Label and check mark on an accent fill (primary buttons, ticked boxes); HIGHLIGHTTEXT in a contrast theme.
+pub fn on_accent(t: &Theme) -> u32 {
+    match (t.contrast, stock(t)) {
+        (Some(c), _) => c.highlight_text,
+        (None, Some(false)) => 0xFF_FFFF,
+        (None, Some(true)) => rgb(0x0F2338),
+        (None, None) => black_or_white(t.accent),
+    }
+}
+
+/// The primary (accent) fill, under the pointer or held down: 8 % then 16 % away from its label.
+pub fn primary_fill(t: &Theme, hot: bool, pressed: bool) -> u32 {
+    if t.contrast.is_some() {
+        return if pressed { t.selection } else { t.accent };
+    }
+    match (stock(t), hot || pressed, pressed) {
+        (_, false, _) => t.accent,
+        (Some(false), _, true) => rgb(0x004889),
+        (Some(false), _, false) => rgb(0x00539F),
+        (Some(true), _, true) => rgb(0x48A6EB),
+        (Some(true), _, false) => rgb(0x7EC7FF),
+        (None, _, p) => blend(t.accent, 0xFF_FFFF - on_accent(t), if p { 0.16 } else { 0.08 }),
+    }
+}
+
+/// The keyboard focus stroke on `fill`: the accent where it shows (3:1), else the text, else black or white. In a
+/// contrast theme WINDOWTEXT, or HIGHLIGHTTEXT on a selection.
+pub fn focus_color(t: &Theme, fill: u32) -> u32 {
+    if let Some(c) = t.contrast {
+        return if fill == t.selection { c.highlight_text } else { t.text };
+    }
+    [t.accent, t.text].into_iter().find(|&c| contrast_ratio(c, fill) >= 3.0).unwrap_or_else(|| black_or_white(fill))
+}
+
+/// The shared keyboard focus ring: a 2 px stroke inside `r`, 2 px in from its edge, corners `radius` - 2, in
+/// `focus_color` on `fill`. Paint it last.
+pub unsafe fn focus_ring(dc: HDC, r: &RECT, t: &Theme, fill: u32, radius: i32, dpi: u32) {
+    let (w, inset) = ((2 * dpi as i32 / 96).max(1), 2 * dpi as i32 / 96);
+    let inner = RECT { left: r.left + inset, top: r.top + inset, right: r.right - inset, bottom: r.bottom - inset };
+    unsafe { outline_round(dc, &inner, focus_color(t, fill), (radius - inset).max(0), w) };
+}
+
+/// The selected-row marker: an accent stripe 3 px wide from `left`, centred between `top` and `bottom`, at least 12
+/// px tall and 10 px shorter than the row; HIGHLIGHTTEXT on the selection in a contrast theme.
+pub unsafe fn selection_mark(dc: HDC, left: i32, top: i32, bottom: i32, t: &Theme, dpi: u32) {
+    let s = |v: i32| muldiv(v, dpi as i32, 96);
+    let h = s(12).max(bottom - top - s(10)).min(bottom - top);
+    let y = top + (bottom - top - h) / 2;
+    unsafe { fill_round(dc, &RECT { left, top: y, right: left + s(3).max(2), bottom: y + h }, on_selection(t, t.accent), s(3) / 2) };
+}
+
+/// A dialog's text field: a 1 px field edge around `field`, 2 px in the focus colour while the keyboard focus is in a
+/// window inside it (its Edit). `fill` is the field's own colour.
+pub unsafe fn field_outline(dc: HDC, owner: HWND, field: &RECT, t: &Theme, fill: u32, radius: i32, dpi: u32) {
+    let edge = RECT { right: field.right - 1, bottom: field.bottom - 1, ..*field };
+    let focused = unsafe {
+        let mut r = RECT::default();
+        let f = windows::Win32::UI::Input::KeyboardAndMouse::GetFocus();
+        !f.is_invalid() && IsChild(owner, f).as_bool() && GetWindowRect(f, &mut r).is_ok() && {
+            let _ = MapWindowPoints(None, Some(owner), std::slice::from_raw_parts_mut(&mut r as *mut RECT as *mut POINT, 2));
+            let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+            cx > field.left.min(field.right) && cx < field.right.max(field.left) && cy > field.top && cy < field.bottom
+        }
+    };
+    unsafe {
+        if focused {
+            outline_round(dc, &edge, focus_color(t, fill), radius, (2 * dpi as i32 / 96).max(1));
+        } else {
+            outline_round(dc, &edge, field_edge(t), radius, 1);
+        }
+    }
 }
 
 /// `base` as the user sees it: while a Windows contrast theme is on, the system colors replace the palette.
@@ -432,8 +648,12 @@ pub fn effective_theme(base: &Theme, high_contrast: bool, sys: impl Fn(SYS_COLOR
     t
 }
 
-/// True while Windows has a contrast theme on.
+/// True while Windows has a contrast theme on (or `REXPLORER_HIGH_CONTRAST=1`, which the smoke checks use, as no test
+/// may change the Windows setting).
 pub fn high_contrast_on() -> bool {
+    if std::env::var_os("REXPLORER_HIGH_CONTRAST").is_some_and(|v| v == "1") {
+        return true;
+    }
     let mut hc = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
     unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, Some(&mut hc as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) }
         .is_ok()
@@ -621,6 +841,66 @@ mod tests {
     }
 
     #[test]
+    fn roles_follow_the_design_table() {
+        let (l, d) = (Theme::light(), Theme::dark());
+        assert_eq!([field_edge(&l), disabled_ink(&l), on_accent(&l)], [rgb(0x687789), rgb(0x939EAC), 0xFF_FFFF]);
+        assert_eq!([field_edge(&d), disabled_ink(&d), on_accent(&d)], [rgb(0x8996A6), rgb(0x777F89), rgb(0x0F2338)]);
+        assert_eq!([primary_fill(&l, false, false), primary_fill(&l, true, false), primary_fill(&l, true, true)], [l.accent, rgb(0x00539F), rgb(0x004889)]);
+        assert_eq!([primary_fill(&d, false, false), primary_fill(&d, true, false), primary_fill(&d, false, true)], [d.accent, rgb(0x7EC7FF), rgb(0x48A6EB)]);
+        assert_eq!((hover(&l), pressed(&l), hover(&d), pressed(&d)), (rgb(0xE0E2E6), rgb(0xD3D6DB), rgb(0x313439), rgb(0x3D4045)));
+        // The spec's checked pairs, rounded down to two places.
+        let at_least = |a: u32, b: u32, min: f32| assert!(contrast_ratio(a, b) >= min, "{a:06X} on {b:06X}: {}", contrast_ratio(a, b));
+        for t in [&l, &d] {
+            at_least(t.secondary_text, t.surface, 6.1);
+            at_least(t.secondary_text, t.selection, 5.0);
+            at_least(focus_color(t, t.selection), t.selection, 5.1);
+            at_least(field_edge(t), t.surface, 4.5);
+            at_least(on_accent(t), t.accent, 6.0);
+            at_least(on_accent(t), primary_fill(t, true, true), 6.0);
+            assert_eq!(focus_color(t, t.surface), t.accent);
+        }
+    }
+
+    #[test]
+    fn roles_of_a_persons_own_colors() {
+        // A yellow accent: black labels, primary fills step toward white; the accent fails 3:1 on white, so focus
+        // takes the text.
+        let t = Theme { accent: rgb(0xFFD700), background: rgb(0xFAFAFA), secondary_text: rgb(0x707070), ..Theme::light() };
+        assert_eq!(on_accent(&t), 0);
+        assert_eq!(primary_fill(&t, true, false), blend(t.accent, 0xFF_FFFF, 0.08));
+        assert_eq!(primary_fill(&t, false, true), blend(t.accent, 0xFF_FFFF, 0.16));
+        assert_eq!(field_edge(&t), t.secondary_text);
+        assert_eq!(disabled_ink(&t), blend(t.background, t.secondary_text, 0.70));
+        assert_eq!(focus_color(&t, 0xFF_FFFF), t.text);
+        // Accent and text both unreadable on the fill: black or white.
+        let flat = Theme { accent: rgb(0x808080), text: rgb(0x808080), ..Theme::light() };
+        assert_eq!(focus_color(&flat, rgb(0x808080)), 0);
+        // A navy accent takes white labels that step toward black.
+        let navy = Theme { accent: rgb(0x102060), ..Theme::light() };
+        assert_eq!((on_accent(&navy), primary_fill(&navy, true, false)), (0xFF_FFFF, blend(navy.accent, 0, 0.08)));
+    }
+
+    #[test]
+    fn roles_in_contrast_are_system_colors() {
+        let t = contrast_theme(Theme::dark());
+        let c = t.contrast.unwrap();
+        assert_eq!([field_edge(&t), disabled_ink(&t), on_accent(&t)], [t.secondary_text, c.gray, c.highlight_text]);
+        assert_eq!([primary_fill(&t, true, false), primary_fill(&t, false, true)], [t.accent, t.selection]);
+        assert_eq!([focus_color(&t, t.surface), focus_color(&t, t.selection)], [t.text, c.highlight_text]);
+    }
+
+    #[test]
+    fn focus_ring_is_two_pixels_two_in() {
+        on_dib(|dc, at| unsafe {
+            focus_ring(dc, &RECT { left: 4, top: 4, right: 36, bottom: 36 }, &Theme::light(), 0xFF_FFFF, 6, 96);
+            let a = Theme::light().accent;
+            let dib = (a & 0xFF) << 16 | (a & 0xFF00) | (a >> 16) & 0xFF;
+            assert_eq!((at(20, 6), at(20, 7)), (dib, dib), "2 px stroke from 2 px in");
+            assert_eq!((at(20, 5), at(20, 8), at(20, 20)), (0xA06020, 0xA06020, 0xA06020), "nothing else");
+        });
+    }
+
+    #[test]
     fn on_selection_only_in_contrast() {
         assert_eq!(on_selection(&Theme::light(), 0x123456), 0x123456);
         let c = contrast_theme(Theme::light());
@@ -696,6 +976,17 @@ mod tests {
         assert_eq!(dpis.map(|d| scaled_dpi(d, 100)), dpis, "100 % text size leaves the DPI alone");
         assert_eq!(dpis.map(|d| font_height(9, d, 100)), [-12, -15, -18, -21, -24, -30]);
         assert_eq!(dpis.map(card_radius), [10, 12, 15, 17, 20, 25]);
+    }
+
+    #[test]
+    fn compare_tints_differ_and_none_in_contrast() {
+        let light = Theme::light();
+        let tints: Vec<u32> = (0..3).filter_map(|k| compare_tint(&light, k)).collect();
+        assert_eq!(tints.len(), 3);
+        assert!(tints.iter().all(|&c| c != light.surface) && tints[0] != tints[1] && tints[1] != tints[2]);
+        assert_eq!(compare_tint(&light, 3), None);
+        let contrast = effective_theme(&light, true, |_| 0x00FF_FFFF);
+        assert!((0..3).all(|k| compare_tint(&contrast, k).is_none()));
     }
 
     #[test]

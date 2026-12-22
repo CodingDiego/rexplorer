@@ -2,8 +2,12 @@
 //! one character) plus the filters `kind:`, `date:`, `size:`, `ext:`, `name:` and `content:`, with their Spanish
 //! names (`tipo:`, `fecha:`, `tamaño:`, `nombre:`, `contenido:`) and values, joined by `OR`, `AND` and `NOT` (or a
 //! leading `-`). A token that is not a filter, or a filter with a value it does not know, is a plain word (so it
-//! matches nothing, as in Explorer).
+//! matches nothing, as in Explorer). rexplorer's own `tag:` (`etiqueta:`) asks for items carrying a tag (`tag:` alone:
+//! any tag), from the tags the window hands the query (`with_tags`); Explorer has no tags for every file.
 use std::path::Path;
+use std::sync::Arc;
+
+use crate::tags::Tagged;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::FILETIME;
@@ -32,6 +36,8 @@ pub enum Test {
     Size(u64, u64),
     /// Lowercase extensions without the dot; any of them.
     Ext(Vec<String>),
+    /// A tag (lowercase, may hold `*` and `?`) the item carries; empty: any tag.
+    Tag(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +52,8 @@ pub struct Query {
     pub groups: Vec<Vec<Term>>,
     /// Plain words also look in file contents, read from disk (Folder options > Search).
     deep: bool,
+    /// The items' tags `Test::Tag` looks in.
+    tagged: Arc<Tagged>,
 }
 
 impl Test {
@@ -53,7 +61,7 @@ impl Test {
     fn cost(&self, not: bool, deep: bool) -> u8 {
         match self {
             Test::Word(w) if deep && !not && !has_wildcard(w) => 3,
-            Test::Word(_) | Test::Name(_) => 0,
+            Test::Word(_) | Test::Name(_) | Test::Tag(_) => 0,
             Test::Kind(_) | Test::Ext(_) => 1,
             Test::Date(..) | Test::Size(..) => 2,
             Test::Content(_) => 3,
@@ -143,7 +151,8 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
 }
 
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
+/// (year, month, day) of a day count since 1970-01-01.
+pub fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719468;
     let era = z.div_euclid(146097);
     let doe = z - era * 146097;
@@ -390,7 +399,7 @@ impl Query {
             }
             let test = text
                 .split_once(':')
-                .filter(|(_, v)| !v.is_empty())
+                .filter(|(k, v)| !v.is_empty() || is_tag_key(k))
                 .and_then(|(key, value)| filter(key, value, &toks, &mut i, today, week_start))
                 .unwrap_or(Test::Word(text));
             let term = Term { not: neg, test };
@@ -414,7 +423,18 @@ impl Query {
             groups.push(vec![term]);
         }
         // Cheap groups first, so the contents of a file are read only for names that already fit.
-        Query { groups, deep: false }.with_deep(false)
+        Query { groups, deep: false, tagged: Arc::default() }.with_deep(false)
+    }
+
+    /// The query with the items' tags its `tag:` terms look in.
+    pub fn with_tags(mut self, tagged: Tagged) -> Query {
+        self.tagged = Arc::new(tagged);
+        self
+    }
+
+    /// A query of `groups` only, with this one's tags (contents not looked in).
+    pub fn with_groups(&self, groups: Vec<Vec<Term>>) -> Query {
+        Query { groups, deep: false, tagged: self.tagged.clone() }
     }
 
     /// The query with plain words looking in contents too (or not), its groups ordered again: a group that may read
@@ -490,18 +510,20 @@ impl Query {
         modified_day: impl FnMut() -> Option<i64>,
         contents: impl FnMut() -> Option<String>,
     ) -> bool {
-        self.matches_lazy(display, || file.to_string(), is_folder, size, modified_day, contents)
+        self.matches_lazy(display, || file.to_string(), || file.to_string(), is_folder, size, modified_day, contents)
     }
 
     /// Whether the item answers every group. `display` is its name as shown (the extension may be hidden), `file` its
     /// file name, which costs the shell a second call: it is asked for only when the display name did not settle a
     /// term that can reach an extension (a dot or a wildcard in it, or a filter on the extension). A term fits when
     /// either name fits. The facts beyond the names are asked for once, and only when a term needs them: `contents`
-    /// is its text, lowercase.
+    /// is its text, lowercase; `path` its full path, asked for only by a `tag:` term.
+    #[allow(clippy::too_many_arguments)] // each fact is asked for lazily, only when a term needs it
     pub fn matches_lazy(
         &self,
         display: &str,
         file: impl FnMut() -> String,
+        path: impl FnMut() -> String,
         is_folder: impl FnMut() -> bool,
         size: impl FnMut() -> Option<u64>,
         modified_day: impl FnMut() -> Option<i64>,
@@ -518,6 +540,10 @@ impl Query {
         });
         let (mut folder, mut size, mut day, mut text) =
             (Cached(None, is_folder), Cached(None, size), Cached(None, modified_day), Cached(None, contents));
+        let mut tags = Cached(None, {
+            let mut path = path;
+            move || self.tagged.0.get(&crate::tags::key(&path())).cloned().unwrap_or_default()
+        });
         self.groups.iter().all(|group| {
             group.iter().any(|t| {
                 let found = match &t.test {
@@ -529,6 +555,7 @@ impl Query {
                     Test::Date(from, to) => day.get().is_some_and(|d| (*from..*to).contains(&d)),
                     Test::Size(lo, hi) => !*folder.get() && size.get().is_some_and(|s| (*lo..*hi).contains(&s)),
                     Test::Ext(list) => !*folder.get() && list.contains(&file.get().1),
+                    Test::Tag(t) => tags.get().iter().any(|x| t.is_empty() || if has_wildcard(t) { wild(t, x) } else { x == t }),
                 };
                 found != t.not
             })
@@ -543,9 +570,10 @@ impl Query {
             return false;
         }
         let md = md.flatten();
-        self.matches(
+        self.matches_lazy(
             &name,
-            &name,
+            || name.clone(),
+            || path.display().to_string(),
             || md.as_ref().is_some_and(|m| m.is_dir()),
             || md.as_ref().map(|m| m.len()),
             || md.as_ref().and_then(|m| m.modified().ok()).and_then(|t| local_day(filetime(t))),
@@ -589,6 +617,7 @@ fn filter(key: &str, value: &str, toks: &[(String, bool)], i: &mut usize, today:
             found.or_else(|| compare(value, |v| date_value(v, today, week_start), (i64::MIN, i64::MAX))).map(|(from, to)| Test::Date(from, to))
         }
         "name" | "filename" | "nombre" => Some(Test::Name(value.to_string())),
+        k if is_tag_key(k) => Some(Test::Tag(value.trim().to_string())),
         "content" | "contents" | "contenido" => {
             // The wildcards of a contents search are the index's own: a phrase, its last word a prefix.
             let phrase = value.trim_matches(['*', '?']).replace(['*', '?'], " ");
@@ -596,6 +625,10 @@ fn filter(key: &str, value: &str, toks: &[(String, bool)], i: &mut usize, today:
         }
         _ => None,
     }
+}
+
+fn is_tag_key(key: &str) -> bool {
+    matches!(key, "tag" | "tags" | "etiqueta" | "etiquetas")
 }
 
 /// `text` in the display name, or, when it can reach an extension the display name hides, in the file name.
@@ -701,6 +734,36 @@ mod tests {
 
     fn w(text: &str) -> Test {
         Test::Word(text.into())
+    }
+
+    #[test]
+    fn tag_terms_look_in_the_tags_given() {
+        let mut t = crate::tags::Tags::default();
+        let set = |path: &str, tags: &[&str]| crate::tags::Change::Set { path: path.into(), tags: tags.iter().map(|t| t.to_string()).collect(), note: String::new() };
+        t.apply(&set("C:\\d\\a.txt", &["Work", "two words"]), 1);
+        t.apply(&set("C:\\d\\b.txt", &["home"]), 1);
+        let tagged = t.tagged();
+        let on = |q: &str, path: &str| {
+            let name = path.rsplit('\\').next().unwrap_or_default().to_string();
+            p(q).with_tags(tagged.clone()).matches_lazy(&name, || name.clone(), || path.to_string(), || false, || None, || None, || None)
+        };
+        assert_eq!(tests(&p("tag:Work")), [Test::Tag("work".into())]);
+        assert_eq!(tests(&p("tag:")), [Test::Tag(String::new())], "tag: alone is any tag, not a plain word");
+        assert_eq!(tests(&p(r#"tag:"two words""#)), [Test::Tag("two words".into())]);
+        assert_eq!(tests(&p("etiqueta:casa")), [Test::Tag("casa".into())]);
+        assert!(on("tag:work", "C:\\d\\A.TXT") && !on("tag:work", "C:\\d\\b.txt") && !on("tag:work", "C:\\d\\c.txt"));
+        assert!(on(r#"tag:"two words""#, "C:\\d\\a.txt") && on("tag:wo*", "C:\\d\\a.txt") && !on("tag:wor", "C:\\d\\a.txt"), "a whole tag, or a wildcard");
+        assert!(on("tag:", "C:\\d\\b.txt") && !on("tag:", "C:\\d\\c.txt"));
+        // With the other terms: a name, an OR, a NOT.
+        assert!(on("a tag:work", "C:\\d\\a.txt") && !on("b tag:work", "C:\\d\\b.txt"));
+        assert!(on("tag:work OR tag:home", "C:\\d\\b.txt") && on("-tag:work", "C:\\d\\b.txt") && !on("-tag:work", "C:\\d\\a.txt"));
+        // Without tags handed over, nothing carries one; the name alone does not decide it.
+        assert!(!p("tag:work").matches("a.txt", "a.txt", || false, || None, || None, || None));
+        assert_eq!(p("tag:work").name_verdict("a.txt"), None);
+        assert!(!p("tag:work").needs_meta());
+        // path_matches (the indexes' rows) asks the path too.
+        assert!(p("tag:home").with_tags(tagged.clone()).path_matches(Path::new("C:\\d\\b.txt")));
+        assert!(format!("{:?}", p("tag:x").with_tags(tagged)).contains("Tagged(2 items)"), "no tag list or note in a debug line");
     }
 
     #[test]
