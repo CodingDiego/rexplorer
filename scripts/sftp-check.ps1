@@ -19,6 +19,7 @@ param([string]$Exe = (Join-Path $PSScriptRoot '..\target\release\rexplorer.exe')
 $ErrorActionPreference = 'Continue'
 $Ssh = Join-Path $env:SystemRoot 'System32\OpenSSH\ssh.exe'
 if (-not (Test-Path $Ssh)) { 'SKIP sftp: Windows'' OpenSSH Client is not installed'; exit 0 }
+if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { 'SKIP sftp: Docker is not installed'; exit 0 }
 & docker --context $Context version --format '{{.Server.Version}}' *> $null
 if ($LASTEXITCODE -ne 0) { "SKIP sftp: Docker context '$Context' is not reachable"; exit 0 }
 Add-Type -ReferencedAssemblies Accessibility @'

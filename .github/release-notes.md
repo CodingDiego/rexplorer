@@ -1,4 +1,4 @@
-rexplorer 1.4.0 follows 1.3.0 in the 1.x line. It adds a setup window, dual pane with compare and sync, SFTP, tags, Rename several, Find duplicates, Disk usage and a new look, and fixes menus that opened blank white. It replaces Windows Explorer's folder windows; the desktop, the taskbar and Start stay Explorer's. The changes are listed in full in `CHANGELOG.md` under 1.4.0.
+rexplorer 1.4.1 follows 1.3.0 in the 1.x line (1.4.0 was tagged but never published). It adds a setup window, dual pane with compare and sync, SFTP, tags, Rename several, Find duplicates, Disk usage and a new look, and fixes menus that opened blank white. It replaces Windows Explorer's folder windows; the desktop, the taskbar and Start stay Explorer's. The changes are listed in full in `CHANGELOG.md` under 1.4.1.
 
 **If an earlier version did not start, use this one.** Every release up to 1.2.1 needed the Visual C++ Redistributable.
 Without it Windows showed "MSVCP140.dll was not found" and rexplorer never opened. The runtime is now inside the exe,
@@ -13,7 +13,7 @@ in the rename box sends the window Back, and Enter then renames whatever item si
 folder now shown. This is fixed since 1.0.0-rc.1: typing no longer navigates, and a rename always applies to the
 item it was opened on (22 of 22 live renames after the fix).
 
-**The easy way.** Download `rexplorer-setup-1.4.0-x64.exe` (`-arm64` for ARM PCs), double-click it, check the options you
+**The easy way.** Download `rexplorer-setup-1.4.1-x64.exe` (`-arm64` for ARM PCs), double-click it, check the options you
 want and choose Install. To open folders with rexplorer, check "Make rexplorer the default file manager". The file is
 not signed, so Windows SmartScreen may warn first.
 
