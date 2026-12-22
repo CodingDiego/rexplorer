@@ -34,7 +34,7 @@ flag. Every pull request only type-checks the targets (the `clippy` job). A cras
 
 ## Rules for changes
 
-- Never run `--install`, `--uninstall`, `--register`, `--unregister`, `--import-explorer` or the install scripts
+- Never run `--setup`, `--install`, `--uninstall`, `--register`, `--unregister`, `--import-explorer` or the install scripts
   (`install.ps1`, `master-install.ps1`, `restore-explorer.ps1`) against your real profile while testing; set
   `REXPLORER_INSTALL_DIR`, `REXPLORER_REG_BASE=Software\rexplorer-test\<tag>`, `REXPLORER_PROGRAMS_DIR`,
   `REXPLORER_STARTUP_DIR` and a scratch `APPDATA` / `LOCALAPPDATA` in the environment (the scripts take the same as
@@ -94,7 +94,7 @@ Before tagging:
 4. Move the Unreleased lines of `CHANGELOG.md` under the new version and date, then add the release notes
    (with their Known gaps) to it.
 5. Bump the version, tag it, and check that the release workflow's zips, the bare
-   `rexplorer-<version>-<arch>.exe` files and `SHA256SUMS.txt` match.
+   `rexplorer-<version>-<arch>.exe` and `rexplorer-setup-<version>-<arch>.exe` files and `SHA256SUMS.txt` match.
 6. Copy `manifests/c/CodingDiego/rexplorer/<old>/` to the new version, put in the new URLs and the zips' SHA-256 from
    `SHA256SUMS.txt`, run `winget validate`, and submit it to microsoft/winget-pkgs. Skip this for a pre-release
    (a version with a `-`, such as 1.0.0-rc.1): the release job never marks it latest, and winget and the update

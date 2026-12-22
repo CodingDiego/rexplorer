@@ -39,6 +39,7 @@ mod row_icons;
 mod rename_dialog;
 mod rtl;
 mod session;
+mod setup;
 mod shellwin;
 mod sidebar;
 mod sftp_view;
@@ -482,7 +483,7 @@ fn main() -> Result<()> {
         ui::InstallOutcome::Failed => 1,
     };
     if args.register || args.unregister {
-        std::process::exit(code(unsafe { ui::register_flow(None, args.unregister, args.quiet) }));
+        std::process::exit(code(unsafe { ui::register_flow(None, args.unregister, true, args.quiet) }));
     }
     if args.install || args.uninstall {
         // Both ask first unless --quiet, which the Apps and Features entry's UninstallString passes.
@@ -495,6 +496,11 @@ fn main() -> Result<()> {
     // The desktop icons view never stays elevated: its icons are files any program can replace.
     if (!args.elevated || args.desktop_icons) && rexplorer_core::elevation::is_elevated() && (rexplorer_core::elevation::relaunch_unelevated().is_ok() || args.desktop_icons) {
         return Ok(());
+    }
+    // The release's setup file is this exe under another name: a double-click opens the setup window. After the
+    // step above, so "Run as administrator" neither installs nor opens anything elevated.
+    if args.setup || (command_args().next().is_none() && std::env::current_exe().is_ok_and(|e| cli::is_setup_exe(&e))) {
+        std::process::exit(code(unsafe { setup::run() }));
     }
     // A lone link or an `/idlist` line (cli::forward_of judges the raw line), after the step above so a link opens unelevated.
     let args = if args.forward {
@@ -1631,7 +1637,7 @@ unsafe fn on_command(app: *mut App, cmd: u16) {
         }
         CMD_MORE => ui::more_menu(app),
         CMD_REGISTER | CMD_UNREGISTER => {
-            ui::register_flow(Some((*app).hwnd), cmd == CMD_UNREGISTER, false);
+            ui::register_flow(Some((*app).hwnd), cmd == CMD_UNREGISTER, true, false);
         }
         CMD_INSTALL | CMD_UNINSTALL => {
             ui::install_flow(Some((*app).hwnd), cmd == CMD_UNINSTALL, true, false, None);
