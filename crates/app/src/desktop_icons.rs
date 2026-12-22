@@ -39,6 +39,7 @@ use windows::Win32::UI::Shell::{DefSubclassProc, SHGetImageList, SetWindowSubcla
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
 
+use crate::delete::{self, After, What};
 use crate::ui::{self, Entry};
 
 /// The window's class; install closes a running view by it.
@@ -317,6 +318,7 @@ pub(crate) fn run() -> Result<()> {
             DispatchMessageW(&msg);
         }
     }
+    crate::source::wait_for_jobs();
     Ok(())
 }
 
@@ -542,11 +544,18 @@ unsafe fn verb_on_selection(hwnd: HWND, verb: &str, shift: bool) {
 unsafe fn delete_selection(hwnd: HWND, shift: bool) {
     let items = selected_items();
     let paths: Vec<String> = items.iter().map(|i| i.parsing_name()).filter(|p| ui::is_fs_path(p)).collect();
-    if !shift && !items.is_empty() && paths.len() == items.len() {
-        let done = undo::recycle(hwnd, &paths, false);
-        UNDO.with(|u| u.borrow_mut().record(undo::Op::Recycled(done)));
+    if items.is_empty() {
+        return;
+    }
+    let names = items.iter().map(|i| i.parsing_name()).collect();
+    let what = if !shift && paths.len() == items.len() {
+        What::Paths(paths)
     } else {
-        verb_on_selection(hwnd, "delete", shift);
+        let Ok(root) = ShellFolder::desktop() else { return };
+        What::Items { by_folder: vec![(root.pidl, items.into_iter().map(|i| i.pidl).collect())], shift }
+    };
+    if !delete::start(hwnd, names, what, After::Desktop) {
+        let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_OK);
     }
 }
 
@@ -655,7 +664,8 @@ unsafe fn on_key(hwnd: HWND, list: HWND, vk: VIRTUAL_KEY) {
 
 /// Reverses the newest entry, as the file list's Ctrl+Z / Ctrl+Y do.
 unsafe fn undo_step(hwnd: HWND, redo: bool) {
-    let Some(entry) = UNDO.with(|u| u.borrow_mut().take(redo)) else {
+    // A delete records its entry when it ends.
+    let Some(entry) = (!delete::running()).then(|| UNDO.with(|u| u.borrow_mut().take(redo))).flatten() else {
         let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_OK);
         return;
     };
@@ -891,6 +901,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_DESK_CHANGE => {
             let _ = ChangeWatch::acknowledge(wparam, lparam);
             SetTimer(Some(hwnd), TIMER_RELOAD, 300, None);
+            LRESULT(0)
+        }
+        delete::WM_DELETED => {
+            if let Some(d) = delete::DELETED.take(hwnd) {
+                UNDO.with(|u| u.borrow_mut().record(undo::Op::Recycled(d.recycled)));
+            }
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_RELOAD => {

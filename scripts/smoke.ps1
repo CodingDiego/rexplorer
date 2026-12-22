@@ -1131,8 +1131,13 @@ Run-Check 'home-open' {
     if ($script:at -lt 0) { return @('FAIL', "Home does not list the recent file $file after 5 s") }
     $null = [W]::PostMessage($hp, 0x100, [IntPtr]0x0D, [IntPtr]::Zero)
     $opened = Wait-Until { Test-Path $marker } 5000
-    $d = "recent $file is Home entry $($script:at); Enter opened it with its registered app=$opened"
-    if ($opened) { @('PASS', $d) } else { @('FAIL', $d) }
+    # Delete, on a thread of its own: Home, which gets no change notification, still drops the row when it ends.
+    $null = Select-HomeNamed $hp $file
+    $null = Send-Command 46
+    $deleted = Confirm-Delete $file 10000
+    $unlisted = Wait-Until { (Select-HomeNamed $hp $file) -lt 0 } 10000
+    $d = "recent $file is Home entry $($script:at); Enter opened it with its registered app=$opened; Delete deleted it=$deleted, off Home=$unlisted"
+    if ($opened -and $deleted -and $unlisted) { @('PASS', $d) } else { @('FAIL', $d) }
   } finally {
     Remove-Fresh
     # Off Home's list (its own "remove" verb), then the shortcut, the association and the files.
@@ -1192,6 +1197,20 @@ function Rename-Focused($list, $text, $key) {
   if ($script:edit -ne [IntPtr]::Zero -and $null -ne $text) { $null = [W]::SendText($script:edit, 0x0C, [IntPtr]::Zero, $text) }
   if ($script:edit -ne [IntPtr]::Zero -and $key) { $null = [W]::PostMessage($script:edit, 0x100, [IntPtr]$key, [IntPtr]::Zero) }
   $script:edit
+}
+Add-Type @'
+using System; using System.Runtime.InteropServices;
+public static class ShiftKey {
+  [DllImport("user32.dll")] static extern bool AttachThreadInput(uint a, uint b, bool on);
+  [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] static extern bool SetKeyboardState(byte[] s);
+  // Shift down in the key state window thread `t` reads, shared with this thread until it is up again (no input is sent).
+  public static void Set(uint t, bool down) { var s = new byte[256]; if (down) s[0x10] = 0x80; var me = GetCurrentThreadId(); if (down) AttachThreadInput(me, t, true); SetKeyboardState(s); if (!down) AttachThreadInput(me, t, false); }
+}
+'@
+# Answers Yes to the shell's delete question, if one shows, until $path is gone.
+function Confirm-Delete($path, $ms) {
+  Wait-Until { if (-not (Test-Path -LiteralPath $path)) { return $true }; $q = [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32770'); if ($q -ne [IntPtr]::Zero) { $null = [W]::PostMessage($q, 0x111, [IntPtr]6, [IntPtr]::Zero) }; $false } $ms
 }
 # Name -> content of every file in $dir (one renamed away while it is read is left out: the callers wait and retry).
 function Get-Contents($dir) { $h = @{}; foreach ($f in Get-ChildItem -LiteralPath $dir -File -Force) { try { $h[$f.Name] = [IO.File]::ReadAllText($f.FullName) } catch {} }; $h }
@@ -4488,13 +4507,23 @@ Run-Check 'disk-usage' {
     Start-Sleep -Milliseconds 500
     $alive = (Test-Answers) -and (Get-UsageItems).Count -eq 3
     $d += "list commands on the map leave it answering with its 3 items: $alive"
+    # Shift+Delete on small.bin (type-ahead 's'): the map drops it once the delete has ended.
+    $null = [W]::PostMessage($u, 0x102, [IntPtr][int][char]'s', [IntPtr]::Zero); Start-Sleep -Milliseconds 300
+    $t = [W]::GetWindowThreadProcessId($script:main, [ref][uint32]0)
+    [ShiftKey]::Set($t, $true); $null = Send-Command 46
+    $null = Wait-Until { [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32770') -ne [IntPtr]::Zero } 5000
+    [ShiftKey]::Set($t, $false)
+    $free = [W]::IsWindowEnabled($script:main)
+    $deleted = Confirm-Delete (Join-Path $dir 'small.bin') 8000
+    $dropped = Wait-Until { (Get-UsageItems).Count -eq 2 } 5000
+    $d += "Shift+Delete: window free while it asks=$free, small.bin deleted=$deleted, off the map=$dropped"
     # Back: the folder's list again.
     $null = Send-Command 1
-    $left = Wait-Until { (Get-Count $script:main) -eq 4 -and -not [W]::IsWindowVisible((Get-Usage)) } 5000
+    $left = Wait-Until { (Get-Count $script:main) -eq 3 -and -not [W]::IsWindowVisible((Get-Usage)) } 5000
     $d += "Back returned to the folder's list: $left"
     $slow = [int64][W]::GetProp($script:main, 'rexplorer.slowest')
     $d += "slowest message $slow ms"
-    if (-not $off -and $junction -and $zoomed -and $back -and $listed -and $alive -and $left) { @('PASS', ($d -join '; ')) } else { @('FAIL', ($d -join '; ')) }
+    if (-not $off -and $junction -and $zoomed -and $back -and $listed -and $alive -and $free -and $deleted -and $dropped -and $left) { @('PASS', ($d -join '; ')) } else { @('FAIL', ($d -join '; ')) }
   } finally { Remove-Fresh; $null = cmd /c rmdir (Join-Path $dir 'loop'); Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
@@ -5041,6 +5070,7 @@ public static class EngineUi {
     }, IntPtr.Zero);
     return r;
   }
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
   public static uint Thread(IntPtr h) { uint p; return GetWindowThreadProcessId(h, out p); }
   [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
   [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr h, ref POINT p);
@@ -5060,6 +5090,169 @@ public static class EngineUi {
   }
 }
 '@
+# Delete's shell windows are free of the main window: no owner (an owned one stays above it, minimizes with it and
+# disables it) and another thread, so the folder can be used while a confirmation waits. A name past MAX_PATH always
+# asks, whatever the Recycle Bin's own setting. Cancel keeps the file; Yes deletes it, and its row goes.
+Run-Check 'delete-leaves-window-free' {
+  $dir = Join-Path $env:TEMP "rexplorer-smoke-delete-$PID"
+  New-Item -ItemType Directory -Path (Join-Path $dir 'sub') -Force | Out-Null
+  $long = ('x' * (262 - $dir.Length)) + '.txt'
+  [IO.File]::WriteAllText("\\?\$dir\$long", 'x'); [IO.File]::WriteAllText((Join-Path $dir 'other.txt'), 'o')
+  $boxes = { , @([EngineUi]::Others([uint32]$script:cur.Id, $script:main)) }
+  $ask = {
+    Select-Rows $list @($long, $long.Replace('.txt', '')) $long
+    [W]::SetItemState($list, (Get-Count $script:main) - 1, 3, 3)
+    $null = Send-Command 46
+    $null = Wait-Until { (& $boxes).Count -gt 0 } 8000
+    & $boxes
+  }
+  $gone = { Wait-Until { (& $boxes).Count -eq 0 } 5000 }
+  try {
+    if (-not (Launch-Fresh $dir)) { return @('FAIL', 'no main window within 5 s') }
+    $list = Get-List $script:main
+    if (-not (Wait-Until { (Get-Count $script:main) -eq 3 } 5000)) { return @('FAIL', "folder count=$(Get-Count $script:main)") }
+    $fore = -not $Hosted -and (Set-Foreground $script:main)
+    $o = & $ask
+    if ($o.Count -eq 0) { return @('FAIL', 'Delete showed no confirmation') }
+    $owned = @($o | Where-Object { $_.Item3 -ne [IntPtr]::Zero }).Count
+    $same = @($o | Where-Object { $_.Item4 -eq [EngineUi]::Thread($script:main) }).Count
+    $enabled = [W]::IsWindowEnabled($script:main); $answers = Test-Answers
+    # The question comes to the front, whole on a screen, and does not hold the window: it minimizes and comes back.
+    $front = 'n/a'
+    if ($fore) { $front = Wait-Until { $f = [W]::GetForegroundWindow(); @((& $boxes) | Where-Object { $_.Item1 -eq $f }).Count -eq 1 } 3000 }
+    $b = New-Object W+RECT; $null = [W]::GetWindowRect($o[0].Item1, [ref]$b)
+    $onScreen = @([System.Windows.Forms.Screen]::AllScreens | Where-Object { $_.Bounds.Contains([Drawing.Rectangle]::FromLTRB($b.L, $b.T, $b.R, $b.B)) }).Count -eq 1
+    $null = [W]::PostMessage($script:main, 0x112, [IntPtr]0xF020, [IntPtr]::Zero); $min = Wait-Until { [EngineUi]::IsIconic($script:main) } 3000
+    $null = [W]::PostMessage($script:main, 0x112, [IntPtr]0xF120, [IntPtr]::Zero); $min = $min -and (Wait-Until { -not [EngineUi]::IsIconic($script:main) } 3000)
+    $null = Send-Command 53
+    $worked = Wait-Until { @(Get-ChildItem -LiteralPath $dir -Directory).Count -eq 2 } 4000
+    # The new folder's name is being edited, which holds reloads back: Esc.
+    $null = Wait-Until { $script:edit = [W]::SendMessage($list, 0x1018, [IntPtr]::Zero, [IntPtr]::Zero); $script:edit -ne [IntPtr]::Zero } 3000
+    if ($script:edit -ne [IntPtr]::Zero) { $null = [W]::PostMessage($script:edit, 0x100, [IntPtr]0x1B, [IntPtr]::Zero) }
+    $asking = (& $boxes).Count
+    foreach ($w in (& $boxes)) { $null = [W]::PostMessage($w.Item1, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }
+    $null = & $gone
+    $kept = [IO.File]::Exists("\\?\$dir\$long")
+    Start-Sleep -Milliseconds 500
+    $rows = Get-Count $script:main
+    $o = & $ask
+    foreach ($w in $o) { $null = [W]::PostMessage($w.Item1, 0x111, [IntPtr]6, [IntPtr]::Zero) }
+    $deleted = Wait-Until { -not [IO.File]::Exists("\\?\$dir\$long") } 5000
+    $rowGone = Wait-Until { (Get-Count $script:main) -eq $rows - 1 } 5000
+    $d = "windows [$(@($o | ForEach-Object Item2) -join ',')]; with an owner=$owned, on the window's thread=$same; main enabled=$enabled, answers=$answers; in front=$front, whole on a screen=$onScreen; main minimized and restored=$min; New folder made meanwhile=$worked with $asking still up; Cancel kept the file=$kept; Yes deleted it=$deleted, row gone=$rowGone ($rows -> $(Get-Count $script:main))"
+    if ($owned -eq 0 -and $same -eq 0 -and $enabled -and $answers -and $front -ne $false -and $onScreen -and $min -and $worked -and $asking -gt 0 -and $kept -and $deleted -and $rowGone) { @('PASS', $d) } else { @('FAIL', $d) }
+  } finally { Remove-Fresh; $null = cmd /c "rd /s /q `"\\?\$dir`"" }
+}
+
+# The routes of Delete, each on its own thread: to the Recycle Bin, where Ctrl+Z restores it from; Shift+Delete, for good
+# after the shell's question; and from search results whose tab is not the one shown any more when the delete ends.
+Run-Check 'delete-routes' {
+  $dir = Join-Path $env:TEMP "rexplorer-smoke-delroutes-$PID"
+  New-Item -ItemType Directory -Path $dir -Force | Out-Null
+  $long = 'zz' + ('x' * (260 - $dir.Length)) + '.txt'
+  foreach ($f in 'bin.txt', 'forgood.txt', 'zzkeep.txt', 'zzmine.txt', 'zznext.txt') { [IO.File]::WriteAllText((Join-Path $dir $f), $f) }
+  [IO.File]::WriteAllText("\\?\$dir\$long", 'x')
+  $boxes = { , @([EngineUi]::Others([uint32]$script:cur.Id, $script:main)) }
+  $on = { param($f) Test-Path -LiteralPath (Join-Path $dir $f) }
+  # The row whose name starts with $n; Explorer's "hide extensions" may be on.
+  $pick = { param($n) $rows = Get-RowNames $list; [W]::SetItemState($list, -1, 0, 3); for ($i = 0; $i -lt $rows.Count; $i++) { if ($rows[$i].StartsWith($n)) { [W]::SetItemState($list, $i, 3, 3) } } }
+  $yes = { foreach ($w in (& $boxes)) { $null = [W]::PostMessage($w.Item1, 0x111, [IntPtr]6, [IntPtr]::Zero) } }
+  try {
+    if (-not (Launch-Fresh $dir)) { return @('FAIL', 'no main window within 5 s') }
+    $list = Get-List $script:main
+    if (-not (Wait-Until { (Get-Count $script:main) -eq 6 } 5000)) { return @('FAIL', "folder count=$(Get-Count $script:main)") }
+    & $pick 'bin'; $null = Send-Command 46
+    # Asks only when the Recycle Bin's own confirmation is on.
+    $binned = Wait-Until { if (& $on 'bin.txt') { & $yes; $false } else { $true } } 8000
+    $null = Wait-Until { (Get-Count $script:main) -eq 5 } 4000
+    $next = @(Get-SelectedRows $list).Count
+    $null = Send-Command 63
+    $restored = Wait-Until { & $on 'bin.txt' } 8000
+    $null = Wait-Until { (Get-Count $script:main) -eq 6 } 4000
+    & $pick 'forgood'
+    $t = [EngineUi]::Thread($script:main)
+    [ShiftKey]::Set($t, $true); $null = Send-Command 46
+    $null = Wait-Until { (& $boxes).Count -gt 0 } 8000
+    [ShiftKey]::Set($t, $false)
+    $o = & $boxes
+    $owned = @($o | Where-Object { $_.Item3 -ne [IntPtr]::Zero }).Count
+    $asked = $o.Count; $enabled = [W]::IsWindowEnabled($script:main)
+    & $yes
+    $erased = Wait-Until { -not (& $on 'forgood.txt') } 8000
+    $null = Wait-Until { (& $boxes).Count -eq 0 } 4000
+    $null = Send-Command 63; Start-Sleep -Milliseconds 1500
+    $forGood = -not (& $on 'forgood.txt')
+    # While a delete waits, Ctrl+Z does not reverse the one before it: it says so.
+    & $pick 'bin'; $null = Send-Command 46
+    $null = Wait-Until { if (& $on 'bin.txt') { & $yes; $false } else { $true } } 8000
+    $null = Wait-Until { (Get-Count $script:main) -eq 4 } 4000
+    & $pick 'zzx'; $null = Send-Command 46
+    $null = Wait-Until { (& $boxes).Count -gt 0 } 8000
+    $null = Send-Command 63
+    $refused = Wait-Until { @((& $boxes) | Where-Object { $_.Item3 -eq $script:main }).Count -gt 0 } 4000
+    foreach ($w in (& $boxes)) { $null = [W]::PostMessage($w.Item1, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }
+    $null = Wait-Until { (& $boxes).Count -eq 0 } 4000
+    Start-Sleep -Milliseconds 500  # the delete's thread ends just after its window
+    $stayed = -not (& $on 'bin.txt')
+    $null = Send-Command 63
+    $after = Wait-Until { & $on 'bin.txt' } 8000
+    Stop-App $script:cur
+    $d = "Delete binned=$binned, rows selected after=$next, Ctrl+Z restored=$restored; Shift+Delete asked in $asked window(s), owned=$owned, main enabled=$enabled, erased=$erased, for good=$forGood; Ctrl+Z while a delete waits: refused=$refused, nothing restored=$stayed, works after it=$after"
+    if (-not ($binned -and $next -eq 1 -and $restored -and $asked -gt 0 -and $owned -eq 0 -and $enabled -and $erased -and $forGood -and $refused -and $stayed -and $after)) { return @('FAIL', $d) }
+    if (-not (Launch-FreshArgs "--search zz `"$dir`"")) { return @('FAIL', "$d; no main window for the search") }
+    $list = Get-List $script:main
+    if (-not (Wait-Until { (Get-Count $script:main) -eq 4 } 8000)) { return @('FAIL', "$d; search rows=$(Get-Count $script:main)") }
+    & $pick 'zzx'; $null = Send-Command 46
+    $up = Wait-Until { (& $boxes).Count -gt 0 } 8000
+    $results = Get-Title $script:main
+    $null = Send-Command 10
+    $away = Wait-Until { (Get-Title $script:main) -ne $results } 5000
+    & $yes
+    $gone = Wait-Until { -not [IO.File]::Exists("\\?\$dir\$long") } 8000
+    Start-Sleep -Milliseconds 700
+    $other = Get-Count $script:main
+    $null = Send-Command 12
+    $back = Wait-Until { (Get-Title $script:main) -eq $results } 5000
+    $left = (Get-RowNames $list) -join ','
+    # Rows selected while the question waits stay selected, and no other.
+    & $pick 'zzk'
+    [ShiftKey]::Set([EngineUi]::Thread($script:main), $true); $null = Send-Command 46
+    $null = Wait-Until { (& $boxes).Count -gt 0 } 8000
+    [ShiftKey]::Set([EngineUi]::Thread($script:main), $false)
+    & $pick 'zzn'
+    & $yes
+    $null = Wait-Until { (Get-Count $script:main) -eq 2 } 8000
+    $names = Get-RowNames $list; $mine = @(Get-SelectedRows $list | ForEach-Object { $names[$_] }) -join ','
+    $d += "; search: asked=$up, another tab shown=$away ($other rows), deleted=$gone, back=$back with '$left'; selected meanwhile and still='$mine'"
+    if ($up -and $away -and $gone -and $back -and $left -match '^zzkeep(\.txt)?,zzmine(\.txt)?,zznext(\.txt)?$' -and $mine -match '^zznext(\.txt)?$') { @('PASS', $d) } else { @('FAIL', $d) }
+  } finally { Remove-Fresh; $null = cmd /c "rd /s /q `"\\?\$dir`"" }
+}
+
+# rexplorer's own desktop icons (--desktop-icons): Delete takes a file made here off the user's Desktop, asking (if it
+# does) from a window that does not hold the icons.
+Run-Check 'desktop-icons-delete' {
+  if (-not $UserState) { return @('SKIP', "makes a file on this user's Desktop; run with -UserState") }
+  $name = "rexplorer-smoke-$PID.txt"; $file = Join-Path ([Environment]::GetFolderPath('Desktop')) $name
+  [IO.File]::WriteAllText($file, 'x')
+  try {
+    if (-not (Launch-FreshArgs '--desktop-icons') -and $script:cur.HasExited) { return @('FAIL', 'it ended at once') }
+    $script:desk = [IntPtr]::Zero
+    $null = Wait-Until { $script:desk = [W]::VisibleOfProcess([uint32]$script:cur.Id, 'RexDesktopIcons'); $script:desk -ne [IntPtr]::Zero } 8000
+    if ($script:desk -eq [IntPtr]::Zero) { return @('FAIL', 'no RexDesktopIcons window') }
+    $list = Get-List $script:desk
+    $row = { $n = Get-RowNames $list; for ($i = 0; $i -lt @($n).Count; $i++) { if (@($n)[$i].StartsWith("rexplorer-smoke-$PID")) { return $i } }; -1 }
+    $listed = Wait-Until { (& $row) -ge 0 } 8000
+    [W]::SetItemState($list, -1, 0, 3); [W]::SetItemState($list, (& $row), 3, 3)
+    if (@(Get-SelectedRows $list).Count -ne 1) { return @('FAIL', "listed=$listed, but not only that icon is selected") }
+    $null = [W]::PostMessage($list, 0x100, [IntPtr]0x2E, [IntPtr]::Zero)
+    $deleted = Confirm-Delete $file 10000
+    $dropped = Wait-Until { (& $row) -lt 0 } 8000
+    $free = [W]::IsWindowEnabled($script:desk)
+    $d = "listed=$listed; Delete deleted it=$deleted, its icon went=$dropped, icons usable=$free"
+    if ($listed -and $deleted -and $dropped -and $free) { @('PASS', $d) } else { @('FAIL', $d) }
+  } finally { Remove-Fresh; Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue }
+}
+
 Run-Check 'dual-engine-ui' {
   $a = Join-Path $env:TEMP "rexplorer-smoke-dual-a-$PID"; $b = Join-Path $env:TEMP "rexplorer-smoke-dual-b-$PID"
   New-Item -ItemType Directory -Path $a, $b -Force | Out-Null

@@ -14,7 +14,7 @@ use rexplorer_core::usn::{self, VolumeIndex};
 use rexplorer_core::wsearch;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::UI::Shell::Common::{ITEMIDLIST, SHCOLSTATE_TYPE_STR};
@@ -1162,37 +1162,68 @@ pub(crate) unsafe fn search_picks(app: *mut App, rows: &[usize]) -> Vec<(usize, 
     }
 }
 
-/// After a delete: drops the `picks` (`search_picks`) whose file is gone (a cancelled delete keeps them). Only file
-/// system rows are stat'ed, so no pass over network paths. A delete made outside rexplorer shows up after F5.
-pub(crate) unsafe fn prune_search(app: *mut App, picks: &[(usize, String)]) {
-    let list = (*app).list;
-    let focused = usize::try_from(SendMessageW(list, LVM_GETNEXTITEM, Some(WPARAM(usize::MAX)), Some(LPARAM(LVNI_FOCUSED as isize))).0).ok();
-    let Some(Source::Search(s)) = &mut cur(app).source else { return };
-    // The delete's dialogs pump messages: rows may have moved or gone since the picks, so each is found by its name.
-    let name = |i: usize| s.rows.get(i).map(|r| r.item.parsing_name());
-    let mut gone: Vec<usize> = picks
-        .iter()
-        .filter(|(_, p)| ui::is_fs_path(p) && !Path::new(p).exists())
-        .filter_map(|(i, p)| list::edit_row(p, *i, s.rows.len(), name))
-        .collect();
-    gone.sort_unstable();
-    gone.dedup();
-    if gone.is_empty() {
+/// After a delete in tab `id`: drops the `picks` (`search_picks`) whose file is gone (a cancelled delete keeps them),
+/// also from the results in the tab's history. Only file system rows are stat'ed, so no pass over network paths. A
+/// delete made outside rexplorer shows up after F5.
+pub(crate) unsafe fn prune_search(app: *mut App, id: &Arc<AtomicU64>, picks: &[(usize, String)]) {
+    let Some(t) = nav::tab_with(app, id) else { return };
+    let gone: Vec<&(usize, String)> = picks.iter().filter(|(_, p)| ui::is_fs_path(p) && !Path::new(p).exists()).collect();
+    if gone.is_empty() || crate::dual::in_other(app, t, |app| prune_tab(app, t, picks, &gone)) {
         return;
     }
-    let next = row_after_pruning(s.rows.len(), &gone, focused);
-    remove_indices(&mut s.rows, &gone);
-    let len = s.rows.len();
-    s.icons = vec![ICON_UNKNOWN; len];
-    if let Some(d) = &mut s.dups {
-        d.groups = crate::dups::runs(&s.rows, &d.labels);
+    prune_tab(app, t, picks, &gone);
+}
+
+/// Takes the rows of the files `gone` out of `s`; which ones they were, ascending.
+fn drop_rows(s: &mut SearchListing, gone: &[&(usize, String)]) -> Vec<usize> {
+    // Rows may have moved or gone while the delete ran, so each is found by its name.
+    let name = |i: usize| s.rows.get(i).map(|r| r.item.parsing_name());
+    let mut at: Vec<usize> = gone.iter().filter_map(|(i, p)| list::edit_row(p, *i, s.rows.len(), name)).collect();
+    at.sort_unstable();
+    at.dedup();
+    if !at.is_empty() {
+        remove_indices(&mut s.rows, &at);
+        s.icons = vec![ICON_UNKNOWN; s.rows.len()];
+        if let Some(d) = &mut s.dups {
+            d.groups = crate::dups::runs(&s.rows, &d.labels);
+        }
     }
+    at
+}
+
+unsafe fn prune_tab(app: *mut App, t: usize, picks: &[(usize, String)], gone: &[&(usize, String)]) {
+    let list = (*app).list;
+    let focused = usize::try_from(SendMessageW(list, LVM_GETNEXTITEM, Some(WPARAM(usize::MAX)), Some(LPARAM(LVNI_FOCUSED as isize))).0).ok();
+    let shown = t == (*app).active;
+    let tab = &mut (&mut (*app).tabs)[t];
+    for k in &mut tab.kept {
+        drop_rows(&mut k.listing, gone);
+    }
+    let Some(Source::Search(s)) = &mut tab.source else { return };
+    let before = s.rows.len();
+    let key = |r: &SearchRow| r.item.pidl.as_ptr() as usize;
+    // The next row is selected only in place of the deleted ones: rows the user selected meanwhile stay selected.
+    let selected = if shown { list::selected_indices(list) } else { Vec::new() };
+    let picked: HashSet<&String> = picks.iter().map(|(_, p)| p).collect();
+    let replace = !selected.is_empty() && selected.iter().all(|&i| s.rows.get(i).is_some_and(|r| picked.contains(&r.item.parsing_name())));
+    let carry = list::snapshot(list, before, |i| s.rows.get(i).map(key));
+    let gone = drop_rows(s, gone);
+    // A tab not shown puts its rows in the list when it is.
+    if gone.is_empty() || !shown {
+        return;
+    }
+    let next = row_after_pruning(before, &gone, focused);
+    let len = s.rows.len();
     list::set_groups(app, false);
     SendMessageW(list, LVM_SETITEMCOUNT, Some(WPARAM(len)), Some(LPARAM(LVSICF_NOSCROLL as isize)));
     list::set_groups(app, true);
-    list::set_item_state(list, usize::MAX, LIST_VIEW_ITEM_STATE_FLAGS(0), LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0));
-    if let Some(i) = next {
-        list::select_after_delete(list, i, len);
+    if replace {
+        list::set_item_state(list, usize::MAX, LIST_VIEW_ITEM_STATE_FLAGS(0), LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0));
+        if let Some(i) = next {
+            list::select_after_delete(list, i, len);
+        }
+    } else {
+        list::restore(list, &carry, s.rows.iter().map(key));
     }
     views::reset(app, len);
     ui::update_status(app);

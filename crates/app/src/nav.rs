@@ -174,7 +174,7 @@ pub(crate) struct Deleted {
     names: Vec<String>,
     /// Parsing name of the row that takes the selection (`row_taking_place`).
     next: Option<String>,
-    /// When the delete returned; None while it runs (its confirmation and progress pump messages, so reloads land).
+    /// When the delete ended; None while it runs on its thread (reloads land meanwhile).
     at: Option<Instant>,
 }
 
@@ -209,9 +209,8 @@ pub(crate) fn row_taking_place(len: usize, selected: &[usize], focused: Option<u
     (at + 1..len).find(survives).or_else(|| (0..at.min(len)).rev().find(survives))
 }
 
-/// Arms the active tab for the reload after the user deletes `rows` of its folder (any delete route calls this
-/// before the delete runs and `delete_over` after); returns the tab, which the delete's dialogs may move.
-pub(crate) unsafe fn delete_starts(app: *mut App, rows: &[usize]) -> Arc<AtomicU64> {
+/// Arms the active tab for the reload after the user's delete of `rows` of its folder, which has just started.
+pub(crate) unsafe fn delete_starts(app: *mut App, rows: &[usize]) {
     let list = (*app).list;
     let focused = usize::try_from(SendMessageW(list, LVM_GETNEXTITEM, Some(WPARAM(usize::MAX)), Some(LPARAM(LVNI_FOCUSED as isize))).0).ok();
     let tab = cur(app);
@@ -224,13 +223,28 @@ pub(crate) unsafe fn delete_starts(app: *mut App, rows: &[usize]) -> Arc<AtomicU
         }),
         _ => None,
     };
-    tab.latest.clone()
 }
 
-/// The delete `delete_starts` armed has returned; a cancelled one disarms (`Deleted::over`).
-pub(crate) unsafe fn delete_over(app: *mut App, id: &Arc<AtomicU64>) {
-    let Some(t) = find_tab((*app).tabs.iter().map(|x| &x.latest), id) else { return };
+/// After a delete in tab `id`: Home, which no change notification tells, reads its rows again. A Home tab not shown
+/// does when it is.
+pub(crate) unsafe fn refresh_home(app: *mut App, id: &Arc<AtomicU64>) {
+    let Some(t) = tab_with(app, id) else { return };
+    if listing_of(app, t).is_none_or(|l| !is_home(l)) || crate::dual::in_other(app, t, |app| refresh(app)) {
+        return;
+    }
+    if t == (*app).active {
+        SetTimer(Some((*app).hwnd), TIMER_REFRESH, 300, None);
+    }
+}
+
+/// The delete of `names` that `delete_starts` armed tab `id` for has ended; a cancelled one disarms (`Deleted::over`).
+pub(crate) unsafe fn delete_over(app: *mut App, id: &Arc<AtomicU64>, names: &[String]) {
+    let Some(t) = tab_with(app, id) else { return };
     let tab = &mut (&mut (*app).tabs)[t];
+    // Another delete started here since: the tab waits for that one.
+    if tab.deleted.as_ref().is_some_and(|d| d.names != names) {
+        return;
+    }
     let gone = |n: &str| ui::is_fs_path(n) && matches!(std::path::Path::new(n).try_exists(), Ok(false));
     tab.deleted = tab.deleted.take().and_then(|d| d.over(Instant::now(), gone));
 }
@@ -737,6 +751,10 @@ pub(crate) fn crumbs_of(folder: &ShellFolder) -> Vec<Crumb> {
 /// The position of the tab whose `latest` counter is `id`, if it is still open (each tab has its own counter).
 fn find_tab<'a>(mut latests: impl Iterator<Item = &'a Arc<AtomicU64>>, id: &Arc<AtomicU64>) -> Option<usize> {
     latests.position(|l| Arc::ptr_eq(l, id))
+}
+
+pub(crate) unsafe fn tab_with(app: *mut App, id: &Arc<AtomicU64>) -> Option<usize> {
+    find_tab((*app).tabs.iter().map(|x| &x.latest), id)
 }
 
 pub(crate) unsafe fn on_enum_done(app: *mut App, done: Box<EnumDone>) {

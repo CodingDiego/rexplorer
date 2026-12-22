@@ -104,6 +104,8 @@ pub struct Log {
     undo: Vec<Vec<Op>>,
     redo: Vec<Vec<Op>>,
     busy: bool,
+    /// Entries recorded while busy, oldest first: a delete runs on its own thread and can end during a reversal.
+    late: Vec<Vec<Op>>,
 }
 
 const MAX_ENTRIES: usize = 32;
@@ -152,9 +154,12 @@ impl Log {
     /// One entry of several ops (a rename of many items): one Ctrl+Z reverses them all.
     pub fn record_all(&mut self, ops: Vec<Op>) {
         let ops: Vec<Op> = ops.into_iter().filter(Op::recordable).collect();
-        // While a reversal runs its shell UI pumps messages: an entry recorded then would land out of order.
-        if self.busy || ops.is_empty() {
+        if ops.is_empty() {
             return;
+        }
+        // Recorded now, the entry would land below what the reversal puts back.
+        if self.busy {
+            return self.late.push(ops);
         }
         self.undo.push(ops);
         if self.undo.len() > MAX_ENTRIES {
@@ -198,6 +203,9 @@ impl Log {
         }
         if !r.left.is_empty() {
             same.push(r.left);
+        }
+        for ops in std::mem::take(&mut self.late) {
+            self.record_all(ops);
         }
     }
 }
@@ -1510,14 +1518,16 @@ mod tests {
     }
 
     #[test]
-    fn log_ignores_a_record_while_busy() {
+    fn log_keeps_a_record_made_while_busy_for_the_end() {
         let mut l = Log::default();
         l.record(made("C:\\a"));
         assert!(l.take(false).is_some());
         l.record(made("C:\\b"));
-        l.put(false, vec![Op::Recycled(vec![(s("C:\\a"), s("bin"))])]);
-        assert!(l.take(false).is_none());
-        assert!(l.take(true).is_some());
+        assert!(!l.can_undo(), "not before the reversal ended");
+        l.finish(false, Reversed { done: vec![], left: vec![made("C:\\a")] });
+        assert_eq!(l.take(false), Some(vec![made("C:\\b")]), "the newest first");
+        l.put(false, vec![]);
+        assert_eq!(l.take(false), Some(vec![made("C:\\a")]));
     }
 
     #[test]
