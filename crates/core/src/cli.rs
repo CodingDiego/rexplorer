@@ -25,6 +25,8 @@ pub struct Args {
     /// A standalone install: the program only, Explorer still opens folders.
     pub install: bool,
     pub uninstall: bool,
+    /// The setup window: the install options as check boxes.
+    pub setup: bool,
     /// With `--install` / `--uninstall` / `--register` / `--unregister`: no dialogs (package managers, the install
     /// scripts); the exit code is the result.
     pub quiet: bool,
@@ -218,6 +220,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> std::result::Result<Arg
             "--recover" => out.recover = true,
             "--install" => out.install = true,
             "--uninstall" => out.uninstall = true,
+            "--setup" => out.setup = true,
             "--quiet" => out.quiet = true,
             "--import-explorer" => out.import_explorer = true,
             "--overwrite" => out.overwrite = true,
@@ -245,14 +248,20 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> std::result::Result<Arg
     Ok(out)
 }
 
+/// The release's setup file, `rexplorer-setup-<version>-<arch>.exe` (a browser may add ` (1)`).
+pub fn is_setup_exe(exe: &std::path::Path) -> bool {
+    exe.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().starts_with("rexplorer-setup"))
+}
+
 /// Option column and the key of its description, in usage order. Only the description is translated.
-const OPTS: [(&str, &str); 20] = [
+const OPTS: [(&str, &str); 21] = [
     ("--select <path>", "cli.opt.select"),
     ("--profile <name>", "cli.opt.profile"),
     ("--new-tab, -t", "cli.opt.new_tab"),
     ("--search <text>", "cli.opt.search"),
     ("--register", "cli.opt.register"),
     ("--unregister", "cli.opt.unregister"),
+    ("--setup", "cli.opt.setup"),
     ("--install", "cli.opt.install"),
     ("--uninstall", "cli.opt.uninstall"),
     ("--quiet", "cli.opt.quiet"),
@@ -682,10 +691,18 @@ mod tests {
     }
 
     #[test]
+    fn only_the_setup_file_name_opens_setup() {
+        let is = |n: &str| is_setup_exe(&std::path::Path::new(r"C:\rexplorer-setup").join(n));
+        assert!(is("rexplorer-setup-1.4.0-x64.exe") && is("Rexplorer-Setup-1.4.0-arm64 (1).exe"));
+        assert!(!is("rexplorer.exe") && !is("rexplorer-1.4.0-x64.exe"), "neither the program nor Update now's exe, whatever the folder");
+        assert!(p(&["--setup"]).unwrap().setup && !p(&[]).unwrap().setup);
+    }
+
+    #[test]
     fn usage_mentions_every_option() {
         let u = usage();
         assert!(u.starts_with("rexplorer [options] [folder...]\n"));
-        for o in ["--select", "/select,", "--profile", "--new-tab", "-t", "--register", "--unregister", "--install", "--uninstall", "--quiet", "--import-explorer", "--overwrite", "--check-updates", "--no-check-updates", "--recover", "--elevated", "--desktop", "--desktop-icons", "--new-window", "--search", "-h", "--help"] {
+        for o in ["--select", "/select,", "--profile", "--new-tab", "-t", "--register", "--unregister", "--setup", "--install", "--uninstall", "--quiet", "--import-explorer", "--overwrite", "--check-updates", "--no-check-updates", "--recover", "--elevated", "--desktop", "--desktop-icons", "--new-window", "--search", "-h", "--help"] {
             assert!(u.contains(o), "{o}");
         }
     }

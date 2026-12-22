@@ -2006,6 +2006,74 @@ Run-Check 'install-scratch' {
   }
 }
 
+Run-Check 'setup' {
+  # The setup window under the release's file name, started without arguments, on the scratch places: Cancel writes
+  # nothing, also when Enter presses it; a first Install (Enter) with every option but the launch ticked installs, imports
+  # what --import-explorer does, turns the update check on and takes over; over that (--setup) the boxes show what is
+  # set, Install puts back a missing folder key, and with the first box cleared gives folders back and opens the copy.
+  if (-not [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($Exe)).Contains('rexplorer-setup')) { return @('FAIL', "$Exe has no setup window; not run") }
+  $root = $ScratchInstall; $dir = $env:REXPLORER_INSTALL_DIR; $hk = "HKCU:\$ScratchReg"
+  $folderKey = "$hk\Classes\Folder\shell\open\command"
+  $ini = Join-Path $env:APPDATA 'rexplorer\settings.ini'
+  $setup = Join-Path $env:TEMP "rexplorer-setup-smoke-$PID.exe"
+  $script:app = $null
+  # Opens the window: its check boxes as '0110' (default, import, updates, launch).
+  $open = { param($arg)
+    $a = @{ FilePath = $setup; PassThru = $true }; if ($arg) { $a.ArgumentList = $arg }
+    $script:cur = Start-Process @a; $null = $script:cur.Handle
+    $null = Wait-Until { $script:dlg = [W]::FindOfProcess([uint32]$script:cur.Id, 'RexSetup'); $script:dlg -ne [IntPtr]::Zero -and [W]::IsWindowVisible($script:dlg) } 5000
+    -join (600..603 | ForEach-Object { [int][W]::SendMessage([W]::GetDlgItem($script:dlg, $_), 0xF0, [IntPtr]::Zero, [IntPtr]::Zero) }) }
+  $shot = { param($name) if ($env:REXPLORER_SMOKE_SHOTS) { $b = Get-WindowBitmap $script:dlg; $b.Save((Join-Path $env:REXPLORER_SMOKE_SHOTS $name), [System.Drawing.Imaging.ImageFormat]::Png); $b.Dispose() } }
+  $click = { param($id) $null = [W]::SendMessage([W]::GetDlgItem($script:dlg, $id), 0xF5, [IntPtr]::Zero, [IntPtr]::Zero) }
+  $press = { param($id) $null = [W]::PostMessage($script:dlg, 0x111, [IntPtr]$id, [IntPtr]::Zero) }
+  $key = { param($id, $vk) $null = [W]::PostMessage([W]::GetDlgItem($script:dlg, $id), 0x100, [IntPtr]$vk, [IntPtr]::Zero) }
+  # The box that ends an install without the launch: its text, then closed.
+  $finish = {
+    $script:box = [IntPtr]::Zero
+    $null = Wait-Until { $script:box = [W]::FindOfProcess([uint32]$script:cur.Id, '#32770'); $script:box -ne [IntPtr]::Zero } 15000
+    if ($script:box -ne [IntPtr]::Zero) { Box-Text $script:box; $null = [W]::PostMessage($script:box, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) } else { 'no box' } }
+  $keys = { (Get-Content $ini | Where-Object { $_ -and $_ -notmatch '^check_updates=' } | Sort-Object) -join '|' }
+  $exit = { if ($script:cur.WaitForExit(15000)) { $script:cur.ExitCode } else { 'running' } }
+  $check = { (Get-Content -Raw $ini) -match '(?m)^check_updates=true' }
+  Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue
+  New-Item -ItemType Directory -Path $env:REXPLORER_PROGRAMS_DIR, $env:REXPLORER_STARTUP_DIR -Force | Out-Null
+  try {
+    Copy-Item $Exe $setup
+    $before = Get-Content -Raw $ini
+    $on1 = & $open; & $shot 'setup-new.png'; & $key 1 9; & $key 2 13; $x1 = & $exit
+    $clean = -not (Test-Path $dir) -and -not (Test-Path $hk) -and (Get-Content -Raw $ini) -eq $before
+    # What the import writes over the same profile, for the comparison below.
+    $p = Start-Process $Exe -ArgumentList '--import-explorer', '--quiet' -PassThru -Wait; $want = & $keys; $some = $want -ne (($before -split "`r?`n" | Where-Object { $_ -and $_ -notmatch '^check_updates=' } | Sort-Object) -join '|')
+    [IO.File]::WriteAllText($ini, $before)
+    $null = & $open
+    & $click 600; & $click 602; & $click 603; & $key 600 13
+    $done = & $finish; $x2 = & $exit; $imported = (& $keys) -eq $want
+    $made = (Test-Path (Join-Path $dir 'rexplorer.exe')) -and (Test-Path (Join-Path $env:REXPLORER_PROGRAMS_DIR 'rexplorer.lnk')) -and (Test-Path (Join-Path $env:REXPLORER_STARTUP_DIR 'rexplorer desktop menu.lnk'))
+    $took = (Get-ItemProperty -LiteralPath $folderKey -ErrorAction SilentlyContinue).'(default)' -like "*$dir*"
+    $asks = & $check
+    Remove-Item -LiteralPath ($folderKey -replace 'Folder', 'Drive') -Recurse
+    $on2 = & $open '--setup'; & $shot 'setup-installed.png'
+    & $click 603; & $press 1; $null = & $finish; $null = & $exit
+    $fixed = Test-Path -LiteralPath ($folderKey -replace 'Folder', 'Drive')
+    $null = & $open '--setup'
+    & $click 600; & $click 602; & $press 1; $x3 = & $exit
+    $null = Wait-Until { $script:app = Get-Process rexplorer -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$dir\*" } | Select-Object -First 1; $script:app } 5000
+    $null = Wait-Until { [W]::FindOfProcess([uint32]$script:app.Id, 'RexplorerMain') -ne [IntPtr]::Zero } 8000
+    $opened = $script:app -and [W]::FindOfProcess([uint32]$script:app.Id, 'RexplorerMain') -ne [IntPtr]::Zero
+    $back = -not (Test-Path -LiteralPath $folderKey) -and -not (& $check) -and (Test-Path (Join-Path $dir 'rexplorer.exe'))
+    $d = "boxes on a new install=$on1, cancel exit=$x1 wrote nothing=$clean; install exit=$x2 ('$done') files+shortcuts=$made default=$took update check=$asks imported as --import-explorer=$imported (it had something to write=$some); missing key put back=$fixed; boxes over it=$on2, exit=$x3 folders and update check given back=$back opened=$opened"
+    if ($on1 -eq '0101' -and $x1 -eq 2 -and $clean -and $x2 -eq 0 -and $done -match 'is installed' -and $made -and $took -and $asks -and $imported -and $fixed -and $on2 -eq '1011' -and $x3 -eq 0 -and $back -and $opened) { @('PASS', $d) } else { @('FAIL', $d) }
+  } finally {
+    Stop-App $script:cur
+    Get-Process rexplorer -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$dir\*" } | ForEach-Object { Stop-App $_ }
+    if ($before) { [IO.File]::WriteAllText($ini, $before) }
+    Remove-Item -LiteralPath $hk -Recurse -Force -ErrorAction SilentlyContinue
+    if (-not $TestRootExisted) { Remove-Item 'HKCU:\Software\rexplorer-test' -Recurse -Force -ErrorAction SilentlyContinue }
+    Remove-Item $root, $setup -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Path $env:REXPLORER_PROGRAMS_DIR, $env:REXPLORER_STARTUP_DIR -Force | Out-Null
+  }
+}
+
 Run-Check 'sftp' {
   # scripts\sftp-check.ps1 against an OpenSSH server in a local Docker context (scripts\sftp-server): host key question,
   # password prompt, listing, Copy, Paste, rename, delete, new folder, a changed key refused, no ssh.exe left. It

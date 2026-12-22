@@ -6,6 +6,10 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 
 ## Unreleased
 
+- A setup window: `rexplorer-setup-<version>-x64.exe` (or `-arm64`), a new release file, opens it with a double-click,
+  and `rexplorer --setup` from any copy. Check boxes choose whether to make rexplorer the default file manager, copy
+  Windows Explorer's settings, look for new versions and open rexplorer at the end. Over an installed copy it shows
+  what is set and changes it.
 - Folder options keeps its tabs and actions in view while the page scrolls. Connect adapts to translated labels.
   Long filenames in Details keep the extension visible when space allows.
 - Duplicate searches read growing files to the end. Delete checks each affected set again for changed size or

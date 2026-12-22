@@ -319,6 +319,7 @@ rexplorer [options] [folder...]
   --search <text>     start with a search for <text>
   --register          make rexplorer the default file manager (folders, drives, Win+E), recorded so it can be undone
   --unregister        give folders back to Windows Explorer (undo --register)
+  --setup             open the setup window: install, update or change the install options
   --install           copy rexplorer to %LOCALAPPDATA%\Programs as a normal program (Start menu, Settings > Apps); Explorer still opens folders
   --uninstall         give folders back to Explorer, then undo --install
   --quiet             with --install, --uninstall, --register, --unregister or --import-explorer: no dialogs, a failure rolls back; the exit code is the result (0 done, 1 failed)
@@ -402,6 +403,15 @@ code-signed. A winget package
 the exe is signed, Microsoft Defender SmartScreen stops a `winget install` of it with "Windows protected your PC"
 (seen on a hosted Windows Server 2025 runner on 2026-12-19): the prompt has to be answered (More info, then Run
 anyway; not tried there), and an unattended install waits for that answer ([#63](https://github.com/CodingDiego/rexplorer/issues/63)).
+
+Releases after 1.3.0 also ship `rexplorer-setup-<version>-x64.exe` and `rexplorer-setup-<version>-arm64.exe`: the same
+bytes again, under a name that opens the setup window (`crates/app/src/setup.rs`) when started without arguments.
+`rexplorer --setup` opens it from any copy. Its check boxes are "Make rexplorer the default file manager" (off), "Copy
+my Windows Explorer settings" (on for a new install), "Look for new versions" (as the profile says; off by default) and
+"Open rexplorer when setup finishes" (on). Install runs the `--install`, `--import-explorer` and `--register` steps
+described below without their questions; a step that fails says why and leaves the window open. Over an installed copy
+the first box shows whether rexplorer is the default, and clearing it gives folders back to Explorer. The install
+folder is fixed. Exit codes: 0 done, 1 a step failed, 2 closed without installing.
 
 Installing and making rexplorer the default file manager are two separate steps. Three scripts in `scripts\`
 (Windows PowerShell 5.1; no administrator prompt: rexplorer installs per user, under `HKCU` and `%LOCALAPPDATA%`, and
@@ -705,7 +715,8 @@ are answered Yes, the install's (a task dialog, not read) with its Look for new 
 `check_updates=true` in the scratch profile; the register question's text is checked; after the install only the copy, install.txt, the Start menu shortcut and the Apps
 entry exist (no association key), after `--register` the five command keys, App Paths and the desktop helper's
 Startup shortcut appear, then all of it is gone, the scratch key included; the real keys, App Paths, Start menu and
-Startup folder are never written), install-scripts (`master-install.ps1 -Quiet -NoCheckUpdates` then
+Startup folder are never written), setup (the setup window under its release file name, on the same scratch places: Cancel
+writes nothing, Install applies the ticked options, a second run shows and reverts them), install-scripts (`master-install.ps1 -Quiet -NoCheckUpdates` then
 `restore-explorer.ps1 -RemoveProgram -Quiet` on the same scratch places: the install, both shortcuts, the folder keys,
 a `.reg` backup and `check_updates=false` in the scratch profile appear, then nothing of them is left) and explorer-args (`/select,<file>` selects it; `/e,<dir>`, `<dir>\`,
 `/zzz /e,<dir>` and `/idlist,:0:0,<dir>` open it; no Explorer window). `-Only <regex>` runs the matching checks. The whole run uses a scratch `APPDATA` and

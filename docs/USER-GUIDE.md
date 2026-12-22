@@ -38,6 +38,22 @@ gaps": https://github.com/CodingDiego/rexplorer/releases
 
 rexplorer changes only your own Windows account. It never asks for administrator rights and does not touch `HKLM`.
 
+### The short way: the setup window
+
+Releases after 1.3.0 have a setup file. Download `rexplorer-setup-<version>-x64.exe` (`-arm64` for ARM PCs) from
+https://github.com/CodingDiego/rexplorer/releases and double-click it. The file is not signed, so Windows may show a
+SmartScreen warning (see [Try it](#2-try-it)). Check the options you want and choose **Install**:
+
+- **Make rexplorer the default file manager**: unchecked at first. See
+  [Make it the default, and what that changes](#make-it-the-default-and-what-that-changes).
+- **Copy my Windows Explorer settings**: see [below](#copy-your-windows-explorer-settings).
+- **Look for new versions**: one request to GitHub a day.
+- **Open rexplorer when setup finishes**.
+
+To update, or to change these options later, run a setup file again. Clear the first box to give folders back to
+Windows Explorer. **Cancel** changes nothing, unless an **Install** before it
+failed partway: the steps that had finished stay. The steps below do the same by hand.
+
 ### 1. Get rexplorer
 
 Download the zip from https://github.com/CodingDiego/rexplorer/releases. Most PCs need
@@ -828,6 +844,7 @@ rexplorer [options] [folder...]
   --search <text>     start with a search for <text>
   --register          make rexplorer the default file manager (folders, drives, Win+E), recorded so it can be undone
   --unregister        give folders back to Windows Explorer (undo --register)
+  --setup             open the setup window: install, update or change the install options
   --install           copy rexplorer to %LOCALAPPDATA%\Programs as a normal program (Start menu, Settings > Apps); Explorer still opens folders
   --uninstall         give folders back to Explorer, then undo --install
   --quiet             with --install, --uninstall, --register or --unregister: no dialogs, a failure rolls back; the exit code is the result (0 done, 1 failed)

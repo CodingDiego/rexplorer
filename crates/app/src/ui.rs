@@ -964,7 +964,8 @@ pub(crate) unsafe fn more_menu(app: *mut App) {
 /// --register / --unregister and the More menu: make rexplorer the default file manager (journaled in the install
 /// folder's takeover.txt) or give folders back to Windows Explorer. Confirms unless `quiet`, reports, and like
 /// install_flow offers (or with `quiet` runs) the rollback of a failed take-over.
-pub(crate) unsafe fn register_flow(owner: Option<HWND>, unregister: bool, quiet: bool) -> InstallOutcome {
+/// Without `confirm` (the setup window has asked) there is no question and only a failure is reported.
+pub(crate) unsafe fn register_flow(owner: Option<HWND>, unregister: bool, confirm: bool, quiet: bool) -> InstallOutcome {
     use rexplorer_core::install;
     let (dir, base) = (install::default_dir(), install::reg_base());
     // Giving back needs no exe; taking over registers the installed copy only.
@@ -979,7 +980,7 @@ pub(crate) unsafe fn register_flow(owner: Option<HWND>, unregister: bool, quiet:
             return InstallOutcome::Failed;
         }
     };
-    if !quiet {
+    if confirm && !quiet {
         let question = if unregister {
             tr("dlg.register.stop").to_string()
         } else {
@@ -1017,7 +1018,7 @@ pub(crate) unsafe fn register_flow(owner: Option<HWND>, unregister: bool, quiet:
             Err(f) => (Some((trf("err.registry", &[("error", &f.error.message())]), MB_ICONERROR)), InstallOutcome::Failed),
         }
     };
-    if let Some((text, icon)) = report.filter(|_| !quiet) {
+    if let Some((text, icon)) = report.filter(|(_, icon)| !quiet && (confirm || *icon == MB_ICONERROR)) {
         let t = HSTRING::from(text);
         MessageBoxW(owner, PCWSTR(t.as_ptr()), w!("rexplorer"), crate::rtl::message_box() | MB_OK | icon);
     }
@@ -1031,7 +1032,8 @@ pub(crate) enum InstallOutcome {
 }
 
 /// --install / --uninstall and the More menu: optionally confirm (listing what changes), run, report. A failed
-/// install offers to roll back what it changed. `quiet` (a package manager's `--quiet`): no dialog at all, a failed
+/// install offers to roll back what it changed. Without `confirm` (the setup window has asked) there is no question and
+/// only a failure is reported. `quiet` (a package manager's `--quiet`): no dialog at all, a failed
 /// install rolls back, the outcome is the only report.
 pub(crate) unsafe fn install_flow(owner: Option<HWND>, uninstall: bool, confirm: bool, quiet: bool, check_updates: Option<bool>) -> InstallOutcome {
     use rexplorer_core::install;
@@ -1105,7 +1107,7 @@ pub(crate) unsafe fn install_flow(owner: Option<HWND>, uninstall: bool, confirm:
         // From the install folder: started in Update now's folder, it would keep that folder from being deleted.
         let _ = std::process::Command::new(exe).arg("--desktop").current_dir(&dir).spawn();
     }
-    if let Some((text, icon)) = report.filter(|_| !quiet) {
+    if let Some((text, icon)) = report.filter(|(_, icon)| !quiet && (confirm || *icon == MB_ICONERROR)) {
         let t = HSTRING::from(text);
         MessageBoxW(owner, PCWSTR(t.as_ptr()), w!("rexplorer"), crate::rtl::message_box() | MB_OK | icon);
     }

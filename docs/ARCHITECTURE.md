@@ -348,7 +348,8 @@ dialog), `RexRenameSeveral` (`rename_dialog.rs`, Rename several) and `RexOptList
 - Elevation: `elevation.rs`. An elevated launch restarts itself under the desktop shell's token and exits, because
   an elevated window would not receive `WM_COPYDATA` from normal launches (UIPI). `--elevated` keeps the token,
   except for `--desktop-icons` (`main.rs:369`).
-- Install and registration: `install.rs`, `register.rs`. Everything is under HKCU. `--install` only installs the
+- Install and registration: `install.rs`, `register.rs`. Everything is under HKCU. The setup window (app `setup.rs`,
+  `--setup` or an exe named `rexplorer-setup*`) only runs the flows below, in order, for the boxes checked. `--install` only installs the
   program (exe, Start menu shortcut, Apps and Features entry) and records it in `install.txt`; `--register`
   (`take_over`) makes rexplorer the default file manager and records that in `takeover.txt`. Each change is journalled
   (a value's prior type and bytes, keys, folders, files) before it is made, so a failure rolls back, and
