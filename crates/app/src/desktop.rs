@@ -21,10 +21,10 @@ use rexplorer_core::folder::ShellFolder;
 use rexplorer_core::i18n::tr;
 use rexplorer_core::item::ShellItem;
 use rexplorer_core::menu::{ContextMenu, Picked, Prepared};
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WAIT_TIMEOUT, WPARAM};
 use windows::Win32::Graphics::Gdi::DeleteObject;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId};
+use windows::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId, WaitForSingleObject};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -196,8 +196,9 @@ const SORT: usize = 0x120;
 
 pub(crate) fn run() -> Result<()> {
     unsafe {
-        let _once = CreateMutexW(None, true, w!("Local\\rexplorer-desktop"))?;
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        let once = CreateMutexW(None, true, w!("Local\\rexplorer-desktop"))?;
+        // An install starts the new helper while the old one may still be closing: give it time to let go.
+        if GetLastError() == ERROR_ALREADY_EXISTS && WaitForSingleObject(once, 5000) == WAIT_TIMEOUT {
             return Ok(());
         }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -213,6 +214,10 @@ pub(crate) fn run() -> Result<()> {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+        // Released while COM is still up: the thread local's own drop runs after it is gone, and crashed there.
+        if let Some(r) = READY.with(|r| r.borrow_mut().take()) {
+            let _ = DestroyMenu(r.hmenu);
         }
     }
     Ok(())

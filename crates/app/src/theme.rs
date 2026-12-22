@@ -59,6 +59,50 @@ pub fn set_menu_theme(dark: bool) {
     }
 }
 
+/// How often a menu that just opened is painted again, and how many times: past the end of its fade-in (200 ms).
+const REPAINT_MS: u32 = 20;
+const REPAINTS: u8 = 15;
+
+thread_local! {
+    /// Menu windows still to be painted again, with the times left, and the timer that does it (0: none).
+    static OPENED: std::cell::RefCell<Vec<(HWND, u8)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static REPAINT_TIMER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Windows (seen on build 26300) at times never paints a menu it fades in: it stays white until the pointer passes
+/// over each entry. TPM_NOANIMATION spares our own menus the fade but not their submenus, nor the menus Windows opens
+/// itself (a text box's, the title bar's). So every menu this thread opens is painted again while it would fade.
+pub fn keep_menus_painted() {
+    use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+    use windows::Win32::UI::Accessibility::SetWinEventHook;
+    // Never removed: it lives as long as the thread, which is the process's main one.
+    let _ = unsafe { SetWinEventHook(EVENT_SYSTEM_MENUPOPUPSTART, EVENT_SYSTEM_MENUPOPUPSTART, None, Some(menu_opened), GetCurrentProcessId(), GetCurrentThreadId(), WINEVENT_OUTOFCONTEXT) };
+}
+
+unsafe extern "system" fn menu_opened(_: windows::Win32::UI::Accessibility::HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
+    if hwnd.is_invalid() {
+        return; // RedrawWindow without a window repaints the whole screen
+    }
+    OPENED.with(|o| o.borrow_mut().push((hwnd, REPAINTS)));
+    if REPAINT_TIMER.get() == 0 {
+        REPAINT_TIMER.set(unsafe { SetTimer(None, 0, REPAINT_MS, Some(repaint_menus)) });
+    }
+}
+
+unsafe extern "system" fn repaint_menus(_: HWND, _: u32, id: usize, _: u32) {
+    // Taken out first: painting sends messages, and nothing may be borrowed while they run.
+    let open = OPENED.take();
+    for (hwnd, _) in &open {
+        // A menu closed meanwhile is no window any more, and this does nothing.
+        let _ = unsafe { RedrawWindow(Some(*hwnd), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_UPDATENOW) };
+    }
+    OPENED.with(|o| o.borrow_mut().extend(open.into_iter().filter(|(_, left)| *left > 1).map(|(h, left)| (h, left - 1))));
+    if OPENED.with(|o| o.borrow().is_empty()) {
+        let _ = unsafe { KillTimer(None, id) };
+        REPAINT_TIMER.set(0);
+    }
+}
+
 /// What `set_menu_theme` last chose: menu glyphs are drawn in the matching text color.
 pub fn menus_dark() -> bool {
     MENUS_DARK.load(std::sync::atomic::Ordering::Relaxed)
