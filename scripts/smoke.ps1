@@ -415,6 +415,20 @@ function Set-Foreground($m) {
   }
   $false
 }
+Add-Type @'
+using System; using System.Runtime.InteropServices;
+public static class ShiftKey {
+  [DllImport("user32.dll")] static extern bool AttachThreadInput(uint a, uint b, bool on);
+  [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] static extern bool SetKeyboardState(byte[] s);
+  // Shift down in the key state window thread `t` reads, shared with this thread until it is up again (no input is sent).
+  public static void Set(uint t, bool down) { var s = new byte[256]; if (down) s[0x10] = 0x80; var me = GetCurrentThreadId(); if (down) AttachThreadInput(me, t, true); SetKeyboardState(s); if (!down) AttachThreadInput(me, t, false); }
+}
+'@
+# Answers Yes to the shell's delete question, if one shows, until $path is gone.
+function Confirm-Delete($path, $ms) {
+  Wait-Until { if (-not (Test-Path -LiteralPath $path)) { return $true }; $q = [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32770'); if ($q -ne [IntPtr]::Zero) { $null = [W]::PostMessage($q, 0x111, [IntPtr]6, [IntPtr]::Zero) }; $false } $ms
+}
 # PrintWindow of `h` (the window itself, nothing else on screen) as a Bitmap; the caller disposes it.
 function Get-WindowBitmap($h) {
   $r = New-Object W+RECT; $null = [W]::GetWindowRect($h, [ref]$r)
@@ -1197,20 +1211,6 @@ function Rename-Focused($list, $text, $key) {
   if ($script:edit -ne [IntPtr]::Zero -and $null -ne $text) { $null = [W]::SendText($script:edit, 0x0C, [IntPtr]::Zero, $text) }
   if ($script:edit -ne [IntPtr]::Zero -and $key) { $null = [W]::PostMessage($script:edit, 0x100, [IntPtr]$key, [IntPtr]::Zero) }
   $script:edit
-}
-Add-Type @'
-using System; using System.Runtime.InteropServices;
-public static class ShiftKey {
-  [DllImport("user32.dll")] static extern bool AttachThreadInput(uint a, uint b, bool on);
-  [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
-  [DllImport("user32.dll")] static extern bool SetKeyboardState(byte[] s);
-  // Shift down in the key state window thread `t` reads, shared with this thread until it is up again (no input is sent).
-  public static void Set(uint t, bool down) { var s = new byte[256]; if (down) s[0x10] = 0x80; var me = GetCurrentThreadId(); if (down) AttachThreadInput(me, t, true); SetKeyboardState(s); if (!down) AttachThreadInput(me, t, false); }
-}
-'@
-# Answers Yes to the shell's delete question, if one shows, until $path is gone.
-function Confirm-Delete($path, $ms) {
-  Wait-Until { if (-not (Test-Path -LiteralPath $path)) { return $true }; $q = [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32770'); if ($q -ne [IntPtr]::Zero) { $null = [W]::PostMessage($q, 0x111, [IntPtr]6, [IntPtr]::Zero) }; $false } $ms
 }
 # Name -> content of every file in $dir (one renamed away while it is read is left out: the callers wait and retry).
 function Get-Contents($dir) { $h = @{}; foreach ($f in Get-ChildItem -LiteralPath $dir -File -Force) { try { $h[$f.Name] = [IO.File]::ReadAllText($f.FullName) } catch {} }; $h }
@@ -5235,7 +5235,9 @@ Run-Check 'desktop-icons-delete' {
   $name = "rexplorer-smoke-$PID.txt"; $file = Join-Path ([Environment]::GetFolderPath('Desktop')) $name
   [IO.File]::WriteAllText($file, 'x')
   try {
-    if (-not (Launch-FreshArgs '--desktop-icons') -and $script:cur.HasExited) { return @('FAIL', 'it ended at once') }
+    # The icons never run elevated, as a hosted runner does.
+    $null = Launch-FreshRestricted '--desktop-icons'
+    if (-not $script:cur -or $script:cur.HasExited) { return @('FAIL', 'it ended at once') }
     $script:desk = [IntPtr]::Zero
     $null = Wait-Until { $script:desk = [W]::VisibleOfProcess([uint32]$script:cur.Id, 'RexDesktopIcons'); $script:desk -ne [IntPtr]::Zero } 8000
     if ($script:desk -eq [IntPtr]::Zero) { return @('FAIL', 'no RexDesktopIcons window') }
