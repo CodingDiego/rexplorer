@@ -2011,7 +2011,7 @@ Run-Check 'setup' {
   # nothing, also when Enter presses it; a first Install (Enter) with every option but the launch ticked installs, imports
   # what --import-explorer does, turns the update check on and takes over; over that (--setup) the boxes show what is
   # set, Install puts back a missing folder key, and with the first box cleared gives folders back and opens the copy.
-  if (-not [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($Exe)).Contains('rexplorer-setup')) { return @('FAIL', "$Exe has no setup window; not run") }
+  if (-not [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($Exe)).Contains('REXPLORER_REG_BASE')) { return @('FAIL', "$Exe has no REXPLORER_REG_BASE override; not run against the real registry") }
   $root = $ScratchInstall; $dir = $env:REXPLORER_INSTALL_DIR; $hk = "HKCU:\$ScratchReg"
   $folderKey = "$hk\Classes\Folder\shell\open\command"
   $ini = Join-Path $env:APPDATA 'rexplorer\settings.ini'
