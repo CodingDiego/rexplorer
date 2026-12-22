@@ -13,7 +13,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DeleteMenu, DestroyMenu, GET_MENU_DEFAULT_ITEM_FLAGS, GMDI_GOINTOPOPUPS, GetMenuDefaultItem, GetMenuItemCount, GetMenuItemID,
     GetMenuItemInfoW, GetMenuStringW, GetSubMenu, HMENU, InsertMenuItemW, InsertMenuW, MENUITEMINFOW, MF_BYCOMMAND, MF_BYPOSITION, MF_POPUP, MF_STRING, MFT_SEPARATOR, MFT_STRING, MIIM_BITMAP, MIIM_FTYPE, MIIM_ID, MIIM_STRING, SW_SHOWNORMAL, TPM_LAYOUTRTL, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_INITMENUPOPUP,
+    TPM_NOANIMATION, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_INITMENUPOPUP,
 };
 use windows::core::{HSTRING, Interface, PCSTR, PCWSTR, PSTR, PWSTR, Result};
 
@@ -149,7 +149,8 @@ impl ContextMenu {
             let compress = self.add_compress(menu, at);
             // TPM_LAYOUTRTL mirrors the alignment too: left alignment then opens the menu leftwards from the point.
             let rtl = if crate::i18n::is_rtl() { TPM_LAYOUTRTL.0 } else { 0 };
-            let picked = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0 | rtl, x, y, hwnd, None).0 as u32;
+            // Without the fade-in: Windows now and then never paints a menu it fades in, which stays white until hovered.
+            let picked = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NOANIMATION).0 | rtl, x, y, hwnd, None).0 as u32;
             for c in &cmds {
                 if let Some(b) = c.icon {
                     let _ = DeleteObject(b.into());

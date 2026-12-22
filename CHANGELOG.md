@@ -6,6 +6,8 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 
 ## Unreleased
 
+- Context menus no longer open blank white until the pointer passes over them: they open without the fade-in, which
+  Windows sometimes left unpainted. The desktop menu's first icons are drawn for the dark theme too.
 - A setup window: `rexplorer-setup-<version>-x64.exe` (or `-arm64`), a new release file, opens it with a double-click,
   and `rexplorer --setup` from any copy. Check boxes choose whether to make rexplorer the default file manager, copy
   Windows Explorer's settings, look for new versions and open rexplorer at the end. Over an installed copy it shows

@@ -659,7 +659,8 @@ unsafe fn track(menu: HMENU, owner: HWND, x: i32, y: i32) -> usize {
     if key {
         let _ = PostMessageW(Some(owner), WM_KEYDOWN, WPARAM(VK_DOWN.0 as usize), LPARAM(0));
     }
-    let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | crate::rtl::menu(), x, y, None, owner, None).0 as usize;
+    // Without the fade-in: Windows now and then never paints a menu it fades in, which stays white until hovered.
+    let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NOANIMATION | crate::rtl::menu(), x, y, None, owner, None).0 as usize;
     // A menu that did not open (no entries) left the Down queued: it must not reach the window. Ours only (a posted
     // message is read before typed keys and has no key data), never a key the user typed.
     let mut m = MSG::default();

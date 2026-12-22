@@ -512,12 +512,13 @@ unsafe fn menu_for(hwnd: HWND, list: HWND, at: At) {
     let menu = if refs.is_empty() { ContextMenu::for_background(&root, hwnd) } else { ContextMenu::for_items(&root, &refs, hwnd) };
     let Ok(menu) = menu else { return };
     let own = if refs.is_empty() { background_entries(&view) } else { Vec::new() };
+    // Explorer's menus follow Windows' app mode; read it for every menu, so a switch applies at once. Before the
+    // menu is built, which draws its glyphs for it.
+    crate::theme::set_menu_theme(rexplorer_core::import_explorer::apps_use_dark());
     let mut bitmaps = Vec::new();
     let hmenu = ui::build_menu(hwnd, &own, &mut bitmaps);
     let at = GetMenuItemCount(Some(hmenu)).max(0) as u32;
     let extended = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
-    // Explorer's menus follow Windows' app mode; read it for every menu, so a switch applies at once.
-    crate::theme::set_menu_theme(rexplorer_core::import_explorer::apps_use_dark());
     take_foreground(hwnd);
     ACTIVE.with(|a| *a.borrow_mut() = Some(menu));
     let picked = ACTIVE.with(|a| a.borrow().as_ref().map(|m| m.show_in(hwnd, hmenu, at, pt.x, pt.y, extended)));

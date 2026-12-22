@@ -427,7 +427,7 @@ unsafe fn all_tabs_menu(hwnd: HWND) {
     }
     let mut r = current(hwnd).all_rect();
     let _ = MapWindowPoints(Some(hwnd), None, std::slice::from_raw_parts_mut(&mut r as *mut RECT as *mut POINT, 2));
-    let pick = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | crate::rtl::menu(), crate::rtl::menu_x(&r), r.bottom, Some(0), hwnd, None);
+    let pick = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NOANIMATION | crate::rtl::menu(), crate::rtl::menu_x(&r), r.bottom, Some(0), hwnd, None);
     let _ = DestroyMenu(menu);
     if pick.0 > 0 && (pick.0 as usize) <= titles.len() {
         let i = pick.0 as usize - 1;
