@@ -659,7 +659,8 @@ unsafe fn track(menu: HMENU, owner: HWND, x: i32, y: i32) -> usize {
     if key {
         let _ = PostMessageW(Some(owner), WM_KEYDOWN, WPARAM(VK_DOWN.0 as usize), LPARAM(0));
     }
-    let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | crate::rtl::menu(), x, y, None, owner, None).0 as usize;
+    // Without the fade-in: Windows now and then never paints a menu it fades in, which stays white until hovered.
+    let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NOANIMATION | crate::rtl::menu(), x, y, None, owner, None).0 as usize;
     // A menu that did not open (no entries) left the Down queued: it must not reach the window. Ours only (a posted
     // message is read before typed keys and has no key data), never a key the user typed.
     let mut m = MSG::default();
@@ -713,9 +714,16 @@ impl Entry {
 /// can share the menu. Glyph bitmaps are pushed to `bitmaps`: delete them after the menu closes.
 pub(crate) unsafe fn build_menu(owner: HWND, entries: &[Entry], bitmaps: &mut Vec<HBITMAP>) -> HMENU {
     let Ok(menu) = CreatePopupMenu() else { return HMENU::default() };
+    insert_entries(owner, menu, entries, bitmaps);
+    menu
+}
+
+/// `build_menu`'s entries at the top of an existing `menu`.
+pub(crate) unsafe fn insert_entries(owner: HWND, menu: HMENU, entries: &[Entry], bitmaps: &mut Vec<HBITMAP>) {
     for (pos, e) in entries.iter().enumerate() {
+        let at = pos as u32;
         if e.id == 0 && e.sub.is_empty() {
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = InsertMenuW(menu, at, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
             continue;
         }
         let text = HSTRING::from(e.text.as_str());
@@ -726,15 +734,14 @@ pub(crate) unsafe fn build_menu(owner: HWND, entries: &[Entry], bitmaps: &mut Ve
             flags |= MF_POPUP;
             build_menu(owner, &e.sub, bitmaps).0 as usize
         };
-        let _ = AppendMenuW(menu, flags, id, PCWSTR(text.as_ptr()));
+        let _ = InsertMenuW(menu, at, MF_BYPOSITION | flags, id, PCWSTR(text.as_ptr()));
         if e.glyph != 0
             && let Some(b) = glyph_bitmap(owner, e.glyph) {
                 bitmaps.push(b);
                 let mii = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_BITMAP, hbmpItem: b, ..Default::default() };
-                let _ = SetMenuItemInfoW(menu, pos as u32, true, &mii);
+                let _ = SetMenuItemInfoW(menu, at, true, &mii);
             }
     }
-    menu
 }
 
 /// Shows `entries` as a popup at screen point (x, y) and returns the picked entry's id (None when dismissed).

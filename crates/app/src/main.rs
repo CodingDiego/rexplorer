@@ -458,6 +458,7 @@ fn command_args() -> impl Iterator<Item = String> {
 fn main() -> Result<()> {
     // Before any window, so the taskbar groups them and finds the jump list (no install needed).
     let _ = rexplorer_core::jumplist::set_process_app_id();
+    theme::keep_menus_painted();
     // Before the usage and argument-error boxes, so they speak the user's language too. Reads settings.ini only (a
     // missing or unreadable file means `system`); nothing may call `tr` before this line: the first call freezes English.
     rexplorer_core::i18n::init(&settings::dir(), &Settings::load().language, &system_language());

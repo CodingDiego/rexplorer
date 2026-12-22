@@ -837,11 +837,12 @@ unsafe fn menu_for(hwnd: HWND, list: HWND, lparam: LPARAM) {
     } else {
         Vec::new()
     };
+    // Before the menu is built, which draws its glyphs for it.
+    crate::theme::set_menu_theme(import_explorer::apps_use_dark());
     let mut bitmaps = Vec::new();
     let hmenu = ui::build_menu(hwnd, &own, &mut bitmaps);
     let at = GetMenuItemCount(Some(hmenu)).max(0) as u32;
     let extended = GetKeyState(VK_SHIFT.0 as i32) < 0;
-    crate::theme::set_menu_theme(import_explorer::apps_use_dark());
     ACTIVE.with(|a| *a.borrow_mut() = Some(menu));
     let picked = ACTIVE.with(|a| a.borrow().as_ref().map(|m| m.show_in(hwnd, hmenu, at, pt.x, pt.y, extended)));
     let menu = ACTIVE.with(|a| a.borrow_mut().take());

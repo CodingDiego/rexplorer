@@ -20,11 +20,11 @@ use rexplorer_core::desktop::{self, ARRANGE, DesktopView, ICON_SIZES, SORT_KEYS}
 use rexplorer_core::folder::ShellFolder;
 use rexplorer_core::i18n::tr;
 use rexplorer_core::item::ShellItem;
-use rexplorer_core::menu::{ContextMenu, Picked};
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use rexplorer_core::menu::{ContextMenu, Picked, Prepared};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WAIT_TIMEOUT, WPARAM};
 use windows::Win32::Graphics::Gdi::DeleteObject;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId};
+use windows::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId, WaitForSingleObject};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -131,6 +131,8 @@ thread_local! {
     static DRAG: std::cell::Cell<Drag> = const { std::cell::Cell::new(Drag::Idle) };
     /// The shell menu being shown: its owner-drawn and submenu messages are forwarded to it.
     static ACTIVE: RefCell<Option<ContextMenu>> = const { RefCell::new(None) };
+    /// The background menu's shell part, built ahead (`prepare_next`) so the next right-click need not wait for it.
+    static READY: RefCell<Option<Ready>> = const { RefCell::new(None) };
     /// A menu is being built or shown.
     static BUSY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// When Send to > Compressed folder ran from our menu, and on which list: polled until its zip shows up.
@@ -139,6 +141,51 @@ thread_local! {
 
 /// The timer that looks for Send to's zip on the desktop.
 const TIMER_ZIP: usize = 1;
+/// The timer that builds the next background menu, a moment after the last one closed.
+const TIMER_READY: usize = 2;
+const READY_DELAY: u32 = 300;
+
+/// A menu holding only the shell's entries, not yet shown.
+struct Ready {
+    menu: ContextMenu,
+    hmenu: HMENU,
+    prepared: Prepared,
+}
+
+impl Ready {
+    /// Asks every handler: tens of milliseconds, seconds when they are not loaded yet.
+    unsafe fn build(menu: ContextMenu, extended: bool) -> Result<Ready> {
+        let hmenu = CreatePopupMenu()?;
+        match menu.prepare(hmenu, 0, extended) {
+            Ok(prepared) => Ok(Ready { menu, hmenu, prepared }),
+            Err(e) => {
+                let _ = DestroyMenu(hmenu);
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Builds the next background menu once the packaged commands are known; until then, tries again later. While a menu
+/// is up it does nothing: `show` arms the timer again. shortcut: a menu built ahead lists the programs' entries as
+/// they were then, so one installed since shows from the second right-click on; rebuild on a change notice if it matters.
+unsafe fn prepare_next(hwnd: HWND) {
+    if BUSY.with(|b| b.get()) || READY.with(|r| r.borrow().is_some()) {
+        let _ = KillTimer(Some(hwnd), TIMER_READY);
+        return;
+    }
+    if rexplorer_core::packaged::ready().is_none() {
+        return;
+    }
+    let _ = KillTimer(Some(hwnd), TIMER_READY);
+    if let Ok(root) = ShellFolder::desktop()
+        && let Ok(new) = ContextMenu::for_background(&root, hwnd).and_then(|m| Ready::build(m, false))
+        // A click answered while the handlers ran may have left one already.
+        && let Some(old) = READY.with(|r| r.borrow_mut().replace(new))
+    {
+        let _ = DestroyMenu(old.hmenu);
+    }
+}
 
 // Own entry ids (`ui::build_menu` offsets them past the shell's).
 const REFRESH: usize = 1;
@@ -149,8 +196,9 @@ const SORT: usize = 0x120;
 
 pub(crate) fn run() -> Result<()> {
     unsafe {
-        let _once = CreateMutexW(None, true, w!("Local\\rexplorer-desktop"))?;
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        let once = CreateMutexW(None, true, w!("Local\\rexplorer-desktop"))?;
+        // An install starts the new helper while the old one may still be closing: give it time to let go.
+        if GetLastError() == ERROR_ALREADY_EXISTS && WaitForSingleObject(once, 5000) == WAIT_TIMEOUT {
             return Ok(());
         }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -161,10 +209,15 @@ pub(crate) fn run() -> Result<()> {
         TARGET.store(hwnd.0 as isize, Ordering::SeqCst);
         std::thread::spawn(hook_thread);
         rexplorer_core::packaged::warm();
+        SetTimer(Some(hwnd), TIMER_READY, READY_DELAY, None);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+        // Released while COM is still up: the thread local's own drop runs after it is gone, and crashed there.
+        if let Some(r) = READY.with(|r| r.borrow_mut().take()) {
+            let _ = DestroyMenu(r.hmenu);
         }
     }
     Ok(())
@@ -413,6 +466,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             select_sent_zip(hwnd);
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == TIMER_READY => {
+            prepare_next(hwnd);
+            LRESULT(0)
+        }
         WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR => ACTIVE
             .with(|a| a.borrow().as_ref().and_then(|m| m.handle_message(msg, wparam, lparam)))
             .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam)),
@@ -461,6 +518,7 @@ unsafe fn show(hwnd: HWND, list: HWND, at: At) {
     // the next such key in any window must not be taken.
     SWALLOWED_KEY.store(0, Ordering::SeqCst);
     BUSY.with(|b| b.set(false));
+    SetTimer(Some(hwnd), TIMER_READY, READY_DELAY, None);
 }
 
 /// Gives the helper the foreground: a menu whose owner is not in front ignores clicks outside it, so it would never
@@ -509,18 +567,25 @@ unsafe fn menu_for(hwnd: HWND, list: HWND, at: At) {
         None => Vec::new(),
     };
     let refs: Vec<&ShellItem> = items.iter().collect();
-    let menu = if refs.is_empty() { ContextMenu::for_background(&root, hwnd) } else { ContextMenu::for_items(&root, &refs, hwnd) };
-    let Ok(menu) = menu else { return };
-    let own = if refs.is_empty() { background_entries(&view) } else { Vec::new() };
-    let mut bitmaps = Vec::new();
-    let hmenu = ui::build_menu(hwnd, &own, &mut bitmaps);
-    let at = GetMenuItemCount(Some(hmenu)).max(0) as u32;
     let extended = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
-    // Explorer's menus follow Windows' app mode; read it for every menu, so a switch applies at once.
+    let built = if refs.is_empty() {
+        // Shift adds entries, so that menu is built on the spot.
+        let ahead = if extended { None } else { READY.with(|r| r.borrow_mut().take()) };
+        ahead.map_or_else(|| ContextMenu::for_background(&root, hwnd).and_then(|m| Ready::build(m, extended)), Ok)
+    } else {
+        ContextMenu::for_items(&root, &refs, hwnd).and_then(|m| Ready::build(m, extended))
+    };
+    let Ok(Ready { menu, hmenu, prepared }) = built else { return };
+    // Explorer's menus follow Windows' app mode; read it for every menu, so a switch applies at once. Before the
+    // menu is built, which draws its glyphs for it.
     crate::theme::set_menu_theme(rexplorer_core::import_explorer::apps_use_dark());
+    let mut bitmaps = Vec::new();
+    if refs.is_empty() {
+        ui::insert_entries(hwnd, hmenu, &background_entries(&view), &mut bitmaps);
+    }
     take_foreground(hwnd);
     ACTIVE.with(|a| *a.borrow_mut() = Some(menu));
-    let picked = ACTIVE.with(|a| a.borrow().as_ref().map(|m| m.show_in(hwnd, hmenu, at, pt.x, pt.y, extended)));
+    let picked = ACTIVE.with(|a| a.borrow().as_ref().map(|m| m.track(hwnd, hmenu, &prepared, pt.x, pt.y)));
     let menu = ACTIVE.with(|a| a.borrow_mut().take());
     let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
     // The desktop gets the keyboard, as after Explorer's own menu (the swallowed click never activated it): after a
