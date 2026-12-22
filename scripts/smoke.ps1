@@ -3276,8 +3276,10 @@ public static class SuggestAcc {
   public static List<string> Positions(IntPtr h) {
     var r = new List<string>();
     var u = (ISuggestUia)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("ff48dba4-60ef-4201-aa87-54103eef594e")));
-    ISuggestUiaWalk w = u.RawViewWalker(); ISuggestUiaEl k = null;
-    try { k = w.First(u.ElementFromHandle(h)); } catch {}
+    ISuggestUiaWalk w = u.RawViewWalker(); ISuggestUiaEl root = null, k = null;
+    try { root = u.ElementFromHandle(h); k = w.First(root); } catch (Exception e) { r.Add("error " + e.GetType().Name + " 0x" + e.HResult.ToString("X8")); }
+    // A list that reads as empty says which providers answered for it (UIA_ProviderDescriptionPropertyId).
+    if (k == null && root != null) { try { r.Add("no rows; providers " + root.GetCurrentPropertyValue(30107)); } catch (Exception e) { r.Add("no rows; 0x" + e.HResult.ToString("X8")); } }
     while (k != null) { r.Add(k.GetCurrentPropertyValue(30152) + "/" + k.GetCurrentPropertyValue(30153)); try { k = w.Next(k); } catch { k = null; } }
     return r;
   }
@@ -3442,7 +3444,7 @@ Run-Check 'suggest-scroll' {
     $pop = Type-Address "$root\" 'f'
     if ($pop -eq [IntPtr]::Zero) { return @('FAIL', 'no drop-down after typing in the address bar') }
     $shown = { @(Get-SuggestRows $pop | Where-Object { $_.Height -gt 0 } | ForEach-Object { ($_.Name -split '\\')[-1] }) }
-    $pos = @([SuggestAcc]::Positions($pop))
+    $null = Wait-Until { $script:pos = @([SuggestAcc]::Positions($pop)); $script:pos[0] -match '^\d+/\d+$' } 3000; $pos = $script:pos
     $out.open = "in view $((& $shown).Count) from $((& $shown)[0]), accessible rows $($pos.Count), last $($pos[-1])"
     $null = [W]::PostMessage($script:addr, 0x20A, [IntPtr]([int64]0xFF88 -shl 16), [IntPtr]::Zero); Start-Sleep -Milliseconds 300
     $out.wheel = "from $((& $shown)[0])"
@@ -3479,7 +3481,8 @@ Run-Check 'suggest-searches' {
     $pop = Get-SuggestPopup
     $out.order = if ($pop -ne [IntPtr]::Zero) { (@(Get-SuggestRows $pop | ForEach-Object { $_.Name }) -join ',') } else { '<no list>' }
     $out.list = if ($pop -ne [IntPtr]::Zero) { [SuggestAcc]::Self($pop) } else { '' }
-    $out.pos = if ($pop -ne [IntPtr]::Zero) { (@([SuggestAcc]::Positions($pop)) -join ',') } else { '' }
+    $script:pos = @(); if ($pop -ne [IntPtr]::Zero) { $null = Wait-Until { $script:pos = @([SuggestAcc]::Positions($pop)); $script:pos[0] -match '^\d+/\d+$' } 3000 }
+    $out.pos = $script:pos -join ','
     & $key 0x28; & $key 0x09
     $out.tab = "box '$([SuggestAcc]::Text($box))' open=$(& $open) focus in box=$([SuggestAcc]::Focus($script:main) -eq $box)"
     $null = [W]::SendText($box, 0x0C, [IntPtr]::Zero, ''); Start-Sleep -Milliseconds 300
@@ -4172,7 +4175,8 @@ Run-Check 'folder-view-two-windows-reverse' {
 
 Run-Check 'folder-view-reset' {
   # Folder options > Reset Folders, Yes, while a second window is open: A (remembered as Details without Date
-  # modified, Size before Type, sorted and grouped by Type) shows its four default columns again, ungrouped, folders.txt
+  # modified, Size before Type, sorted and grouped by Type) shows its default columns again (four, or more where the
+  # machine's default has more: a hosted runner's adds Attributes), ungrouped, folders.txt
   # keeps no folder, and the second window, closing after it with A and B still in its memory and B changed to List,
   # writes back only B.
   $a = New-ViewDir 'rexplorer-smoke-fza'; $b = New-ViewDir 'rexplorer-smoke-fzb'
@@ -4203,7 +4207,7 @@ Run-Check 'folder-view-reset' {
     $null = [W]::PostMessage($script:box, 0x111, [IntPtr]6, [IntPtr]::Zero)  # IDYES
     $null = Wait-Until { [W]::VisibleOfProcess([uint32]$first.Id, '#32770') -eq [IntPtr]::Zero } 3000
     $null = [W]::PostMessage($script:dlg, 0x111, [IntPtr]2, [IntPtr]::Zero)  # IDCANCEL
-    $default = Wait-Until { (& $cols) -eq 4 -and (& $groups) -eq 0 -and (Get-ListView) -eq 1 } 5000
+    $default = Wait-Until { (& $cols) -ge 4 -and (& $groups) -eq 0 -and (Get-ListView) -eq 1 } 5000
     $reset = "columns=$(& $cols) groups=$(& $groups)"
     Start-Sleep -Milliseconds 2500
     $after = @([IO.File]::ReadAllLines((Join-Path $script:fake 'rexplorer\folders.txt')) | Where-Object { $_ -notlike 'format=*' }).Count
@@ -4574,19 +4578,21 @@ Run-Check 'tags-note' {
     $d += "dialog closed on Save=$closed; tags.txt [$($lines -join ' / ')] holds them=$stored; unnamed: $($unnamed -join '; ')"
     # The two columns, off by default, picked from the header menu.
     $hdr = [W]::FindWindowEx($list, [IntPtr]::Zero, 'SysHeader32', $null)
-    $off = -not (@([Msaa]::Rows($list)) -match 'Tags: ')
-    Right-Click-Header $list $hdr 1; $null = Wait-Menu 2000; $p1 = Menu-Pick 'Tags'
+    $off = -not (@([Msaa]::Rows($list)) -match 'Tags \(rexplorer\): ')
+    Right-Click-Header $list $hdr 1; $null = Wait-Menu 2000; $p1 = Menu-Pick 'Tags (rexplorer)'
     Start-Sleep -Milliseconds 300
     $hdr = [W]::FindWindowEx($list, [IntPtr]::Zero, 'SysHeader32', $null)
     Right-Click-Header $list $hdr 1; $null = Wait-Menu 2000; $p2 = Menu-Pick 'Note'
-    # A row's accessible text is "name | Column: value; Column: value | ...": Tags (comma-separated) comes before Note.
+    # A row's accessible text is "name | Column: value; Column: value | ...": Tags (comma-separated) comes before Note,
+    # an empty cell is left out, and the mark between columns is the user's list separator (';' or ',').
     $cells = { param($name, $tags, $note)
       $r = @([Msaa]::Rows($list) | Where-Object { $_ -like "$name |*" })[0]
-      $t = if ($r -match 'Tags: ([^;|]*)') { $Matches[1].Trim() } else { '' }
-      $n = if ($r -match 'Note: (.*?)(; [^;|]+: | \||$)') { $Matches[1].Trim() } else { '' }
-      $r -and $t -eq $tags -and $n -eq $note }
+      if (-not $r) { return $false }
+      $t = if ($tags) { $r -match ('Tags \(rexplorer\): ' + [regex]::Escape($tags) + '([;,] | \|)') } else { $r -notmatch 'Tags \(rexplorer\): ' }
+      $n = if ($note) { $r -match ('Note: ' + [regex]::Escape($note) + '([;,] | \||$)') } else { $r -notmatch 'Note: ' }
+      $t -and $n }
     $shown = Wait-Until { & $cells 'a.txt' 'work, two words' 'line 1' } 5000
-    $others = @([Msaa]::Rows($list) | Where-Object { $_ -match 'Tags: [^;| ]' }).Count
+    $others = @([Msaa]::Rows($list) | Where-Object { $_ -match 'Tags \(rexplorer\): \S' }).Count
     $d += "columns off by default=$off, picked=$p1,$p2; a.txt cells over MSAA=$shown ($(@([Msaa]::Rows($list)) -match '^a\.txt' -join ' / ')); tagged cells=$others"
     # Undo and Redo.
     $null = Send-Command 63
@@ -4692,7 +4698,7 @@ Run-Check 'tags-follow-outside' {
     try { $env:APPDATA = $script:fake; $up = Launch $dir } finally { $env:APPDATA = $appdata }
     if (-not $up) { return @('FAIL', 'no main window') }
     $list = Get-List $script:main
-    $cell = { param($name) $r = @([Msaa]::Rows($list) | Where-Object { $_ -like "$name |*" })[0]; if ($r -match 'Tags: ([^;|]*)') { $Matches[1].Trim() } else { '' } }
+    $cell = { param($name) $r = @([Msaa]::Rows($list) | Where-Object { $_ -like "$name |*" })[0]; if ($r -match 'Tags \(rexplorer\): ([^;,|]*)') { $Matches[1].Trim() } else { '' } }
     $before = Wait-Until { (& $cell 'a.txt') -eq 'kept' } 5000
     # Waited on: with 500 ms here 5 of 14 runs missed the rename (twice the list never changed, as in live-update;
     # three times the list changed but no rename reached the window); with 2 s, 7 of 7 passed. Cause not traced.
@@ -4989,10 +4995,16 @@ public static class EngineUi {
   [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr h, ref POINT p);
   // A screen point in `h`'s client coordinates, packed as a mouse message's lParam.
   public static IntPtr ClientPoint(IntPtr h, int x, int y) { var p = new POINT { X = x, Y = y }; ScreenToClient(h, ref p); return (IntPtr)(((p.Y & 0xFFFF) << 16) | (p.X & 0xFFFF)); }
-  // The distinct colours down the column x = width - 20 of a bitmap, below `top`.
+  // The background colours of a list's capture below `top`: each pixel row's most frequent colour, which a row's
+  // text never is (one sampled column is: on a narrow list the longest cell text crosses it). The last 24 rows, where
+  // a horizontal scroll bar sits, are left out.
   public static HashSet<int> Column(System.Drawing.Bitmap b, int top) {
-    var r = new HashSet<int>(); int x = b.Width - 20;
-    for (int y = top; y < b.Height - 4; y++) r.Add(b.GetPixel(x, y).ToArgb() & 0xFFFFFF);
+    var r = new HashSet<int>(); var n = new Dictionary<int, int>();
+    for (int y = top; y < b.Height - 24; y++) {
+      n.Clear(); int best = 0, most = 0;
+      for (int x = 0; x < b.Width; x += 2) { int c = b.GetPixel(x, y).ToArgb() & 0xFFFFFF, k; n.TryGetValue(c, out k); n[c] = ++k; if (k > most) { most = k; best = c; } }
+      r.Add(best);
+    }
     return r;
   }
 }
@@ -5414,16 +5426,16 @@ Run-Check 'dual-tools' {
     # shows in the second list's a1.txt cell (one store per window, both lists redrawn).
     Go-Address $a
     $both = Wait-Until { ((& $rowsOf 1) -join ',') -eq 'a1.txt,a2.txt' } 5000
-    Right-Click-Header $l[1] ([W]::FindWindowEx($l[1], [IntPtr]::Zero, 'SysHeader32', $null)) 0; $null = Wait-Menu 2000; $tp = Menu-Pick 'Tags'
+    Right-Click-Header $l[1] ([W]::FindWindowEx($l[1], [IntPtr]::Zero, 'SysHeader32', $null)) 0; $null = Wait-Menu 2000; $tp = Menu-Pick 'Tags (rexplorer)'
     $null = Send-Command 105; Start-Sleep -Milliseconds 300
     Select-Rows $l[0] @('a1.txt') 'a1.txt'
     $topen = (Open-Tags) -ne [IntPtr]::Zero
     $tsaved = $topen -and (Save-Tags 'dualtag' $null)
-    $tcell = Wait-Until { @([Msaa]::Rows($l[1]) | Where-Object { $_ -like 'a1.txt |*' -and $_ -match 'Tags: dualtag' }).Count -eq 1 } 3000
+    $tcell = Wait-Until { @([Msaa]::Rows($l[1]) | Where-Object { $_ -like 'a1.txt |*' -and $_ -match 'Tags \(rexplorer\): dualtag' }).Count -eq 1 } 3000
     # F2 in the first pane: the tag follows the new name, in the second list too.
     Select-Rows $l[0] @('a1.txt') 'a1.txt'
     $null = Rename-Focused $l[0] 'a9.txt' 0x0D
-    $tren = Wait-Until { @([Msaa]::Rows($l[1]) | Where-Object { $_ -like 'a9.txt |*' -and $_ -match 'Tags: dualtag' }).Count -eq 1 } 5000
+    $tren = Wait-Until { @([Msaa]::Rows($l[1]) | Where-Object { $_ -like 'a9.txt |*' -and $_ -match 'Tags \(rexplorer\): dualtag' }).Count -eq 1 } 5000
     $d += "Tags: second pane on a=$both, its Tags column picked=$tp; tag set in the first pane (dialog $topen, saved $tsaved) shows in the second list's cell=$tcell; renamed to a9.txt in the first pane -> the second list's cell follows=$tren"
     $ok = $ok -and $both -and $tp -and $tsaved -and $tcell -and $tren
     if ($ok) { @('PASS', ($d -join '; ')) } else { @('FAIL', ($d -join '; ')) }

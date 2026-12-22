@@ -45,7 +45,7 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
   own drawing, made by `scripts/make-icon.py`, in the same eight sizes.
 - Tags and a note on files and folders: Ctrl+Shift+T (or Tags and note... in the right-click menu, More and the
   palette) sets comma-separated tags on the selection, and a note on one item; Remove tags and note takes them off,
-  and Ctrl+Z undoes both. Details can show them in two columns, Tags and Note, off by default, and `tag:work` (or
+  and Ctrl+Z undoes both. Details can show them in two columns, Tags (rexplorer) and Note, off by default, and `tag:work` (or
   `tag:` for any tag) in the search box finds tagged items. Nothing is written into the files: rexplorer keeps them in
   `tags.txt` in its settings folder, shared by every window, and they follow an item rexplorer renames (F2, Rename
   several, Undo), and usually one renamed by another program in a folder a tab shows.

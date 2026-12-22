@@ -350,7 +350,7 @@ tag you take out comes off each, and their other tags and their notes stay as th
 right-click menu and More, when the selection has some) takes both off. Ctrl+Z undoes either.
 
 A tag is 1 to 32 characters, without a comma or a line break, and the same in any case; an item has at most 16. A
-note has at most 2,000 characters. Details shows them in two columns, **Tags** and **Note** (the note's first line),
+note has at most 2,000 characters. Details shows them in two columns, **Tags (rexplorer)** and **Note** (the note's first line; Windows' own **Tags** column shows the tags kept inside a file),
 off until you pick them in the column menu or Choose Details, in folders of your disks; like SHA-256 they cannot be
 sorted or grouped by. Members of an archive and the drives in This PC cannot be tagged. `tag:` in the search box finds tagged items (see [Search](#search)).
 
