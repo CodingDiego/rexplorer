@@ -702,7 +702,7 @@ under `%LOCALAPPDATA%\rexplorer-smoke`, with an extension registered in HKCU for
 and Enter opens it; afterwards it is removed from Home, the Recent shortcut, the keys and the files are deleted),
 remove-bookmark (a scratch profile's bookmark row, removed through its popup, leaves the sidebar and settings.ini),
 share (Share is enabled with a file selected and its click brings the share sheet to the foreground; WM_CLOSE
-closes it), access-denied (`C:\System Volume Information` shows "Access denied: ..." within 3 s), fit (with the
+closes it), menu-share (the same sheet from Share in a file's menu), access-denied (`C:\System Volume Information` shows "Access denied: ..." within 3 s), fit (with the
 text size forced to 225 % through `REXPLORER_TEXT_SCALE`, read only for tests, Folder options, Connect and the
 palette lie inside the monitor's work area and each dialog's OK button comes into view by scrolling), crash-recovery
 (`REXPLORER_CRASH_AFTER_MS`, read only for this, raises an access violation; within 6 s a `--recover` process
@@ -727,9 +727,9 @@ keystrokes; the dnd drag is the only real input, sent only after 5 s without key
 go over rexplorer if the foreground leaves it. The clipboard is saved and restored around the command bar check.
 `-Hosted` (implied on the hidden desktop of `scripts\headless.ps1`, and used for the arm64 exe in the release job)
 SKIPs the checks that need a desktop someone could be using: perf and handoff (timings for a
-known machine), explorer-hotkey (a window in the user's Explorer shell), share (the foreground)
-and dnd (real input). CI runs everything but perf and handoff on its hosted x64 runner, real input included. `pin` and `home-open` change this user's Quick Access, Recent
-list and file classes, so they SKIP unless `-UserState` is given. The `accessibility` check walks the MSAA tree of
+known machine), explorer-hotkey (a window in the user's Explorer shell), share and menu-share (the foreground)
+and dnd (real input). CI runs everything but perf and handoff on its hosted x64 runner, real input included. `pin`, `home-open` and `send-to-lnk` change this user's Quick Access, Recent
+list, file classes and SendTo folder, so they SKIP unless `-UserState` is given. The `accessibility` check walks the MSAA tree of
 every visible child window on Home and in a folder with the preview pane on, and fails on any unnamed focusable or
 interactive object (scroll bars and the embedded Explorer view are excluded, each with its reason; a build with one
 name blanked on purpose fails it with 12 objects listed). `accessibility-uia` reads positions ("3 of 12"), the
