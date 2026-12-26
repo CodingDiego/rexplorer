@@ -61,7 +61,7 @@ pub(crate) enum Notice {
     Installing,
     Installed,
     /// Only the release page, from the window: a copy run from elsewhere, an elevated window, or an installed version that
-    /// cannot be read.
+    /// is not on record or cannot be read.
     Page,
     /// "Update now" failed; a click shows it in the window.
     Failed(Failure),
@@ -94,8 +94,8 @@ fn offer(version: &str, runs_installed: bool, elevated: bool, have: Option<&str>
         return Notice::Page;
     }
     match have.map(|h| update::is_newer(version, h)) {
-        // An installed version that cannot be read: the update would refuse it unseen and call that a failed verification.
-        Some(None) => Notice::Page,
+        // No installed version on record, or one that cannot be read: nothing says this release is newer than what is here.
+        None | Some(None) => Notice::Page,
         Some(Some(false)) => Notice::Installed,
         _ if elevated => Notice::Page,
         _ => Notice::Install,
@@ -109,20 +109,23 @@ fn offer_here(version: &str) -> Notice {
 }
 
 /// What is known of a release after a check: the last answer from GitHub counts, a check that got none changes nothing,
-/// and nothing replaces the release being installed.
-fn after_check(now: Option<(String, Notice)>, checked: &Checked, offer: Notice) -> Option<(String, Notice)> {
+/// and nothing replaces the release being installed. The daily answer (not `asked`) was asked before all that is known by
+/// now, so it replaces none of it: a failed verification stays failed until a check is asked for.
+fn after_check(now: Option<(String, Notice)>, checked: &Checked, offer: Notice, asked: bool) -> Option<(String, Notice)> {
     match checked {
-        _ if matches!(now, Some((_, Notice::Installing))) => now,
+        _ if matches!(now, Some((_, Notice::Installing))) || !asked && now.is_some() => now,
         Checked::Newer(v) => Some((v.clone(), offer)),
         Checked::Current | Checked::Ahead(_) => None,
         Checked::Offline | Checked::RateLimited(_) | Checked::Malformed => now,
     }
 }
 
-/// Whether an answer counts. The daily one was asked before all that is known by now, so it replaces none of it: a failed
-/// verification stays failed until a check is asked for.
-fn counts(asked: bool, now: &Option<(String, Notice)>) -> bool {
-    asked || now.is_none()
+/// What "Update now" starts with once its question is answered: nothing unless the answer was yes, no check is on its way
+/// (its answer was asked before this install and would replace what the install finds out) and `version` is still the
+/// release found; then what this copy may do, looked up `again`.
+fn after_question(go: bool, checking: bool, version: &str, now: &Option<(String, Notice)>, offer: Notice, again: impl FnOnce() -> Notice) -> Option<Notice> {
+    let same = now.as_ref().is_some_and(|(v, n)| v == version && can_start(*n));
+    (go && !checking && same).then(|| if offer == Notice::Install { again() } else { offer })
 }
 
 fn after_install(result: Result<(), Failure>) -> Notice {
@@ -246,7 +249,7 @@ fn local_time(secs: u64, flags: u32) -> Option<String> {
 /// Debug builds answer from the environment, so every state can be shown without GitHub and without an installer:
 /// REXPLORER_CANNED_CHECK is `<ms to wait> <offline | limited | limited=<unix time> | the body>`,
 /// REXPLORER_CANNED_INSTALL `<ms to wait> <ok | download | verify | install | missing>` (and this copy counts as the
-/// installed one).
+/// installed one; an install is offered only with an installed version on record under the registry base).
 #[cfg(debug_assertions)]
 mod canned {
     use super::{Failure, Fetched};
@@ -344,16 +347,16 @@ pub(crate) unsafe fn check(app: *mut App) {
     std::thread::spawn(move || {
         let checked = update::check_now(&settings::dir(), VERSION, fetch);
         let offer = if let Checked::Newer(v) = &checked { offer_here(v) } else { Notice::Page };
-        let _ = ANSWER.post(hwnd, WM_UPDATE_FOUND, Answer { checked, offer, asked: true });
+        // No window left to take the answer: nothing waits for it either.
+        if ANSWER.post(hwnd, WM_UPDATE_FOUND, Answer { checked, offer, asked: true }).is_err() {
+            CHECKING.store(false, Ordering::SeqCst);
+        }
     });
 }
 
 /// WM_UPDATE_FOUND.
 pub(crate) unsafe fn on_answer(app: *mut App, a: Answer) {
-    if !counts(a.asked, &found()) {
-        return;
-    }
-    set_found(after_check(found(), &a.checked, a.offer));
+    set_found(after_check(found(), &a.checked, a.offer, a.asked));
     ui::update_status(app);
     if a.asked {
         CHECKING.store(false, Ordering::SeqCst);
@@ -375,6 +378,10 @@ pub(crate) unsafe fn on_notice(app: *mut App) {
 /// "Update now", from the notice or the window: asks, then downloads, checks and installs the release found on a worker;
 /// WM_UPDATE_DONE brings the result. What this copy may do is looked up again: the check may be days old.
 unsafe fn update_now(app: *mut App) {
+    // The answer on its way decides what is offered: the window shows that it is awaited.
+    if CHECKING.load(Ordering::SeqCst) {
+        return show(app, Step::Checking);
+    }
     let Some((v, _)) = found().filter(|(_, n)| can_start(*n)) else { return };
     if ASKING.swap(true, Ordering::SeqCst) {
         return;
@@ -387,9 +394,8 @@ unsafe fn update_now(app: *mut App) {
     let go = offer != Notice::Install || MessageBoxW(Some((*app).hwnd), PCWSTR(q.as_ptr()), w!("rexplorer"), style) == IDYES;
     let _ = SetActiveWindow(back);
     ASKING.store(false, Ordering::SeqCst);
-    // The question's own message loop may have brought another answer, or this copy uninstalled: looked up once more.
-    if go && found().is_some_and(|(now, n)| now == v && can_start(n)) {
-        let offer = if offer == Notice::Install { offer_here(&v) } else { offer };
+    // The question's own message loop may have brought another answer or a check, or this copy uninstalled.
+    if let Some(offer) = after_question(go, CHECKING.load(Ordering::SeqCst), &v, &found(), offer, || offer_here(&v)) {
         let notice = begin((*app).hwnd, v.clone(), offer, install_release);
         set_notice(app, v, notice);
     }
@@ -857,21 +863,41 @@ mod tests {
 
     #[test]
     fn a_later_release_replaces_the_one_found_but_never_the_one_being_installed() {
-        let one = after_check(None, &newer("9.0.0"), Notice::Install);
+        let one = after_check(None, &newer("9.0.0"), Notice::Install, true);
         assert_eq!(one, Some(("9.0.0".into(), Notice::Install)));
-        assert_eq!(after_check(one.clone(), &newer("9.1.0"), Notice::Install), Some(("9.1.0".into(), Notice::Install)));
+        assert_eq!(after_check(one.clone(), &newer("9.1.0"), Notice::Install, true), Some(("9.1.0".into(), Notice::Install)));
         let busy = Some(("9.0.0".to_string(), Notice::Installing));
         for a in [newer("9.1.0"), Checked::Current, Checked::Offline] {
-            assert_eq!(after_check(busy.clone(), &a, Notice::Install), busy, "{a:?}");
+            assert_eq!(after_check(busy.clone(), &a, Notice::Install, true), busy, "{a:?}");
             assert_eq!(after_answer(a, busy.clone(), String::new()), Step::Release("9.0.0".into(), Notice::Installing), "one progress state");
         }
         for none in [Checked::Offline, Checked::RateLimited(None), Checked::Malformed] {
-            assert_eq!(after_check(one.clone(), &none, Notice::Page), one, "{none:?} says nothing about releases");
+            assert_eq!(after_check(one.clone(), &none, Notice::Page, true), one, "{none:?} says nothing about releases");
         }
-        assert_eq!(after_check(one, &Checked::Current, Notice::Page), None, "the release was withdrawn");
+        assert_eq!(after_check(one, &Checked::Current, Notice::Page, true), None, "the release was withdrawn");
+        // The daily answer counts only while nothing is known.
+        assert_eq!(after_check(None, &newer("9.0.0"), Notice::Install, false), Some(("9.0.0".into(), Notice::Install)));
         let failed = Some(("9.0.0".to_string(), Notice::Failed(Failure::Verify)));
-        assert!(!counts(false, &failed), "a daily answer that comes late offers nothing again");
-        assert!(counts(true, &failed) && counts(false, &None));
+        for late in [newer("9.0.0"), newer("9.1.0"), Checked::Current] {
+            assert_eq!(after_check(failed.clone(), &late, Notice::Install, false), failed, "a daily answer that comes late offers nothing again: {late:?}");
+        }
+        assert_eq!(after_check(failed, &newer("9.0.0"), Notice::Install, true), Some(("9.0.0".into(), Notice::Install)), "a check asked for does");
+    }
+
+    #[test]
+    fn the_question_answered_starts_only_what_still_holds() {
+        let found = Some(("9.0.0".to_string(), Notice::Install));
+        let ask = |go, checking, now: &Option<(String, Notice)>, again: Notice| after_question(go, checking, "9.0.0", now, Notice::Install, || again);
+        assert_eq!(ask(true, false, &found, Notice::Install), Some(Notice::Install));
+        assert_eq!(ask(true, false, &found, Notice::Page), Some(Notice::Page), "uninstalled, or elevated, while the question was open");
+        assert_eq!(ask(true, false, &found, Notice::Installed), Some(Notice::Installed), "another window installed it meanwhile");
+        assert_eq!(ask(false, false, &found, Notice::Install), None, "the answer was no");
+        assert_eq!(ask(true, true, &found, Notice::Install), None, "a check asked for meanwhile is on its way");
+        assert_eq!(ask(true, false, &Some(("9.1.0".into(), Notice::Install)), Notice::Install), None, "a newer release was found");
+        assert_eq!(ask(true, false, &Some(("9.0.0".into(), Notice::Failed(Failure::Verify))), Notice::Install), None, "its verification failed");
+        assert_eq!(ask(true, false, &None, Notice::Install), None, "the release was withdrawn");
+        // What was no install before the question is not looked up again: it only shows.
+        assert_eq!(after_question(true, false, "9.0.0", &found, Notice::Page, || panic!("looked up again")), Some(Notice::Page));
     }
 
     #[test]
@@ -881,6 +907,7 @@ mod tests {
             (false, false, Some("1.0.0"), Notice::Page),
             (false, true, None, Notice::Page),
             (true, true, None, Notice::Page),
+            (true, false, None, Notice::Page),
             (true, false, Some("9.9.9"), Notice::Installed),
             (true, true, Some("9.9.9"), Notice::Installed),
         ] {

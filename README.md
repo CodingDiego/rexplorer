@@ -643,7 +643,7 @@ crash the recovered window offers to open that folder; to report a crash, attach
 issue or a private security advisory on GitHub (see `SECURITY.md`, "Sending a crash report").
 
 Update check:
-rexplorer makes update requests only when you click Check for updates (or its Try again and Update now), or once a day at startup if you turned the daily check on; only to GitHub, and it sends nothing but its name and version.
+rexplorer makes update requests only when you ask (Check for updates, its Try again, and installing a version it found: the notice, the Settings button's Install entry, or Download and install), or once a day at startup if you turned the daily check on; only to GitHub, and it sends nothing but its name and version.
 
 - **Check for updates...** (Settings button) asks once, there and then, and opens the Updates window with the answer: up
   to date, a newer release, this copy is newer than the latest release, GitHub could not be reached, GitHub is limiting
@@ -651,7 +651,7 @@ rexplorer makes update requests only when you click Check for updates (or its Tr
   on. The window blocks nothing; Esc closes it.
 - The daily check (`check_updates=true` in the profile: Settings button > Check for updates automatically, Folder
   options > General, the question a new `--install` asks, or `--check-updates`; off by default) asks at most once a day,
-  at start, and opens no window. Turned off, it makes no further request, though a notice
+  at start (windows started in the same instant can each ask), and opens no window. Turned off, it makes no further request, though a notice
   already on screen stays until rexplorer restarts.
 
 Each check is one HTTPS GET to `api.github.com/repos/CodingDiego/rexplorer/releases/latest`. It sends only
