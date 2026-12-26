@@ -15,6 +15,7 @@ gaps": https://github.com/CodingDiego/rexplorer/releases
 - [When rexplorer will not start](#when-rexplorer-will-not-start)
 - [Keys](#keys)
 - [Settings](#settings)
+- [Updates](#updates)
 - [Themes and icon themes](#themes-and-icon-themes)
 - [Languages](#languages)
 - [SFTP servers](#sftp-servers)
@@ -27,8 +28,11 @@ gaps": https://github.com/CodingDiego/rexplorer/releases
   box understands names such as `%LOCALAPPDATA%` and `%APPDATA%`.
 - **Command bar**: the row of buttons in the rexplorer window that starts with **New**, **Cut**, **Copy** and
   **Paste**.
-- **More**: the button with three dots in the command bar. Its tooltip says "More". "More > Folder options..."
-  means: click More, then click Folder options... in the menu that opens.
+- **More**: the button with three dots in the command bar. Its tooltip says "More". "More > Disk usage" means: click
+  More, then click Disk usage in the menu that opens.
+- **Gear**: the Settings button, at the right end of the bar with the address and the search box. Its tooltip says
+  "Settings and updates". Alt+S opens its menu too. "Gear > Folder options..." means: click the gear, then click Folder
+  options... in the menu that opens.
 - **Install folder**: `%LOCALAPPDATA%\Programs\rexplorer`. Installing copies `rexplorer.exe` there.
 - **Settings folder**: `%APPDATA%\rexplorer`. Your settings live there. Paste it into Win+R to open it.
 - **Default file manager**: the program Windows starts when you open a folder or a drive, or press Win+E. Out of
@@ -77,9 +81,9 @@ got it. To run it, click **More info**, then **Run anyway**.
 
 ### 3. Install it as a program
 
-In rexplorer, choose **More > Install rexplorer...**. A question lists what will change. Choose **Yes**. Below it,
+In rexplorer, choose **Gear > Install rexplorer...**. A question lists what will change. Choose **Yes**. Below it,
 **Look for new versions** is unchecked: check it if rexplorer should ask GitHub once a day whether a newer version is
-out (you can change this later in Folder options).
+out (you can change this later with **Gear > Check for updates automatically**).
 
 Install copies the program to `%LOCALAPPDATA%\Programs\rexplorer\rexplorer.exe`. It adds rexplorer to the Start menu
 and to Settings > Apps, where you can uninstall it. It does **not** change which program opens folders. Windows
@@ -97,8 +101,7 @@ yes, or type `n` for no. Before the install it asks whether rexplorer should loo
 Enter means no.
 
 To update to a newer version, install the new `rexplorer.exe` the same way. Windows that are already open keep
-working until you close them. If you turned on the check for new versions, the status bar says when one is out: click
-the notice and answer **Yes** to download and install it, then restart rexplorer.
+working until you close them. rexplorer can also do it for you: see [Updates](#updates).
 
 ### Copy your Windows Explorer settings
 
@@ -149,7 +152,7 @@ says it is not installed and changes nothing.
 
 Choose one way:
 
-- In rexplorer: **More > Make rexplorer the default file manager...**. A question lists the registry keys it will
+- In rexplorer: **Gear > Make rexplorer the default file manager...**. A question lists the registry keys it will
   change. Choose **Yes**.
 - In Win+R:
 
@@ -189,7 +192,7 @@ changed is listed in `takeover.txt` in the same folder.
 
 To keep rexplorer as a program but have folders open in Windows Explorer again, choose one way:
 
-- In rexplorer: **More > Give folders back to Windows Explorer...**. This entry takes the place of "Make rexplorer
+- In rexplorer: **Gear > Give folders back to Windows Explorer...**. This entry takes the place of "Make rexplorer
   the default file manager..." while rexplorer is the default. Choose **Yes**.
 - In Win+R:
 
@@ -203,8 +206,8 @@ keep the old setting until then.
 
 To remove rexplorer completely, choose one way. Each gives folders back to Explorer first.
 
-- In rexplorer: **More > Uninstall...**. It asks first.
-- Settings > Apps > rexplorer > Uninstall.
+- In rexplorer: **Gear > Uninstall rexplorer...**. It asks first.
+- Windows' Settings > Apps > rexplorer > Uninstall.
 - `install.ps1` with the option `-Uninstall` (see [Run a script](#run-a-script)).
 - In Win+R. It asks first; add `--quiet` to skip the question:
 
@@ -401,14 +404,14 @@ and text), and `content:` always does. Outside the index, `content:` reads the f
 (UTF-8, UTF-16 or the system code page such as Windows-1252, up to 16 MB). Cloud placeholders that are not on this PC
 are never opened, so searching does not download them. Office and PDF files outside the index are not searched by
 content. To look in contents for plain words outside the index too, turn on **Always search file names and contents**
-in More > Folder options... > Search; it can take several minutes.
+in Gear > Folder options... > Search; it can take several minutes.
 
 A search is kept when you press Enter in the box, or open or select one of its results; one that only ran because you
 paused while typing is not. The last 20 are offered in the drop-down under the box as you type, and Down in the empty
 box opens the list, newest first. Enter on an entry (or a click) searches it at once; Tab puts it in the box and keeps
 the keyboard there; Esc closes the list, and a second Esc leaves the box. A row the program selects for you (going
 back to the tab, a refresh) does not keep the search. Nothing is kept while **Show recently used files** is off, and
-the Clear button in More > Folder options... clears the searches with the recent folders, in every open window.
+the Clear button in Gear > Folder options... clears the searches with the recent folders, in every open window.
 
 On one search result, or one recent or favorite file on the Home page, the right-click menu has **Open file location**
 right after Open. It opens the folder that holds the item, in this tab, with the item selected; Back returns to the
@@ -539,6 +542,7 @@ focus; otherwise the second list shows the next tab, or a new tab on the same fo
 | Keys | Action |
 |---|---|
 | Ctrl+B | Show or hide the sidebar (More > Folder tree shows or hides the folder tree beside it) |
+| Alt+S | The gear's menu: updates, Folder options, install, About. Esc closes it |
 | Alt+P | Show or hide the preview pane |
 | Alt+Shift+P | Show or hide the details pane |
 | Ctrl+Shift+1 to 8 | Extra large icons, large icons, medium icons, small icons, list, details, tiles, content |
@@ -579,7 +583,9 @@ The **View** menu ends with **Compact view** (rows 22 pixels high instead of 28,
 below it, **Item check boxes**, **File name extensions** and **Hidden items**; each has a tick while it is on, and a
 pick changes the setting and saves it, as the same options in Folder options do. The status bar has two buttons at
 its right end, **Details** and **Large icons**, the one for the view in force marked; they are not there on Home.
-**More** starts with Undo, Select all, Select none, Invert selection and Properties.
+**More** starts with Undo, Select all, Select none, Invert selection and Properties. It holds the commands for files,
+folders and the view; what is about rexplorer itself (updates, Folder options, the settings folder, installing, About)
+is in the **gear**'s menu.
 
 **Protected operating system files** are the items that are both hidden and system files (`pagefile.sys`, a drive's
 `$RECYCLE.BIN`). "Show hidden files, folders and drives" does not show them: they stay out of the list until you
@@ -659,7 +665,7 @@ Commands: `cmd.back`, `cmd.forward`, `cmd.up`, `cmd.refresh`, `cmd.address`, `cm
 `cmd.view_details`, `cmd.view_icons`, `cmd.view_thumbnails`, `cmd.view_extra_large`, `cmd.view_medium`,
 `cmd.view_small`, `cmd.view_list`, `cmd.view_tiles`, `cmd.view_content`, `cmd.new_folder`, `cmd.open_tab`,
 `cmd.fullscreen`, `cmd.invert_selection`, `cmd.next_pane`, `cmd.prev_pane`, `cmd.new_window`, `cmd.undo`,
-`cmd.redo`, `cmd.copy_path`, `cmd.fit_columns`, `cmd.paste_shortcut`, `cmd.run_as_admin`, `cmd.rename_several`, `cmd.copy_sha256` (no key by default), `cmd.tags` (Ctrl+Shift+T), `cmd.remove_tags` (no key by default). `cmd.view_icons` is
+`cmd.redo`, `cmd.copy_path`, `cmd.fit_columns`, `cmd.paste_shortcut`, `cmd.run_as_admin`, `cmd.settings` (Alt+S), `cmd.rename_several`, `cmd.copy_sha256` (no key by default), `cmd.tags` (Ctrl+Shift+T), `cmd.remove_tags` (no key by default). `cmd.view_icons` is
 Large icons. `cmd.paste_shortcut` has no default key.
 
 A chord is any combination of `Ctrl`, `Alt` and `Shift` plus one key. The key can be a letter, digit or backquote
@@ -669,11 +675,11 @@ command keeps its default keys. `Win` is not accepted.
 
 ## Settings
 
-Most settings are in **More > Folder options...**, on the pages General, View and Search. Changes made there apply
+Most settings are in **Gear > Folder options...**, on the pages General, View and Search. Changes made there apply
 at once.
 
 Everything is also in `settings.ini` in the settings folder (`%APPDATA%\rexplorer`), a plain text file you can edit
-with Notepad. **More > Settings folder** opens that folder in a new tab. Lines starting with `;` or `#` are comments.
+with Notepad. **Gear > Settings folder** opens that folder in a new tab. Lines starting with `;` or `#` are comments.
 A missing key takes its default. A value that cannot be read is ignored. Close every rexplorer window before you
 edit the file. Your changes apply the next time rexplorer starts.
 
@@ -696,7 +702,7 @@ and one `[profile <name>]` section per profile.
 | `view` | `details`, `small`, `medium`, `icons`, `thumbnails`, `extra-large`, `list`, `tiles` or `content` | `details` | View for a first run or `--profile`. Later runs use the saved session. |
 | `show_tree` | true or false | `false` | Folder tree, right of the sidebar (alone when the sidebar is hidden). |
 | `show_preview` | true or false | `false` | Preview pane. |
-| `expand_to_folder` | true or false | not set | Whether the folder tree opens the way to the current folder. Not set: it follows Explorer's own "Expand to open folder" option. More > Folder options... > View > Navigation pane > Expand to open folder sets it. Off, the tree selects a folder only when it already shows it (otherwise nothing). On, the way is opened only to a folder on a fixed or RAM disk with no junction, symbolic link or mount point on the way, or to the desktop, This PC, Home, Quick access or the user's files. Network, removable and other virtual folders are never expanded automatically. |
+| `expand_to_folder` | true or false | not set | Whether the folder tree opens the way to the current folder. Not set: it follows Explorer's own "Expand to open folder" option. Gear > Folder options... > View > Navigation pane > Expand to open folder sets it. Off, the tree selects a folder only when it already shows it (otherwise nothing). On, the way is opened only to a folder on a fixed or RAM disk with no junction, symbolic link or mount point on the way, or to the desktop, This PC, Home, Quick access or the user's files. Network, removable and other virtual folders are never expanded automatically. |
 | `tree_width` | number | `220` | Width of the sidebar and of the tree (each) in pixels at 96 DPI. Limited to 120 to 600. |
 | `preview_width` | number | `360` | Preview pane width, same units and limits. |
 | `show_hidden` | true or false | `false` | Show hidden files, folders and drives. |
@@ -722,7 +728,7 @@ and one `[profile <name>]` section per profile.
 | `search_archives` | true or false | `false` | Those searches also look inside ZIP, CAB and similar files. |
 | `search_contents` | true or false | `false` | Outside the Windows Search index, plain words also match file contents (text files, read from disk: slow). `content:` does this whatever the setting. |
 | `verify_copies` | true or false | `false` | Folder options > View, "Verify copies after Paste". A Paste (Ctrl+V, Paste on the command bar or the background's menu) that copies files into a folder of your disks is done by rexplorer itself, with Windows' own progress and conflict dialogs, and then every copy is read back and compared with its source by SHA-256. The status bar shows how far it is and Esc stops it. At the end a message says "N files verified", or names each copy that differs, could not be read, or was not made (skipped in the conflict dialog): those are never counted as verified. A copy to the other pane in dual pane (Shift+F5) is verified the same way. A Paste of cut files (a move) is not verified, because the source is gone once it has moved; nor are drag and drop and the Paste in the right-click menu of a folder. |
-| `check_updates` | true or false | `false` | Opt-in (also asked, unchecked, by a new `--install`). At most once a day, one HTTPS request to GitHub asks for the latest release. A newer one shows a notice; in the installed copy a click on it asks, then downloads that release's exe, checks it against the release's own `SHA256SUMS.txt` and installs it (restart rexplorer to use it). That check catches a damaged download, not a bad release: the file is not code-signed. Nothing is downloaded before you answer Yes. |
+| `check_updates` | true or false | `false` | Opt-in: **Gear > Check for updates automatically**, Folder options > General, or the question of a new `--install` (unchecked). At startup, at most once a day, one HTTPS request to GitHub asks for the latest release. A newer one shows a notice. See [Updates](#updates). |
 | `bookmark.<label>` | path | none | A bookmark: shown under Favorites, in the palette and in More > Quick access. |
 
 `[keys]` is described in [Change a key](#change-a-key).
@@ -731,6 +737,32 @@ The app writes other files in the settings folder: `session.txt` (open tabs and 
 history), `home_hidden.txt` (the Home rows Delete hid), `window.txt` (window position), `folders.txt` (each folder's view, sort and columns), `update-check.txt`
 (the last update check), and `last-folder.txt` and `crash-count.txt` (crash recovery). To reset that state, close
 rexplorer and delete the file.
+
+## Updates
+
+rexplorer never looks for updates unless you ask it to.
+rexplorer makes update requests only when you turn on the daily check or click Check for updates, only to GitHub, and sends nothing but its name and version.
+
+**Look now: Gear > Check for updates...** A small window says what GitHub answered. You can go on working while it is
+open; Esc closes it.
+
+| It says | Meaning |
+|---|---|
+| rexplorer 1.4.1 is up to date. | Nothing to do. |
+| rexplorer X is available. | **Download and install** asks once more, then installs it. **Later** closes the window. A copy you did not install, or a window running as administrator, offers **Open release page** instead |
+| This copy is newer than the latest release. | You run a build that is not released yet |
+| Could not reach GitHub. | No connection, or a proxy or firewall in the way. **Try again** asks again |
+| GitHub is limiting requests from this network. | Many requests came from your network. The window says after what time to try again |
+| GitHub's answer was not understood. | Something else answered (a hotel's sign-in page, say), or GitHub changed |
+
+**Look every day: Gear > Check for updates automatically.** It is off by default. When enabled, rexplorer checks GitHub at
+startup at most once a day and asks before downloading. It opens no window: a newer version shows as a notice at the
+right end of the status bar and in the gear's menu. Click the notice, answer **Yes**, and restart rexplorer when it says
+the new version is installed.
+
+Before it installs anything, rexplorer checks that the download is complete and that it was built by rexplorer's own
+release workflow. If that cannot be confirmed, nothing is installed and the window says **Installer verification
+failed**. Do not install that file by hand. Try again another day; if it stays so, report it as `SECURITY.md` explains.
 
 ## Themes and icon themes
 
@@ -921,7 +953,7 @@ replaced or re-created since, it is left alone on purpose.
 
 **Search is slow or misses files.** Searches of non-indexed folders walk the disk. Turn off
 **Include system folders**, **Include compressed files (ZIP, CAB...)** or **Always search file names and contents** in
-More > Folder options... > Search. A
+Gear > Folder options... > Search. A
 search of a whole drive started from rexplorer with `--elevated` uses the drive's index instead.
 
 **rexplorer starts unelevated even though I ran it as administrator.** On purpose: Explorer never shows an
@@ -942,7 +974,7 @@ opens Home. The second crash within 60 seconds opens
 the folder in Windows Explorer instead. After a crash, rexplorer offers to open the crash reports folder. Two things
 are kept on your disk, and nothing is uploaded:
 
-- `%APPDATA%\rexplorer\rexplorer.log` records hangs of the window, panics and failed drags. It starts again once it
+- `%APPDATA%\rexplorer\rexplorer.log` records hangs of the window, panics, failed drags and how each update ended. It starts again once it
   passes 64 KB.
 - `%LOCALAPPDATA%\rexplorer\crashes` holds a crash dump (`.dmp`) for each crash and a short `.txt` report beside
   it. For a panic the report holds the message and stack, written at once. For any other crash it holds the
@@ -952,4 +984,4 @@ are kept on your disk, and nothing is uploaded:
 
 To report a crash, attach what you are comfortable sharing from these files to a GitHub issue, or send a private
 report as `SECURITY.md` explains. Read the `.txt` first. The `.dmp` can hold names of files you had open. Say what
-you did before the crash and which version you ran. **More > About rexplorer** shows the version.
+you did before the crash and which version you ran. **Gear > About rexplorer** shows the version.

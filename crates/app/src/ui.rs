@@ -1,7 +1,7 @@
 //! Window chrome: child controls, theme and fonts, layout, the address Edit, popup menus, palette and status.
 //!
 //! Top to bottom: the tab strip; a 44 px header bar (Back / Forward segment, Up, Refresh, the path bar, the
-//! search field, Terminal, Connect); the 44 px command bar (commands.rs); the sidebar (or tree) beside the list
+//! search field, Terminal, Connect, Settings); the 44 px command bar (commands.rs); the sidebar (or tree) beside the list
 //! (or Home page) and preview cards; the status bar. The frame, header, sidebar and status bar share `theme.background`; cards and fields are
 //! `theme.surface`.
 
@@ -119,7 +119,9 @@ pub(crate) unsafe fn create_children(app: *mut App) -> Result<()> {
     let _ = rexplorer_core::access::set_name((*app).addr, tr("tb.address_name"));
     attach_edits(app);
     let terminal = tip("tb.terminal", "Ctrl+`");
-    (*app).tools = toolbar::create(hwnd, ID_TOOLS, &[(0xE756, CMD_TERMINAL, &terminal), (0xE968, CMD_CONNECT, tr("tb.connect"))])?;
+    let settings = tip("tb.settings", "Alt+S");
+    (*app).tools = toolbar::create(hwnd, ID_TOOLS, &[(0xE756, CMD_TERMINAL, &terminal), (0xE968, CMD_CONNECT, tr("tb.connect")), (0xE713, CMD_GEAR, &settings)])?;
+    toolbar::set_menu((*app).tools, CMD_GEAR);
     let _ = SetWindowTextW((*app).tools, &HSTRING::from(tr("tb.tools_name")));
     (*app).cmdbar = commands::create(hwnd)?;
     let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(hwnd);
@@ -317,6 +319,7 @@ pub(crate) unsafe fn refresh_theme(app: *mut App) {
     apply_font(app);
     layout(app);
     let _ = RedrawWindow(Some((*app).hwnd), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
+    crate::updates::restyle(app);
 }
 
 /// (Re)creates the UI font for the window's current DPI.
@@ -356,6 +359,7 @@ pub(crate) unsafe fn rescale(app: *mut App) {
     panes::refresh_sidebar(app);
     layout(app);
     let _ = RedrawWindow(Some((*app).hwnd), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    crate::updates::restyle(app);
 }
 
 pub(crate) unsafe fn layout(app: *mut App) {
@@ -876,13 +880,6 @@ pub(crate) unsafe fn on_crumb_items(app: *mut App, done: CrumbItems) {
 }
 
 pub(crate) unsafe fn more_menu(app: *mut App) {
-    // --register registers the installed copy, whichever copy runs this menu.
-    let exe = rexplorer_core::install::default_dir().join("rexplorer.exe");
-    let reg = if register::is_registered(&rexplorer_core::install::classes(&rexplorer_core::install::reg_base()), &exe) {
-        (CMD_UNREGISTER as usize, tr("menu.more.unregister").to_string())
-    } else {
-        (CMD_REGISTER as usize, tr("menu.more.register").to_string())
-    };
     let mut entries = vec![
         (CMD_SELECT_ALL as usize, hinted("menu.more.select_all", "Ctrl+A")),
         (CMD_SELECT_NONE as usize, tr("menu.more.select_none").to_string()),
@@ -896,13 +893,6 @@ pub(crate) unsafe fn more_menu(app: *mut App) {
         (0, String::new()),
         (CMD_PIN as usize, hinted("menu.more.pin_home", "Ctrl+D")),
         (CMD_EXPLORER as usize, hinted("menu.more.open_explorer", "Ctrl+Shift+E")),
-        reg,
-        (CMD_INSTALL as usize, tr("menu.more.install").to_string()),
-        (CMD_UNINSTALL as usize, tr("menu.more.uninstall").to_string()),
-        (CMD_FOLDER_OPTIONS as usize, tr("menu.more.folder_options").to_string()),
-        (CMD_SETTINGS as usize, tr("menu.more.settings_folder").to_string()),
-        (0, String::new()),
-        (CMD_ABOUT as usize, tr("menu.more.about").to_string()),
     ];
     // Left out where they cannot run, as a menu entry cannot be greyed here.
     let (find, keep) = (crate::dups::can_start(app), crate::dups::showing(app));
@@ -944,14 +934,6 @@ pub(crate) unsafe fn more_menu(app: *mut App) {
     if (*app).undo.can_undo() {
         entries.insert(0, (CMD_UNDO as usize, hinted("menu.more.undo", "Ctrl+Z")));
     }
-    // The keyboard's way to the update notice: Update now, or the release page.
-    if let Some(v) = UPDATE.get() {
-        match crate::notice() {
-            crate::Notice::Install => entries.push((CMD_UPDATE as usize, trf("menu.more.update_install", &[("version", v)]))),
-            crate::Notice::Page | crate::Notice::Failed(_) => entries.push((CMD_UPDATE as usize, trf("menu.more.update", &[("version", v)]))),
-            crate::Notice::Installing | crate::Notice::Installed => {}
-        }
-    }
     // Quick access: profile bookmarks, then cloud-sync roots.
     let quick: Vec<(String, String)> = (*app).profile.bookmarks.iter().chain(CLOUD.get().into_iter().flatten()).cloned().collect();
     if !quick.is_empty() {
@@ -969,7 +951,49 @@ pub(crate) unsafe fn more_menu(app: *mut App) {
     }
 }
 
-/// --register / --unregister and the More menu: make rexplorer the default file manager (journaled in the install
+/// The settings button's menu: what concerns the app itself, not the folder shown (that is More's).
+pub(crate) unsafe fn settings_menu(app: *mut App) {
+    use rexplorer_core::install;
+    crate::reload_check_updates(app);
+    let dir = install::default_dir();
+    // --register registers the installed copy, whichever copy runs this menu.
+    let registered = register::is_registered(&install::classes(&install::reg_base()), &dir.join("rexplorer.exe"));
+    let entry = |id: u16, key| (id as usize, tr(key).to_string());
+    let mut entries = vec![
+        entry(CMD_CHECK_UPDATES, "menu.gear.check_updates"),
+        entry(CMD_AUTO_UPDATES, "menu.gear.auto_updates"),
+        (0, String::new()),
+        entry(CMD_FOLDER_OPTIONS, "menu.more.folder_options"),
+        entry(CMD_SETTINGS, "menu.more.settings_folder"),
+        (0, String::new()),
+        if registered { entry(CMD_UNREGISTER, "menu.more.unregister") } else { entry(CMD_REGISTER, "menu.more.register") },
+        // A copy run from elsewhere keeps Install, which updates the installed one.
+        if install::runs_installed(&dir) { entry(CMD_UNINSTALL, "menu.more.uninstall") } else { entry(CMD_INSTALL, "menu.more.install") },
+        (0, String::new()),
+        entry(CMD_ABOUT, "menu.more.about"),
+    ];
+    // The keyboard's way to the update notice, while a click on it does something.
+    if let Some((v, notice)) = crate::updates::found() {
+        use crate::updates::Notice;
+        let key = match notice {
+            Notice::Install => Some("menu.more.update_install"),
+            Notice::Page => Some("menu.more.update"),
+            Notice::Failed(_) => Some("menu.more.update_failed"),
+            Notice::Installing | Notice::Installed => None,
+        };
+        if let Some(key) = key {
+            entries.insert(1, (CMD_UPDATE as usize, trf(key, &[("version", &v)])));
+        }
+    }
+    let on = if (*app).profile.check_updates { &[CMD_AUTO_UPDATES as usize][..] } else { &[] };
+    let r = toolbar::button_rect((*app).tools, CMD_GEAR).unwrap_or_default();
+    let picked = popup(app, &entries, on, crate::rtl::menu_x(&r), r.bottom);
+    if picked != 0 {
+        on_command(app, picked as u16);
+    }
+}
+
+/// --register / --unregister and the settings menu: make rexplorer the default file manager (journaled in the install
 /// folder's takeover.txt) or give folders back to Windows Explorer. Confirms unless `quiet`, reports, and like
 /// install_flow offers (or with `quiet` runs) the rollback of a failed take-over.
 /// Without `confirm` (the setup window has asked) there is no question and only a failure is reported.
@@ -1039,7 +1063,7 @@ pub(crate) enum InstallOutcome {
     Failed,
 }
 
-/// --install / --uninstall and the More menu: optionally confirm (listing what changes), run, report. A failed
+/// --install / --uninstall and the settings menu: optionally confirm (listing what changes), run, report. A failed
 /// install offers to roll back what it changed. Without `confirm` (the setup window has asked) there is no question and
 /// only a failure is reported. `quiet` (a package manager's `--quiet`): no dialog at all, a failed
 /// install rolls back, the outcome is the only report.
@@ -1248,6 +1272,11 @@ pub(crate) unsafe fn about(app: *mut App) {
     // While a Windows contrast theme is on, its colors are in use, not the named theme's.
     let theme = if (*app).theme.contrast.is_some() { tr("dlg.about.contrast") } else { (*app).theme.name.as_str() };
     let text = trf("dlg.about", &[("version", &env!("CARGO_PKG_VERSION")), ("profile", &(*app).profile.name), ("theme", &theme), ("dir", &settings::dir().display())]);
+    inform(app, &text);
+}
+
+/// A message over the window that only needs to be read.
+pub(crate) unsafe fn inform(app: *mut App, text: &str) {
     let h = HSTRING::from(text);
     MessageBoxW(Some((*app).hwnd), PCWSTR(h.as_ptr()), w!("rexplorer"), crate::rtl::message_box() | MB_OK | MB_ICONINFORMATION);
 }
@@ -1397,14 +1426,16 @@ pub(crate) unsafe fn sync_view_buttons(app: *mut App) {
 pub(crate) unsafe fn update_status(app: *mut App) {
     commands::update(app);
     sync_view_buttons(app);
-    let right = match UPDATE.get() {
-        Some(v) => {
-            let notice = match crate::notice() {
-                crate::Notice::Install => trf("status.update.install", &[("version", v)]),
-                crate::Notice::Installing => trf("status.update.running", &[("version", v)]),
-                crate::Notice::Installed => trf("status.update.done", &[("version", v)]),
-                crate::Notice::Page => trf("status.update", &[("version", v)]),
-                crate::Notice::Failed(key) => trf("status.update.failed", &[("version", v), ("reason", &tr(key))]),
+    let right = match crate::updates::found() {
+        Some((v, now)) => {
+            use crate::updates::Notice;
+            let version = ("version", &v as &dyn std::fmt::Display);
+            let notice = match now {
+                Notice::Install => trf("status.update.install", &[version]),
+                Notice::Installing => trf("status.update.running", &[version]),
+                Notice::Installed => trf("status.update.done", &[version]),
+                Notice::Page => trf("status.update", &[version]),
+                Notice::Failed(why) => trf("status.update.failed", &[version, ("reason", &crate::updates::reason(why))]),
             };
             format!("{notice}  \u{b7}  {}", (*app).profile.name)
         }

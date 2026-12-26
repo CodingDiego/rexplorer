@@ -71,7 +71,7 @@ command palette keep a plain GDI window region.
 ### Window
 
 Top to bottom: a tab strip of pill-shaped tabs (an All tabs button lists those that do not fit); a 44 px header bar (a Back / Forward segment, Up, Refresh, the
-path bar, a 220 px search field, Terminal, Connect); a 44 px command bar (below); the places sidebar beside the
+path bar, a 220 px search field, Terminal, Connect, Settings); a 44 px command bar (below); the places sidebar beside the
 list card (or the Home page) and the preview card; a status bar (centered item and selection counts, search progress; the profile on the
 right). The 8 px gaps between the left pane and the cards are splitters (drag to resize, 120 to 600 px). The window
 follows the theme (title bar color, Mica when the theme asks for it, themed list, header, Edits and fonts that follow
@@ -167,12 +167,16 @@ Ctrl+A selects the rows, Delete deletes, F5 refreshes, F2 renames in place. The 
 the command bar follow its selection. While Home loads,
 the list's placeholder rows show as for any folder.
 
-More menu: Folder tree, Pin to Home, Open in Explorer, **Make rexplorer the default file manager...** (or, once it
-is, **Give folders back to Windows Explorer...**), **Install rexplorer...** and **Uninstall...** (each asks first,
-listing what changes; see below), the settings folder, About, and **Quick access**: the profile's bookmarks and the
-cloud-sync roots.
+More menu: the commands for files, folders and the view (Undo, the selection, Folder tree, Pin to Home, Open in
+Explorer and so on), and **Quick access**: the profile's bookmarks and the cloud-sync roots.
 
-**Folder options...** (More menu) is a themed tabbed dialog with OK, Cancel and Apply. General: the start folder (Home,
+Settings button (the gear at the right end of the header bar, Alt+S): its menu holds what is about rexplorer itself.
+**Check for updates...** and **Check for updates automatically** (see "Update check" below), **Folder options...**, the
+settings folder, **Make rexplorer the default file manager...** (or, once it is, **Give folders back to Windows
+Explorer...**), **Install rexplorer...** (in the installed copy, **Uninstall rexplorer...**; each asks first, listing what
+changes; see below) and About.
+
+**Folder options...** (Settings button) is a themed tabbed dialog with OK, Cancel and Apply. General: the start folder (Home,
 This PC or the profile's own), single or double click to open with the underline choice (`underline_titles`), Home's
 Privacy switches (`show_recent`, `show_frequent`, `show_cloud_files`: "Show files from Office.com", the cloud files of
 the Microsoft account) and a Clear button for the Ctrl+P recent folders list (rexplorer's own `recent.txt`; Windows'
@@ -253,6 +257,7 @@ Every change is written to the active profile in settings.ini and applies at onc
 | Ctrl+` | Terminal (Windows Terminal, else cmd) in the current filesystem folder |
 | Ctrl+B | Show / hide the sidebar (the folder tree stays as it is; More > Folder tree toggles it) |
 | Alt or F10 alone | Focus the command bar (Windows 11 Explorer has no menu bar either); again returns to the view |
+| Alt+S | Settings button: opens its menu (updates, Folder options, install, About); Esc closes it |
 | Alt+P | Show / hide the preview pane (text in a monospace Edit, preview handlers in place, else a thumbnail) |
 | Ctrl+Shift+1 to 8, View menu | As in Explorer: extra large, large, medium and small icons, list, details, tiles, content. Thumbnails is in the View menu (`cmd.view_thumbnails` has no default key) |
 | Ctrl+wheel | Step through the nine views, one per notch |
@@ -272,7 +277,7 @@ Every change is written to the active profile in settings.ini and applies at onc
 | F3 / Ctrl+E | Search box |
 | F6, Shift+F6 | Next, previous pane (view, breadcrumb, address, search, sidebar, tree, tab strip, navigation toolbar, tools bar, command bar). The preview and details pane is not a stop: it holds nothing to operate. From inside a text preview or a preview handler, Tab and F6 move on and every other key stays in the preview |
 | Breadcrumb focused | Left, Right, Home, End move along the path; Enter goes there; Down, Alt+Down or Space opens that folder's list; Left on the first shown crumb, when some are hidden behind "...", opens the same menu a click on "..." does; Esc returns to the view |
-| A toolbar focused | Left, Right, Home, End move between buttons (no wrap; disabled buttons are skipped); Enter or Space presses; Down or Alt+Down opens the menu of New, Sort, View or More; Esc returns to the view |
+| A toolbar focused | Left, Right, Home, End move between buttons (no wrap; disabled buttons are skipped); Enter or Space presses; Down or Alt+Down opens the menu of New, Sort, View, More or Settings; Esc returns to the view |
 | F11 | Full screen |
 | Right-click a column header | Choose columns |
 | Right-click Back / Forward, hold it about 0.5 s, or Down on a focused one | History menu |
@@ -294,7 +299,7 @@ or Alt would also fire while you type in the address bar. Commands: `cmd.back`, 
 `cmd.view_medium`, `cmd.view_small`, `cmd.new_folder`, `cmd.open_tab`, `cmd.fullscreen`, `cmd.invert_selection`,
 `cmd.next_pane`, `cmd.prev_pane`, `cmd.new_window`, `cmd.undo`, `cmd.redo`, `cmd.view_list`, `cmd.view_tiles`,
 `cmd.view_content`, `cmd.toggle_details`, `cmd.copy_path`, `cmd.fit_columns`, `cmd.paste_shortcut`,
-`cmd.run_as_admin`. A line for `cmd.next_pane` or
+`cmd.run_as_admin`, `cmd.settings`. A line for `cmd.next_pane` or
 `cmd.prev_pane` also replaces Tab. A chord is `Ctrl`, `Alt`,
 `Shift` in any combination plus a key: a letter, digit or backquote (these need Ctrl or Alt, so typing keeps
 working), `F1`..`F24`, `Left`, `Right`, `Up`, `Down`, `Enter`, `Esc`, `Tab`, `Space`, `Backspace`, `Delete`,
@@ -474,7 +479,7 @@ target\release\rexplorer.exe --install
 %LOCALAPPDATA%\Programs\rexplorer\rexplorer.exe --register
 ```
 
-`rexplorer --install` (or More > **Install rexplorer...**) is the standalone install. It copies the running exe to
+`rexplorer --install` (or the Settings button > **Install rexplorer...**) is the standalone install. It copies the running exe to
 `%LOCALAPPDATA%\Programs\rexplorer\rexplorer.exe`, adds a Start menu shortcut and an entry in Settings > Apps
 (`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\rexplorer`: DisplayName, DisplayVersion, Publisher,
 InstallLocation, DisplayIcon, UninstallString `"<dir>\rexplorer.exe" --uninstall --quiet`, NoModify and NoRepair).
@@ -487,15 +492,15 @@ starts with (an update over an installed copy does not show it and leaves the se
 partway, a dialog offers **Roll back**, which restores every value (of any registry type), key and file it had
 changed to what was there before, or **Keep changes**, which you can still undo with `--uninstall`.
 
-Uninstall: Settings > Apps > rexplorer, More > **Uninstall...**, `%LOCALAPPDATA%\Programs\rexplorer\rexplorer.exe
---uninstall`, or `powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Uninstall`. It always gives folders
+Uninstall: Windows' Settings > Apps > rexplorer, the Settings button > **Uninstall rexplorer...**,
+`%LOCALAPPDATA%\Programs\rexplorer\rexplorer.exe --uninstall`, or `powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Uninstall`. It always gives folders
 back to Explorer first (as `--unregister` does), then reverts what install.txt lists: the Apps entry, the keys install
 created once they are empty, the shortcut, the copy (if it is running it moves to `%TEMP%`, deleted at the next
 start), a leftover `rexplorer.old`, and the folders install created, if they are empty.
 
 ### Make it the default file manager
 
-`rexplorer --register` (or More > **Make rexplorer the default file manager...**, or `master-install.ps1`) points
+`rexplorer --register` (or the Settings button > **Make rexplorer the default file manager...**, or `master-install.ps1`) points
 Windows' entry points for folder windows at the installed copy, whichever copy runs the command (without an install
 it refuses and changes nothing). It replaces Explorer's folder windows and the desktop's right-click menu: the desktop itself, the
 taskbar and the Start menu stay Explorer.
@@ -517,7 +522,7 @@ Each command key also gets an empty `DelegateExecute` value, which stops Windows
 
 ### Go back to Explorer
 
-- **rexplorer starts:** More > **Give folders back to Windows Explorer...**, or `rexplorer --unregister`. It reverts
+- **rexplorer starts:** the Settings button > **Give folders back to Windows Explorer...**, or `rexplorer --unregister`. It reverts
   what takeover.txt lists: the values that still name rexplorer (a value another program has written since is left
   alone), the keys it created once they are empty, and the desktop helper's Startup shortcut (closing the helper).
   rexplorer stays installed as a program. Without a takeover.txt (an older build's `--register`) it removes the same
@@ -637,40 +642,52 @@ start. The newest 10 dumps are kept, each with its `.txt`; older ones go at star
 crash the recovered window offers to open that folder; to report a crash, attach the `.txt` and the `.dmp` to an
 issue or a private security advisory on GitHub (see `SECURITY.md`, "Sending a crash report").
 
-Update check (`check_updates=true` in the profile: Folder options > General, the question a new `--install` asks, or
-`--check-updates`; off by default; turned off, it makes no further request, though a notice already on screen stays
-until rexplorer restarts): at most one HTTPS GET
-a day, at start or when the box is turned on, to `api.github.com/repos/CodingDiego/rexplorer/releases/latest`. It
-sends only `User-Agent: rexplorer/<version>` (no cookies, credentials or ids), follows no redirect, reads at most
-1 MiB and takes only the release's version (digits and dots) from the answer. WinHTTP uses the system's automatic
-proxy settings, so on a network with proxy auto-discovery Windows may look one up. The answer is cached in
-`update-check.txt` (its time is the last check, its text the version found; delete it to check at the next start).
-Every failure is silent and waits a day too, and a window left open for days checks again only at its next start.
+Update check:
+rexplorer makes update requests only when you ask (Check for updates, its Try again, and installing a version it found: the notice, the Settings button's Install entry, or Download and install), or once a day at startup if you turned the daily check on; only to GitHub, and it sends nothing but its name and version.
 
-A newer version shows on the right of the status bar and as an entry in More. In the installed copy
-(`%LOCALAPPDATA%\Programs\rexplorer`) it reads "rexplorer X is out: click to install it"; nothing is downloaded until
-that click. The click first asks, No by default: the download is checked against the release's own `SHA256SUMS.txt`,
-which catches a damaged download and not a bad release, and the file is not code-signed. No leaves the notice as it
-was. If the installed copy is already X or newer (updated another way since the check), the click says it is
-installed instead of downloading. An elevated window (`--elevated`) keeps the release page notice. Yes makes two
-HTTPS GETs, same User-Agent, no cookies or credentials, to
+- **Check for updates...** (Settings button) asks once, there and then, and opens the Updates window with the answer: up
+  to date, a newer release, this copy is newer than the latest release, GitHub could not be reached, GitHub is limiting
+  requests from this network (and until when), or an answer that was not understood. It does not turn the daily check
+  on. The window blocks nothing; Esc closes it.
+- The daily check (`check_updates=true` in the profile: Settings button > Check for updates automatically, Folder
+  options > General, the question a new `--install` asks, or `--check-updates`; off by default) asks at most once a day,
+  at start (windows started in the same instant can each ask), and opens no window. Turned off, it makes no further request, though a notice
+  already on screen stays until rexplorer restarts.
+
+Each check is one HTTPS GET to `api.github.com/repos/CodingDiego/rexplorer/releases/latest`. It sends only
+`User-Agent: rexplorer/<version>` (no cookies, credentials or ids), follows no redirect, reads at most 1 MiB and takes
+only the release's version (digits and dots) from the answer. WinHTTP uses the system's automatic proxy settings, so
+on a network with proxy auto-discovery Windows may look one up. The answer is cached in `update-check.txt` (its time
+is the last check, its text the version found; delete it to check at the next start). A failed daily check is silent
+and waits a day too, and a window left open for days checks again only at its next start.
+
+A newer version shows on the right of the status bar and as an entry in the Settings button's menu; the Updates window
+offers the same with **Download and install**, or **Open release page** where this copy cannot install it. In the
+installed copy (`%LOCALAPPDATA%\Programs\rexplorer`) it reads "rexplorer X is out: click to install it"; nothing is
+downloaded until that click. The click first asks, No by default: the file is not code-signed. No leaves the notice as
+it was. If the installed copy is already X or newer (updated another way since the check), the click says it is
+installed instead of downloading. Yes makes three HTTPS GETs, same User-Agent, no cookies or credentials, to
 `github.com/CodingDiego/rexplorer/releases/download/vX/` (the path built from the version's numbers): `SHA256SUMS.txt`
-(at most 64 KiB) and this build's `rexplorer-X-x64.exe` or `rexplorer-X-arm64.exe` (at most 64 MiB). GitHub
-redirects both to its download host; the redirect is followed over HTTPS only, and a longer file is a failure, not a
-cut. The exe must be listed exactly once in `SHA256SUMS.txt` (strictly read: a malformed line or a file listed twice
-refuses the whole list), its SHA-256 (Windows' BCrypt) must match in full, and it must be an exe for this PC's
-architecture. Each GET ends as a failure after 10 minutes, however slowly the bytes come. Then the exe is written to a
-new folder `rexplorer-update-<pid>-<n>` inside the install folder (only this user can write there, unlike a shared
-temp folder), held open against changes and hashed again, and run from that folder, its working directory too, as
-`rexplorer.exe --install --quiet`, which replaces the installed copy as `--install` does (on a failure it tries to
-roll back; the `check_updates` setting stays). The folder is deleted afterwards (one left by a rexplorer closed
-mid-update goes at the next start) and the notice says "rexplorer X is installed: restart rexplorer to use it";
-nothing restarts by itself. On a failure it names the reason and a click opens the release page. A failed download
-or check runs nothing; after "the installer reported an error or did not finish" (no end within 5 minutes; it may
-still finish) what it changed is not known, and the release page has the files to install by hand. A release without the bare exe (1.1.0 and earlier) opens the release
-page, as does the notice of a copy run from anywhere else. The files are not code-signed: the check ties the exe to
-the release's own `SHA256SUMS.txt`, both from GitHub over HTTPS, so whoever can publish a release can publish what it
-installs (the build provenance attestation is not checked by the app).
+(at most 64 KiB), this build's `rexplorer-X-x64.exe` or `rexplorer-X-arm64.exe` (at most 64 MiB) and
+`rexplorer-X.sigstore.json`, the build's attestation. GitHub redirects them to its download host; one redirect is
+followed, over HTTPS and to GitHub's own hosts only, and a longer file is a failure, not a cut. The exe must be listed
+exactly once in `SHA256SUMS.txt` (strictly read: a malformed line or a file listed twice refuses the whole list), its
+SHA-256 (Windows' BCrypt) must match in full, and it must be an exe for this PC's architecture. The attestation must
+prove that this repository's release workflow built exactly that exe at that version's tag (`SECURITY.md` says what
+that proves and what it does not). Each GET ends as a failure after 10 minutes, however slowly the bytes come. Then
+the exe is written to a new folder `rexplorer-update-<pid>-<n>` inside the install folder (only this user can write
+there, unlike a shared temp folder), held open against changes and hashed again, and run from that folder, its working
+directory too, as `rexplorer.exe --install --quiet`, which replaces the installed copy as `--install` does (on a
+failure it tries to roll back; the `check_updates` setting stays). The folder is deleted afterwards (one left by a
+rexplorer closed mid-update goes at the next start) and the notice says "rexplorer X is installed: restart rexplorer
+to use it"; nothing restarts by itself. On a failure the notice names the reason and a click opens the Updates window,
+which says what happened. A failed download or verification runs nothing. After a failed verification the window has
+only Close, no link to the files and no other way to install them; a new check starts over. After "the installer
+reported an error or did not finish" (no end within 5 minutes; it may still finish) what it changed is not known, and
+Try again starts over. A release without one of these files counts as a failed verification. Every result is one line
+in `rexplorer.log`, with the reason a verification failed. No failure opens the release page: only a copy that cannot
+update itself (run from anywhere else, elevated, or with an installed version it cannot read) has the window's **Open release page** button, and its notice
+opens that window.
 
 The exe carries a manifest (`crates/app/app.manifest` and the Common Controls 6 dependency, `crates/app/build.rs`):
 icon views and the themed controls need Common Controls 6, it declares Windows 10 and 11, and it is `longPathAware`,
@@ -686,7 +703,10 @@ the focus while you use the PC (checks that need the real desktop are skipped th
 `scripts\smoke.ps1` drives the release exe: startup, the 100k-file folder (`%TEMP%\rexplorer-bench`, populated
 in about 300 ms from process start), columns, keyboard navigation, live update, the not-found fallback (error,
 no Explorer window), the Explorer hotkey, tabs, the single-instance hand-off, first-run settings, `--help`,
-placement, the tree (opened from More > Folder tree), the preview, home-preview (the pane on Home with a row
+placement, the tree (opened from More > Folder tree), settings-menu (the Settings button's menu: its
+entries, the keyboard, that More no longer has them, Check for updates automatically and what it says, Folder options,
+About and Settings folder from there; a fresh `update-check.txt` keeps it from asking GitHub), update-check-off (a new
+profile starts without an update check: no `update-check.txt`, which is written before any request), the preview, home-preview (the pane on Home with a row
 selected: the window stays alive), the views, a RAR5 archive (open, enter a
 directory, go back up), a search in the 100k folder (typed into the search box), `--search` from the command line,
 the look (the sidebar is there, the list card's corner pixels are the frame color and its inside is not, a click
@@ -806,8 +826,7 @@ Open in 1.4.1:
   test on Windows 11 ARM hardware, install, register and uninstall on a clean machine leave the registry as it was,
   200 % and 250 % scale, drags between monitors of different scales and Text size 225 % were shown with a virtual 4K
   display (#121), and NVDA's speech log was read (nobody has listened; Narrator was never run).
-- Update now was tested end to end without the network, never against a real release: 1.2.0 is the first release
-  that publishes the bare exe it downloads, so 1.2.1 is the first update it can install.
+- Update now was tested end to end without the network, never against a real release.
 
 The list below holds the gaps of rexplorer's own features.
 

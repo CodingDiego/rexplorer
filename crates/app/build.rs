@@ -21,6 +21,9 @@ fn main() {
             Some(Ok(s)) if s.success() => println!("cargo:rustc-link-arg-bins={}", out.display()),
             other => println!("cargo:warning=app icon not embedded: rc.exe {other:?}"),
         }
+        // The DLLs the exe imports come from System32 only (LOAD_LIBRARY_SEARCH_SYSTEM32), never from the exe's own
+        // folder: a setup exe runs from Downloads, where anyone's dwmapi.dll or winhttp.dll would load before main.
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
         let manifest = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("app.manifest");
         println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}", manifest.display());

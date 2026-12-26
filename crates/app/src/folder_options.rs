@@ -1,4 +1,4 @@
-//! More > Folder options...: a modal themed tabbed dialog (General, View, Search) for the profile's keys.
+//! The gear > Folder options...: a modal themed tabbed dialog (General, View, Search) for the profile's keys.
 //! The tab strip, group headers, labels, check boxes and radios are painted by hand; edits, the start-folder combo and the
 //! advanced list (window class "RexOptList") are real controls on the dialog.
 
@@ -66,9 +66,9 @@ const ID_CLOUD: i32 = 144;
 const PAGES: [&str; 3] = ["fo.page_general", "fo.page_view", "fo.page_search"];
 const TAB: (i32, i32, i32, i32) = (12, 12, 72, 28);
 /// Client size and page rectangle (x, y, w, h) in 96-DPI pixels; the controls are placed relative to the page.
-const CLIENT: (i32, i32) = (520, 600);
+const CLIENT: (i32, i32) = (520, 624);
 const STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_POPUP.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_CLIPCHILDREN.0);
-const PAGE: (i32, i32, i32, i32) = (12, 40, 496, 510);
+const PAGE: (i32, i32, i32, i32) = (12, 40, 496, 534);
 const ROW: i32 = 24;
 const DROP_ROWS: i32 = 7;
 const COMBO_ROW: i32 = 28;
@@ -101,7 +101,7 @@ const fn c(page: usize, kind: Kind, id: i32, text: &'static str, x: i32, y: i32,
 
 const RESTORE: (i32, i32, i32, i32) = (324, 436, 160, 32);
 
-const CTLS: [Ctl; 38] = [
+const CTLS: [Ctl; 39] = [
     c(0, Kind::Label, -1, "fo.open_to", 12, 12, 180, 26),
     c(0, Kind::Combo, ID_START, "", 200, 12, 232, 26),
     c(0, Kind::Header, -1, "fo.click_items", 12, 52, 472, 20),
@@ -119,7 +119,8 @@ const CTLS: [Ctl; 38] = [
     c(0, Kind::Check, ID_RESTORE_TABS, "fo.restore_tabs", 24, 352, 296, ROW),
     c(0, Kind::Check, ID_WIN_E_WINDOW, "fo.win_e_window", 24, 376, 296, ROW),
     c(0, Kind::Check, ID_UPDATES, "fo.check_updates", 24, 400, 296, ROW),
-    c(0, Kind::Push, ID_RESTORE, "fo.restore_defaults", RESTORE.0, 436, RESTORE.2, RESTORE.3),
+    c(0, Kind::Hint, -1, "fo.check_updates_hint", 48, 422, 436, 54),
+    c(0, Kind::Push, ID_RESTORE, "fo.restore_defaults", RESTORE.0, 480, RESTORE.2, RESTORE.3),
     c(1, Kind::Header, -1, "fo.folder_views", 12, 12, 472, 20),
     c(1, Kind::Hint, -1, "fo.folder_views_hint", 24, 36, 448, 40),
     c(1, Kind::Push, ID_APPLY_FOLDERS, "fo.apply_folders", 24, 80, 210, 26),
@@ -1438,9 +1439,6 @@ unsafe fn apply_profile(app: *mut App, new: Profile) {
         }
     }
     sync(&new);
-    if new.check_updates && !old.check_updates {
-        check_updates((*app).hwnd);
-    }
     for tab in &mut (*app).tabs {
         // Show hidden files (and protected ones) changes what a listing holds: the other tabs reload when shown.
         tab.dirty |= old.show_hidden != new.show_hidden || old.show_protected != new.show_protected;

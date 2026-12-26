@@ -6,7 +6,7 @@ use windows::Win32::UI::WindowsAndMessaging::{ACCEL, ACCEL_VIRT_FLAGS, FALT, FCO
 use crate::*;
 
 /// The commands a `[keys]` line can name.
-const NAMES: [(&str, u16); 57] = [
+const NAMES: [(&str, u16); 58] = [
     ("cmd.back", CMD_BACK),
     ("cmd.forward", CMD_FORWARD),
     ("cmd.up", CMD_UP),
@@ -64,6 +64,7 @@ const NAMES: [(&str, u16); 57] = [
     ("cmd.differences_only", CMD_DIFFERENCES_ONLY),
     ("cmd.compare_content", CMD_COMPARE_CONTENT),
     ("cmd.widen_pane", CMD_WIDEN_PANE),
+    ("cmd.settings", CMD_GEAR),
 ];
 
 /// `Ctrl+Shift+X`, `F5`, `Alt+Left`: (modifier flags, virtual key); None when it is not one of those.

@@ -3,6 +3,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 pub mod access;
 pub mod archive;
+pub mod attest;
 pub mod browser;
 pub mod cli;
 pub mod com;

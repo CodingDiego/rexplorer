@@ -3997,6 +3997,82 @@ Run-Check 'crumb-menu' {
   } finally { Remove-Fresh }
 }
 
+# The tools bar's settings button (CMD_GEAR 125): its menu, and that More no longer has what moved there.
+function Get-Tools { [W]::ChildAnswering($script:main, 'RexToolbar', 0x8044, 125) }
+function Read-Menu { , @([W]::MenuEntries($script:menu) | ForEach-Object { $_ -replace '^\*', '' }) }
+Run-Check 'settings-menu' {
+  try {
+    if (-not (Launch-Fresh 'C:\Windows')) { return @('FAIL', 'no main window within 5 s') }
+    Wait-Until { (Get-Count $script:main) -ge 1 } 3000 | Out-Null
+    $tools = Get-Tools
+    if ($tools -eq [IntPtr]::Zero) { return @('FAIL', 'no RexToolbar with a settings button') }
+    $want = 'Check for updates...', 'Check for updates automatically', '-', 'Folder options...', 'Settings folder', '-', 'Make rexplorer the default file manager...', 'Install rexplorer...', '-', 'About rexplorer'
+    # Alt+S sends the command without a control: the button takes the keyboard, and has it again after Esc, so Enter,
+    # Space and Down open the menu once more.
+    $null = Send-Command 125
+    if ((Wait-Menu 3000) -eq [IntPtr]::Zero) { return @('FAIL', 'Alt+S (WM_COMMAND 125) opened no menu') }
+    $e = Read-Menu; $off = [P]::Checks($script:menu); Close-Menu
+    $back = [SuggestAcc]::Focus($script:main) -eq $tools
+    $keys = foreach ($k in 0x0D, 0x20, 0x28) {
+      $null = [W]::PostMessage($tools, 0x100, [IntPtr]$k, [IntPtr]::Zero)
+      $opened = (Wait-Menu 3000) -ne [IntPtr]::Zero -and ((Read-Menu) -join '|') -eq ($want -join '|')
+      if ($opened) { Close-Menu }
+      $opened -and [SuggestAcc]::Focus($script:main) -eq $tools
+    }
+    Click-Button (Get-CmdBar) 18
+    $null = Wait-Menu 3000
+    $more = Read-Menu; Close-Menu
+    $left = @($more | Where-Object { $_ -match 'update|Folder options|Settings folder|default file manager|Give folders back|nstall|About' })
+    # A fresh stamp answers the check that turning it on starts, so nothing here asks GitHub.
+    $ini = Join-Path $script:fake 'rexplorer\settings.ini'
+    [IO.File]::WriteAllText((Join-Path $script:fake 'rexplorer\update-check.txt'), '0.0.1')
+    Click-Button $tools 125
+    $null = Wait-Menu 3000
+    $null = Menu-Pick 'Check for updates automatically'
+    $script:box = [IntPtr]::Zero
+    $null = Wait-Until { $script:box = [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32770'); $script:box -ne [IntPtr]::Zero } 3000
+    $told = (Box-Text $script:box) -match 'Off by default\. When enabled, rexplorer checks GitHub at startup at most once a day and asks before downloading\.'
+    $null = [W]::PostMessage($script:box, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
+    $null = Wait-Until { [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32770') -eq [IntPtr]::Zero } 3000
+    $saved = (Get-Content -Raw $ini) -match '(?m)^check_updates=true'
+    Click-Button $tools 125
+    $null = Wait-Menu 3000
+    $on = [P]::Checks($script:menu)
+    # Folder options, About and Settings folder still run from here.
+    $null = Menu-Pick 'Folder options...'
+    $script:dlg = [IntPtr]::Zero
+    $fo = Wait-Until { $script:dlg = [Fit]::Top([uint32]$script:cur.Id, 'RexFolderOptions'); $script:dlg -ne [IntPtr]::Zero } 5000
+    $null = [W]::PostMessage($script:dlg, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
+    $null = Wait-Until { [Fit]::Top([uint32]$script:cur.Id, 'RexFolderOptions') -eq [IntPtr]::Zero } 3000
+    Click-Button $tools 125
+    $null = Wait-Menu 3000
+    $null = Menu-Pick 'About rexplorer'
+    $about = Wait-Until { $script:box = [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32770'); $script:box -ne [IntPtr]::Zero -and (Box-Text $script:box) -match 'A file manager that hosts' } 3000
+    $null = [W]::PostMessage($script:box, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
+    $null = Wait-Until { [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32770') -eq [IntPtr]::Zero } 3000
+    Click-Button $tools 125
+    $null = Wait-Menu 3000
+    $null = Menu-Pick 'Settings folder'
+    $folder = Wait-Until { (Get-Title $script:main) -eq 'rexplorer - rexplorer' } 5000
+    $d = "menu [$($e -join ' | ')] checks=$off; Esc gave the button the keyboard back=$back; Enter, Space, Down open it=$($keys -join ','); More has none of them=$($left.Count -eq 0) [$($left -join ', ')] of $($more.Count); automatic check: told=$told saved=$saved checks=$on; Folder options=$fo About=$about Settings folder=$folder"
+    $ok = ($e -join '|') -eq ($want -join '|') -and $off -eq '..........' -and $back -and @($keys | Where-Object { -not $_ }).Count -eq 0 -and $more.Count -gt 5 -and $left.Count -eq 0 -and $told -and $saved -and $on -eq '.x........' -and $fo -and $about -and $folder
+    if ($ok) { @('PASS', $d) } else { @('FAIL', $d) }
+  } finally { Remove-Fresh }
+}
+
+# With the update check off (the default) nothing is asked: the daily check stamps update-check.txt before any request.
+Run-Check 'update-check-off' {
+  try {
+    if (-not (Launch-Fresh 'C:\Windows')) { return @('FAIL', 'no main window within 5 s') }
+    $null = Wait-Until { (Get-Count $script:main) -ge 1 } 3000
+    $stamp = Join-Path $script:fake 'rexplorer\update-check.txt'
+    $made = Wait-Until { Test-Path $stamp } 3000
+    $on = (Get-Content -Raw (Join-Path $script:fake 'rexplorer\settings.ini')) -match '(?m)^check_updates=true'
+    $d = "check_updates on=$on; update-check.txt written within 3 s of the window=$made"
+    if (-not $made -and -not $on) { @('PASS', $d) } else { @('FAIL', $d) }
+  } finally { Remove-Fresh }
+}
+
 Run-Check 'columns-filter' {
   # Filter by Type from the Sort menu: the values, a pick, "4 of 6 items", the popup back at once with Clear filter,
   # F5 keeps it, Up and Back clear it; a click in the header's last 20 px opens the values.

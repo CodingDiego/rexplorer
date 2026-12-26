@@ -25,6 +25,26 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 - Menus and submenus no longer flicker, or flash light in the dark theme, for a moment as they open.
 - A file's right-click menu starts with Open and its group, as in Explorer; Copy SHA-256 and Tags and note come right
   after.
+- A Settings button (the gear at the right end of the top bar, Alt+S) holds what is about rexplorer itself: updates,
+  Folder options, the settings folder, Make rexplorer the default file manager, Install or Uninstall, and About. These
+  moved there from More, which keeps the commands for files, folders and the view.
+- Check for updates... in that menu asks GitHub on the spot and says what it answered: up to date, a newer version, no
+  connection, or GitHub limiting requests and until when. A newer version can be installed from the same window. The
+  daily check stays off until you turn it on, now also with Check for updates automatically in the menu, and rexplorer
+  makes no update request otherwise.
+- When Update now fails, the notice opens a window that says why instead of the release page. After a failed
+  verification it offers no way to install that file.
+- Update now installs a release only when it can also prove where the exe was built: releases now carry
+  `rexplorer-<version>.sigstore.json`, the build's Sigstore attestation, and the app checks with it that this
+  repository's release workflow built exactly the downloaded exe at that version's tag. A release without it, or
+  one that does not verify, installs nothing; the SHA-256 list alone no longer does. Replaced release files and an
+  older release offered as a newer one are refused. SECURITY.md says what it proves and what it does not.
+- Update now never installs a version that is not newer than both the running and the installed copy, and the
+  downloaded installer checks that again itself. Its downloads follow one redirect, to GitHub's own hosts only.
+- `rexplorer.exe` loads Windows' DLLs from System32 only: a DLL planted next to a downloaded setup exe is not loaded.
+- An install or update that is interrupted no longer leaves the install folder without `rexplorer.exe`, and two
+  installs started at once wait for each other.
+- A release is published only from a tag on `master`, and only after the app's own verifier has accepted its exes.
 
 ## 1.4.1 - 2026-12-22
 

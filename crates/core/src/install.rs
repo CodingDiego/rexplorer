@@ -20,7 +20,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::E_FAIL;
+use windows::Win32::Foundation::{CloseHandle, E_FAIL, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
 use windows::Win32::UI::Shell::{
     FOLDERID_Programs, FOLDERID_Startup, IShellLinkW, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellLink,
@@ -42,6 +42,8 @@ const TAKEOVER: &str = "takeover.txt";
 const EXE: &str = "rexplorer.exe";
 /// The previous exe, moved aside by an update while it ran.
 const OLD: &str = "rexplorer.old";
+/// The exe an install is copying in, until it is whole and takes `EXE`'s name.
+const NEW: &str = "rexplorer.new";
 const START_LNK: &str = "rexplorer.lnk";
 const DESKTOP_LNK: &str = "rexplorer desktop menu.lnk";
 /// The Apps and Features entry's Publisher, as in the winget manifests.
@@ -335,6 +337,60 @@ impl Rollback {
     }
 }
 
+/// One install or uninstall of a folder at a time, across processes: each window is its own process, and two that
+/// run "Update now" together would move the exe aside and write the Apps entry over each other.
+struct Lock(HANDLE);
+
+impl Lock {
+    /// Waits up to `wait_ms` for the other one. Err when it is still at work then.
+    fn take(dir: &Path, wait_ms: u32) -> Result<Lock> {
+        use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+        // Named after the folder, so a scratch install never waits for the real one; by a hash that every build
+        // computes alike.
+        let id = crate::update::sha256(dir.to_string_lossy().to_lowercase().as_bytes()).unwrap_or_default();
+        let name = format!("Local\\rexplorer-install-{}", id[..8].iter().map(|b| format!("{b:02x}")).collect::<String>());
+        // SAFETY: a new handle to a named mutex, owned by the Lock or closed here.
+        unsafe {
+            let mutex = CreateMutexW(None, false, &HSTRING::from(name))?;
+            // Abandoned: its owner died mid-install, and what it left is this run's to replace.
+            let got = WaitForSingleObject(mutex, wait_ms);
+            if got == WAIT_OBJECT_0 || got == WAIT_ABANDONED {
+                return Ok(Lock(mutex));
+            }
+            let _ = CloseHandle(mutex);
+        }
+        Err(fail(tr("inst.err.busy").to_string()))
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // SAFETY: this thread took the mutex in `take`.
+        unsafe {
+            let _ = windows::Win32::System::Threading::ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// How long an install waits for another one of the same folder: the other's own work takes seconds.
+const LOCK_WAIT: u32 = 60_000;
+
+/// Whether `exe` is the installer "Update now" started: a file in `<dir>\rexplorer-update-...`.
+fn from_update_dir(exe: &Path, dir: &Path) -> bool {
+    exe.parent().is_some_and(|folder| {
+        folder.file_name().is_some_and(|n| n.to_string_lossy().starts_with(crate::update::UPDATE_DIR)) && folder.parent().is_some_and(|p| same_file(p, dir))
+    })
+}
+
+/// Whether an update by the build `own` may replace the copy the Apps entry says is installed: only a newer build
+/// over an older copy. The downloaded exe was proven to be release `v<x>` by the copy that fetched it; this is the
+/// exe's own word that it is that release and not an older, equally well signed one under its name. No entry (an
+/// install that lost it) lets the update repair it; an entry that is no version refuses.
+fn may_update(own: &str, installed: Option<&str>) -> bool {
+    installed.is_none_or(|have| crate::update::build_is_newer(own, have) == Some(true))
+}
+
 fn same_file(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
 }
@@ -427,7 +483,22 @@ fn save(dir: &Path, name: &str, rec: &[String], journal: &mut Rollback, result: 
 /// Installs the running exe into `dir` as a normal program (exe, Start menu shortcut, Apps and Features entry under
 /// `HKCU\<reg_base>`). Returns a summary. On failure the `Failed` carries the rollback of what had changed by then.
 pub fn install(dir: &Path, reg_base: &str) -> std::result::Result<String, Failed> {
-    let links = env_shortcut_dirs(reg_base).map_err(|error| Failed { error, rollback: Rollback(vec![]) })?;
+    let unchanged = |error| Failed { error, rollback: Rollback(vec![]) };
+    let _lock = Lock::take(dir, LOCK_WAIT).map_err(unchanged)?;
+    // Under the lock: a second update that waited for the first sees the version the first installed.
+    let have = installed_version(reg_base);
+    if let Some(me) = std::env::current_exe().ok().filter(|me| from_update_dir(me, dir)) {
+        let own = env!("CARGO_PKG_VERSION");
+        // Another window's update got here first (this one waited for the lock): the installed copy is this very
+        // exe under its own version, which is what this update was for.
+        if have.as_deref() == Some(own) && std::fs::read(&me).is_ok_and(|mine| std::fs::read(dir.join(EXE)).is_ok_and(|theirs| theirs == mine)) {
+            return Ok(trf("status.update.done", &[("version", &own)]));
+        }
+        if !may_update(own, have.as_deref()) {
+            return Err(unchanged(fail(trf("inst.err.not_newer", &[("version", &own), ("installed", &have.unwrap_or_default())]))));
+        }
+    }
+    let links = env_shortcut_dirs(reg_base).map_err(unchanged)?;
     install_to(dir, reg_base, links.as_ref().map(|(p, _)| p.as_path()))
 }
 
@@ -446,8 +517,15 @@ fn apply_program(dir: &Path, reg_base: &str, programs: Option<&Path>, journal: &
         let src = std::env::current_exe().map_err(|e| fail(trf("inst.err.no_exe", &[("error", &e)])))?;
         push(&mut rec, format!("file {}", target.display()));
         if !same_file(&src, &target) {
-            let copy = || std::fs::copy(&src, &target).map(|_| ());
-            journal.file(&target, || copy().map_err(|e| fail(trf("inst.err.copy", &[("path", &target.display()), ("error", &e)]))))?;
+            // Copied whole under another name first, then two renames: a kill or a power cut during the copy leaves
+            // the installed exe as it was, and one between the renames leaves its backup, which `recover_in` puts back.
+            let new = dir.join(NEW);
+            let failed = |e: std::io::Error| fail(trf("inst.err.copy", &[("path", &target.display()), ("error", &e)]));
+            let placed = std::fs::copy(&src, &new).map_err(failed).and_then(|_| journal.file(&target, || std::fs::rename(&new, &target).map_err(failed)));
+            if placed.is_err() {
+                let _ = std::fs::remove_file(&new);
+            }
+            placed?;
         }
         summary.push(trf("inst.sum.copied", &[("path", &target.display())]));
         if let Some(programs) = programs {
@@ -648,6 +726,7 @@ fn give_back_in(dir: &Path, reg_base: &str, links: Option<&(PathBuf, PathBuf)>) 
 /// Gives folders back to Explorer first, then reverts what `<dir>\install.txt` lists: the Apps and Features entry,
 /// the keys install created (only if empty), the files, the exe last. Returns a summary.
 pub fn uninstall(dir: &Path, reg_base: &str) -> Result<String> {
+    let _lock = Lock::take(dir, LOCK_WAIT)?;
     uninstall_in(dir, reg_base, env_shortcut_dirs(reg_base).ok().flatten().as_ref())
 }
 
@@ -682,7 +761,11 @@ fn uninstall_in(dir: &Path, reg_base: &str, links: Option<&(PathBuf, PathBuf)>) 
             }
         }
     }
-    // An update folder left by a rexplorer killed mid-update would keep the install folder.
+    // What an install killed midway left would keep the install folder, as would an update folder left by a
+    // rexplorer killed mid-update.
+    for left in [dir.join(NEW), backup_of(&exe)] {
+        let _ = std::fs::remove_file(left);
+    }
     remove_update_dirs_in(dir);
     remove_dirs(&rec, dir);
     summary.push(trf("inst.un.removed", &[("path", &exe.display())]));
@@ -736,12 +819,27 @@ fn remove_update_dirs_in(dir: &Path) {
     }
 }
 
+/// What an install of `dir` that was killed midway left there: with no exe but its backup (killed between the two
+/// renames), the backup becomes the exe again, so folders open; a copy that never took the exe's name goes. Not
+/// while another install of `dir` is at work: those are its files.
+fn recover_in(dir: &Path) {
+    let Ok(_lock) = Lock::take(dir, 0) else { return };
+    let exe = dir.join(EXE);
+    let backup = backup_of(&exe);
+    if !exe.exists() && backup.is_file() {
+        let _ = std::fs::rename(&backup, &exe);
+    }
+    let _ = std::fs::remove_file(dir.join(NEW));
+}
+
 /// Deletes copies moved aside by `install` (next to the exe) and `uninstall` (in %TEMP%), and Update now's folders
-/// left in the install folder. Touches the disk: call on a worker thread.
+/// left in the install folder; puts back the exe an interrupted install left without one. Touches the disk: call on
+/// a worker thread.
 pub fn cleanup_old() {
     if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
         remove_old_in(&dir);
     }
+    recover_in(&default_dir());
     remove_update_dirs_in(&default_dir());
     // Same name as archive_view::extract_dir(): one subfolder per archive version. A day old is past any app that
     // still has one of its files open (another instance, or a scratch profile, may be using the recent ones).
@@ -861,6 +959,104 @@ mod tests {
         let mut want: Vec<String> = kept.into_iter().chain([file]).collect();
         want.sort();
         assert_eq!(files(&s.dir), want);
+    }
+
+    #[test]
+    fn an_update_installs_only_a_newer_build_over_an_older_copy() {
+        let dir = Path::new(r"C:\Users\u\AppData\Local\Programs\rexplorer");
+        let s = Scratch::new("updater");
+        std::fs::create_dir_all(s.dir.join("rexplorer-update-42-1a2b")).unwrap();
+        std::fs::create_dir_all(s.dir.join("sub").join("rexplorer-update-42-1a2b")).unwrap();
+        // Update now's folder is directly in the install folder, and the exe directly in it.
+        assert!(from_update_dir(&s.dir.join(r"rexplorer-update-42-1a2b\rexplorer.exe"), &s.dir));
+        assert!(!from_update_dir(&s.dir.join("rexplorer.exe"), &s.dir), "the installed copy itself");
+        assert!(!from_update_dir(&s.dir.join(r"sub\rexplorer-update-42-1a2b\rexplorer.exe"), &s.dir), "deeper");
+        assert!(!from_update_dir(&s.dir.join(r"rexplorer-update-42-1a2b\x\rexplorer.exe"), &s.dir));
+        assert!(!from_update_dir(&dir.join(r"rexplorer-update-42-1a2b\rexplorer.exe"), &s.dir), "another folder's");
+        assert!(!from_update_dir(Path::new(r"C:\Users\u\Downloads\rexplorer-setup-1.5.0-x64.exe"), &s.dir), "a download run by hand");
+        assert!(!from_update_dir(&std::env::current_exe().unwrap(), &s.dir), "this test");
+        assert!(may_update("1.5.0", Some("1.4.1")) && may_update("1.5.0", Some("1.5.0-rc.2")));
+        assert!(may_update("1.5.0", None), "an install without its Apps entry is repaired");
+        for have in ["1.5.0", "1.5.1", "2.0.0", "1.5.1-rc.1", "", "junk", "1.5.0.1"] {
+            assert!(!may_update("1.5.0", Some(have)), "{have:?}");
+        }
+        assert!(!may_update("junk", Some("1.4.1")));
+    }
+
+    #[test]
+    fn one_install_of_a_folder_at_a_time() {
+        let s = Scratch::new("lock");
+        let held = Lock::take(&s.dir, 0).unwrap();
+        // A mutex belongs to its thread: another one (as another process would) does not get it, nor does an install.
+        let dir = s.dir.clone();
+        let other = move |wait| std::thread::spawn(move || Lock::take(&dir, wait).is_ok()).join().unwrap();
+        assert!(!other.clone()(0) && !other.clone()(50));
+        let (dir, base) = (s.dir.clone(), s.base.clone());
+        let busy = std::thread::spawn(move || {
+            let lock = Lock::take(&dir, 0);
+            (lock.is_err(), lock.err().map(|e| e.message()), dir.exists(), key_exists(&base))
+        });
+        assert_eq!(busy.join().unwrap(), (true, Some(tr("inst.err.busy").to_string()), false, false), "nothing was made");
+        // Another folder's install is not held up, whatever the case of its path.
+        let elsewhere = Scratch::new("lock-other");
+        assert!(Lock::take(&elsewhere.dir, 0).is_ok());
+        let upper = PathBuf::from(s.dir.to_string_lossy().to_uppercase());
+        let same = std::thread::spawn(move || Lock::take(&upper, 0).is_ok());
+        assert!(!same.join().unwrap(), "the same folder in other letters");
+        drop(held);
+        assert!(other(0), "free again");
+    }
+
+    #[test]
+    fn an_interrupted_exe_swap_is_recovered() {
+        let s = Scratch::new("swap");
+        install(&s.dir, &s.base).unwrap();
+        let (exe, bak, new) = (s.exe(), backup_of(&s.exe()), s.dir.join(NEW));
+        assert!(!new.exists() && !bak.exists(), "{:?}", files(&s.dir));
+        let installed = std::fs::read(&exe).unwrap();
+        // Killed during the copy: the installed exe is untouched and the partial copy goes.
+        std::fs::write(&new, "half an exe").unwrap();
+        recover_in(&s.dir);
+        assert!(!new.exists() && std::fs::read(&exe).unwrap() == installed);
+        // Killed between the renames: no exe, its backup beside the new copy.
+        std::fs::rename(&exe, &bak).unwrap();
+        std::fs::write(&new, "half an exe").unwrap();
+        recover_in(&s.dir);
+        assert!(!new.exists() && !bak.exists() && std::fs::read(&exe).unwrap() == installed, "{:?}", files(&s.dir));
+        // An exe in place is never replaced by an old backup.
+        std::fs::write(&bak, "an older exe").unwrap();
+        recover_in(&s.dir);
+        assert!(std::fs::read(&exe).unwrap() == installed && bak.exists());
+        // While an install of the folder is at work, its files are left alone.
+        std::fs::write(&new, "being copied").unwrap();
+        let dir = s.dir.clone();
+        std::thread::spawn(move || {
+            let _installing = Lock::take(&dir, 0).unwrap();
+            std::thread::spawn({
+                let dir = dir.clone();
+                move || recover_in(&dir)
+            })
+            .join()
+            .unwrap();
+        })
+        .join()
+        .unwrap();
+        assert!(new.exists() && bak.exists());
+        // An uninstall leaves neither behind.
+        uninstall(&s.dir, &s.base).unwrap();
+        assert!(!s.dir.exists(), "{:?}", files(&s.dir));
+    }
+
+    #[test]
+    fn a_failed_exe_swap_leaves_the_installed_copy_and_no_partial_one() {
+        let s = Scratch::new("swapfail");
+        install(&s.dir, &s.base).unwrap();
+        std::fs::write(s.exe(), "the installed copy").unwrap();
+        let failed = s.failing("rexplorer.exe", false);
+        assert!(!s.dir.join(NEW).exists(), "{:?}", files(&s.dir));
+        failed.rollback.run().unwrap();
+        assert_eq!(std::fs::read_to_string(s.exe()).unwrap(), "the installed copy");
+        assert!(!backup_of(&s.exe()).exists(), "{:?}", files(&s.dir));
     }
 
     #[test]
