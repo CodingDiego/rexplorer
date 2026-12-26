@@ -1423,7 +1423,7 @@ unsafe fn on_notify(app: *mut App, lparam: LPARAM) -> LRESULT {
 /// the typed folder (`suggest::Origin::Path`), which is that path as it is, `%` and all; typed text is expanded first.
 pub(crate) unsafe fn enter_address(app: *mut App, text: &str, exact: bool) {
     let current = nav::source(app).map(|s| s.editing_name()).unwrap_or_default();
-    let searching = matches!(nav::source(app), Some(source::Source::Search(_)));
+    let searching = matches!(nav::source(app), Some(source::Source::Search(s)) if !s.gallery);
     if address_refreshes(text, &current, searching) {
         nav::refresh(app);
     } else {

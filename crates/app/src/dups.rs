@@ -125,6 +125,7 @@ pub(crate) unsafe fn start(app: *mut App, t: usize, push: bool) {
         generation,
         running: true,
         shallow: false,
+        gallery: false,
         dups: Some(dups),
         cancel: cancel.clone(),
     };

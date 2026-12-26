@@ -1,6 +1,6 @@
 //! Recursive name search through the shell namespace, delivered in batches.
 use std::collections::{HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::PROPERTYKEY;
@@ -8,10 +8,10 @@ use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE
 use windows::Win32::System::SystemServices::{SFGAO_FOLDER, SFGAO_HIDDEN, SFGAO_LINK, SFGAO_STREAM};
 use windows::core::{GUID, Result};
 
-use crate::com::Pidl;
+use crate::com::{Pidl, take_cotaskmem_string};
 use crate::folder::ShellFolder;
 use crate::item::ShellItem;
-use crate::query::{Query, local_day};
+use crate::query::{Query, filetime, local_day};
 
 /// One matching item and the editing name of the folder that contains it.
 pub struct Hit {
@@ -183,6 +183,71 @@ pub fn walk(
     Ok(())
 }
 
+/// The file system folders of the user's Pictures library, else the Pictures folder. Call it on a worker thread with COM.
+pub fn picture_folders() -> Vec<String> {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, STGM_READ};
+    use windows::Win32::UI::Shell::{
+        FOLDERID_Pictures, FOLDERID_PicturesLibrary, IShellItemArray, IShellLibrary, KF_FLAG_DEFAULT, LFF_FORCEFILESYSTEM, SHGetKnownFolderPath, SIGDN_FILESYSPATH, ShellLibrary,
+    };
+    let library = || -> Result<Vec<String>> {
+        unsafe {
+            let library: IShellLibrary = CoCreateInstance(&ShellLibrary, None, CLSCTX_INPROC_SERVER)?;
+            library.LoadLibraryFromKnownFolder(&FOLDERID_PicturesLibrary, STGM_READ.0)?;
+            let folders: IShellItemArray = library.GetFolders(LFF_FORCEFILESYSTEM)?;
+            let paths = (0..folders.GetCount()?).filter_map(|i| folders.GetItemAt(i).and_then(|f| f.GetDisplayName(SIGDN_FILESYSPATH)).ok());
+            Ok(paths.map(|p| take_cotaskmem_string(p)).collect())
+        }
+    };
+    library().ok().filter(|f| !f.is_empty()).unwrap_or_else(|| {
+        let pictures = unsafe { SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None) };
+        pictures.map(|p| unsafe { take_cotaskmem_string(p) }).into_iter().collect()
+    })
+}
+
+/// The pictures (`kind:picture`) below `folders` that answer `query`, the last modified first: what the Gallery lists
+/// when the Windows index, which the shell reads it from, is not there. Hidden and protected items as the view shows
+/// them (`scope`), cloud files too, nothing through a link or junction; a folder inside another one is walked once and
+/// one that cannot be read is skipped. Reads folder listings only, unless `query` asks for contents.
+/// shortcut: by the date modified, where the shell's Gallery takes the date a photo was taken; that one is inside each
+/// file. Upgrade by reading it if copied or edited photos sort wrong.
+pub fn pictures(folders: Vec<String>, query: &Query, scope: Scope, cancel: &AtomicBool) -> Vec<PathBuf> {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
+    let mut groups = query.groups.clone();
+    groups.extend(Query::parse("kind:picture").groups);
+    let query = query.with_groups(groups);
+    let mut queue: VecDeque<PathBuf> = crate::wsearch::outermost(folders).into_iter().map(PathBuf::from).collect();
+    let mut found = Vec::new();
+    while let Some(dir) = queue.pop_front() {
+        if cancel.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
+            // From the directory listing itself: no file is opened.
+            let (Ok(kind), Ok(m)) = (e.file_type(), e.metadata()) else { continue };
+            let hidden = m.file_attributes() & FILE_ATTRIBUTE_HIDDEN.0 != 0;
+            let protected = hidden && m.file_attributes() & FILE_ATTRIBUTE_SYSTEM.0 != 0;
+            if kind.is_symlink() || !crate::item::shows(hidden, protected, scope.hidden, scope.protected) {
+                continue;
+            }
+            let (path, name) = (e.path(), e.file_name().to_string_lossy().into_owned());
+            if kind.is_dir() {
+                queue.push_back(path);
+                continue;
+            }
+            let day = || m.modified().ok().and_then(|t| local_day(filetime(t)));
+            if query.matches_lazy(&name, || name.clone(), || path.display().to_string(), || false, || Some(m.len()), day, || read_text(&path)) {
+                found.push((m.last_write_time(), path));
+            }
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    found.into_iter().map(|(_, path)| path).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,6 +281,38 @@ mod tests {
         let x = hits.iter().find(|h| bare(h.item.display_name()) == "needle-x").unwrap();
         assert!(x.folder.ends_with('b'), "{}", x.folder);
         assert!(unsafe { windows::Win32::UI::Shell::ILIsEqual(want.as_ptr(), x.pidl.as_ptr()) }.as_bool(), "the hit carries its folder's PIDL");
+    }
+
+    #[test]
+    fn pictures_of_several_folders_come_newest_first() {
+        use std::time::{Duration, SystemTime};
+        let dir = temp_root("pictures");
+        let at = |p: &str| dir.join(p.replace('/', "\\"));
+        for d in ["one/trip", "one/secret", "two"] {
+            std::fs::create_dir_all(at(d)).unwrap();
+        }
+        // A junction named like a picture: neither listed nor followed.
+        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(at("one/loop.png")).arg(at("two")).output().unwrap().status.success());
+        // Days old; the text and the video are no pictures.
+        for (p, days) in [("one/b.JPG", 3), ("one/trip/a.png", 1), ("two/c.heic", 2), ("one/notes.txt", 0), ("two/clip.mp4", 0), ("one/hidden.png", 0), ("one/secret/s.png", 0)] {
+            std::fs::write(at(p), b"x").unwrap();
+            std::fs::File::options().write(true).open(at(p)).unwrap().set_modified(SystemTime::now() - Duration::from_secs(days * 86400)).unwrap();
+        }
+        for p in ["one/hidden.png", "one/secret"] {
+            assert!(std::process::Command::new("attrib").arg("+h").arg(at(p)).status().unwrap().success());
+        }
+        let list = |text: &str, hidden: bool, stop: bool| {
+            // A library can name a folder and one inside it, and one that is gone.
+            let folders = ["one", "one/trip", "two", "gone"].map(|f| at(f).display().to_string()).to_vec();
+            let found = pictures(folders, &Query::parse(text), Scope { hidden, ..Scope::default() }, &AtomicBool::new(stop));
+            found.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        let got = (list("", false, false), list("", true, false).len(), list("trip OR b OR c", false, false), list("", false, true));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got.0, ["a.png", "c.heic", "b.JPG"], "each once, hidden ones left out");
+        assert_eq!(got.1, 5, "the hidden file and the hidden folder's, with hidden items shown");
+        assert_eq!(got.2, ["c.heic", "b.JPG"], "a search in the Gallery is of its pictures");
+        assert!(got.3.is_empty(), "cancelled");
     }
 
     #[test]

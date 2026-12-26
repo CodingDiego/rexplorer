@@ -1471,7 +1471,7 @@ pub(crate) unsafe fn update_status(app: *mut App) {
             left = crate::dups::status(&left, s);
         } else if s.running && s.rows.is_empty() {
             left = tr("status.searching").to_string();
-        } else {
+        } else if s.running || !s.gallery {
             left.push_str("  \u{b7}  ");
             left.push_str(tr(if s.running { "status.search_running" } else { "status.search_done" }));
         }
