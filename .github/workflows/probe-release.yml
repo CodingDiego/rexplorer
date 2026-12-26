@@ -1,0 +1,277 @@
+# THROWAWAY: the release workflow without its tag checks, its second build and its publish job, on a pull request,
+# to run the smoke matrix, the attestation and the verifier once before the tag v1.5.0 is spent. Never merged.
+name: Probe release
+
+on:
+  pull_request:
+    branches: ["REFACTOR/release-1.5.0"]
+
+# Actions are pinned to a commit; the comment names its tag. Only the attest job can sign and only the publish job
+# can write, and neither runs anything this repository built.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      TAG: v1.5.0
+    steps:
+      # The whole history, for the step below.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # Pinned so a tag rebuilds to the same bytes; bump on purpose, together with the clippy job in ci.yml.
+      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
+        with:
+          targets: aarch64-pc-windows-msvc
+      - name: Tag matches the crate version
+        shell: pwsh
+        run: |
+          # pkgid ends in #rexplorer@<version> (or #<version> when the folder has the package's name).
+          $id = cargo pkgid --locked -p rexplorer
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $crate = ($id -split '[#@]')[-1]
+          $tag = $env:TAG -replace '^v', ''
+          if ($crate -ne $tag) { throw "tag $env:TAG does not match the rexplorer crate version $crate ($id)" }
+      # .github/release-notes.md starts with "Draft ..." until the notes are final; a draft is never published, and
+      # neither are the notes of another version.
+      # Checked here, before the builds, so a draft tag fails in seconds.
+      - name: Release notes are final
+        shell: pwsh
+        run: |
+          $first = Get-Content .github/release-notes.md -TotalCount 1
+          if ($first -match '\bDraft\b') { throw "the first line of .github/release-notes.md still says Draft: $first" }
+          # Notes left from the last release would be published as this one's: the first line names the version, or
+          # for a candidate its base version. "1.0.0-rc.2" and "1.0.0.1" do not name 1.0.0.
+          $tag = $env:TAG -replace '^v', ''
+          $named = @($tag, ($tag -replace '-.*$', '')) | Where-Object { $first -match "(?<![\w.-])v?$([regex]::Escape($_))(?![\w-]|\.\d)" }
+          if (-not $named) { throw "the first line of .github/release-notes.md does not name ${tag}: $first" }
+      # x64 natively, arm64 cross-compiled; the smoke job below runs both packed exes, arm64 on ARM hardware.
+      # Built twice from clean: the two builds must match byte for byte. A rebuild on a later runner image can still
+      # differ, because the MSVC linker and the C++ compiler for libunrar come from the image, not from the toolchain.
+      - name: Build twice and compare
+        shell: pwsh
+        run: |
+          # No local paths in the exe: source and cargo paths remapped, the PDB path cut to its file name; /Brepro
+          # replaces the linker's timestamp and PDB id with content hashes. crt-static: see .cargo/config.toml, which
+          # this variable overrides.
+          $env:RUSTFLAGS = "--remap-path-prefix=$env:GITHUB_WORKSPACE=/src --remap-path-prefix=$env:USERPROFILE=/home " +
+            "-C link-arg=/PDBALTPATH:%_PDB% -C link-arg=/Brepro -C target-feature=+crt-static"
+          $targets = 'x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc'
+          function Build {
+            foreach ($t in $targets) {
+              cargo build --release --locked --target $t | Out-Host
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+              (Get-FileHash "target\$t\release\rexplorer.exe" -Algorithm SHA256).Hash
+            }
+          }
+          $first = Build
+          foreach ($t in $targets) {
+            $b = [IO.File]::ReadAllBytes("target\$t\release\rexplorer.exe")
+            $s = [Text.Encoding]::Latin1.GetString($b) + [Text.Encoding]::Unicode.GetString($b)
+            foreach ($p in $env:GITHUB_WORKSPACE, $env:USERPROFILE) {
+              foreach ($q in $p, $p.Replace('\', '/')) {
+                if ($s.IndexOf($q, [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw "$t exe contains the local path $q" }
+              }
+            }
+          }
+      - name: Package
+        shell: pwsh
+        run: |
+          $v = $env:TAG.TrimStart('v')
+          $readme = @"
+          rexplorer $v (Windows ARCH)
+
+          Run rexplorer.exe to try it; nothing is installed.
+
+          No administrator rights needed, everything is per-user:
+            powershell -ExecutionPolicy Bypass -File install.ps1          install it as a program (Explorer still opens folders)
+            powershell -ExecutionPolicy Bypass -File master-install.ps1   install it and make it the default file manager
+            powershell -ExecutionPolicy Bypass -File restore-explorer.ps1 put Windows Explorer back, even if rexplorer will not start
+          Or with a window that has every option: rexplorer.exe --setup
+          Or by hand: rexplorer.exe --install, then %LOCALAPPDATA%\Programs\rexplorer\rexplorer.exe --register.
+          Go back: rexplorer.exe --unregister (keeps the program) or --uninstall (also from Settings > Apps).
+
+          Docs, source and security policy: https://github.com/${{ github.repository }}
+          "@
+          $sums = foreach ($a in ([ordered]@{ x64 = 'x86_64-pc-windows-msvc'; arm64 = 'aarch64-pc-windows-msvc' }).GetEnumerator()) {
+            $d = "rexplorer-$v-$($a.Key)"
+            New-Item -ItemType Directory $d | Out-Null
+            Copy-Item "target\$($a.Value)\release\rexplorer.exe", LICENSE, THIRD-PARTY-NOTICES.md, scripts\install.ps1, scripts\master-install.ps1, scripts\restore-explorer.ps1 $d
+            $readme.Replace('ARCH', $a.Key) | Set-Content -Encoding utf8 "$d\README.txt"
+            Compress-Archive -Path $d -DestinationPath "$d.zip"
+            # The same exe on its own, for the app's "Update now" (crates/core/src/update.rs), which reads its line here.
+            Copy-Item "target\$($a.Value)\release\rexplorer.exe" "$d.exe"
+            # And under the name that opens the setup window (cli.rs is_setup_exe).
+            $setup = "rexplorer-setup-$v-$($a.Key).exe"
+            Copy-Item "$d.exe" $setup
+            foreach ($f in "$d.zip", "$d/rexplorer.exe", "$d.exe", $setup) { "{0}  {1}" -f (Get-FileHash $f -Algorithm SHA256).Hash.ToLower(), $f }
+          }
+          $sums | Set-Content -Encoding ascii SHA256SUMS.txt
+      # The provenance check "Update now" makes (crates/core/src/attest.rs), as a program for the verify job, which
+      # has no toolchain. Built for this runner from the tagged source; not a release file, so in its own artifact.
+      - name: Build the provenance verifier
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p rexplorer-core --example verify_release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item target\release\examples\verify_release.exe verify-release.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: |
+            rexplorer-*-x64.zip
+            rexplorer-*-arm64.zip
+            rexplorer-*-x64.exe
+            rexplorer-*-arm64.exe
+            SHA256SUMS.txt
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verifier
+          path: verify-release.exe
+          if-no-files-found: error
+
+  # The packed exes before anything is published, on every hosted Windows image (#32). x64 on Windows Server 2025:
+  # the smoke test as ci.yml runs it. x64 on Windows Server 2022, which has the Windows 10 generation of the shell (no
+  # Home folder), and arm64 on Windows 11 on ARM hardware (#35): its hosted subset; real mouse input does not reach
+  # the window reliably on the arm64 image.
+  smoke:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2025, arch: x64, args: "-UserState -Only '^(?!(perf|handoff)$)'" }
+          - { os: windows-2022, arch: x64, args: "-Hosted" }
+          - { os: windows-11-arm, arch: arm64, args: "-Hosted" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      # For scripts\smoke.ps1; the exe comes from the build job's zip.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+      - name: Smoke test the packed exe
+        shell: pwsh
+        run: |
+          Expand-Archive (Get-Item "rexplorer-*-${{ matrix.arch }}.zip") -DestinationPath packed
+          $exe = (Get-Item packed\*\rexplorer.exe).FullName
+          # The exe is native to this image: PE machine 0x8664 (x64) or 0xAA64 (arm64), matching the runner.
+          $b = [IO.File]::ReadAllBytes($exe); $pe = [BitConverter]::ToInt32($b, 0x3c)
+          $machine = '{0:X4}' -f [BitConverter]::ToUInt16($b, $pe + 4)
+          $want = @{ X64 = '8664'; Arm64 = 'AA64' }["$([Runtime.InteropServices.RuntimeInformation]::OSArchitecture)"]
+          if ($machine -ne $want) { throw "$exe is machine $machine, this runner wants $want" }
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts\smoke.ps1 ${{ matrix.args }} -Exe $exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+  # Publishing is three jobs, so that no job both holds a token that can write or sign and runs something this
+  # repository built (a compromised build dependency would otherwise get the release identity or write access through
+  # the verifier): attest signs and runs only the pinned action; verify runs the repository's verifier with a
+  # read-only token; publish creates the release and runs only gh.
+  attest:
+    needs: [build, smoke]
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      TAG: v1.5.0
+    steps:
+      # No checkout: nothing of the repository is here but the files the build job made, as data.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        id: attest
+        with:
+          subject-path: |
+            rexplorer-*-x64.zip
+            rexplorer-*-arm64.zip
+            rexplorer-*-x64.exe
+            rexplorer-*-arm64.exe
+            SHA256SUMS.txt
+      # The bundle the step above made becomes a release file, rexplorer-<version>.sigstore.json: "Update now" installs
+      # an exe only with it (crates/core/src/update.rs). It is not listed in SHA256SUMS.txt, whose lines releases
+      # 1.2.0 to 1.4.1 read strictly. Saved once, here: the verify job checks this artifact and the publish job uploads
+      # the same one.
+      - name: Provenance bundle
+        shell: pwsh
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          $out = "rexplorer-$($env:TAG.TrimStart('v')).sigstore.json"
+          # One attestation for all the files: one line, one JSON object.
+          $lines = @([IO.File]::ReadAllText($env:BUNDLE) -split "`r?`n" | Where-Object { $_ -ne '' })
+          if ($lines.Count -ne 1) { throw "$env:BUNDLE has $($lines.Count) lines, expected the one bundle" }
+          if ($lines[0][0] -ne '{' -or -not ($lines[0] | ConvertFrom-Json).mediaType) { throw "$env:BUNDLE is not a bundle" }
+          [IO.File]::WriteAllText((Join-Path $PWD $out), $lines[0] + "`n", (New-Object Text.UTF8Encoding $false))
+          if ((Get-Item $out).Length -gt 256KB) { throw "$out is $((Get-Item $out).Length) bytes, over the 256 KiB the app reads" }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bundle
+          path: rexplorer-*.sigstore.json
+          if-no-files-found: error
+
+  # Before anything is published, the verifier built from this tag must take both exes with the bundle and refuse a
+  # changed one: a Sigstore format or key change stops the release here, instead of publishing one that no installed
+  # copy would accept. This is the one job after the build that runs the repository's code, so it can write nothing.
+  verify:
+    needs: attest
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    env:
+      TAG: v1.5.0
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bundle
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verifier
+          path: verifier
+      - name: The verifier accepts the release
+        shell: pwsh
+        run: |
+          $v = $env:TAG.TrimStart('v')
+          $bundle = "rexplorer-$v.sigstore.json"
+          # The test the Publish step makes: what skips the full check below is never published as the latest release.
+          if ($true) {
+            # A pre-release is never offered by "Update now", and the verifier takes plain versions only. Asked for
+            # the version this tag leads to, it must get as far as the certificate's tag and refuse there: the bundle's
+            # shape, the log's timestamp and the certificate have then passed on a real run. So a release candidate's
+            # tag shows whether the real tag will pass, before a tag that cannot be moved is spent on it.
+            $base = $v -replace '-.*$', ''
+            $said = (& verifier\verify-release.exe $base x64 "rexplorer-$v-x64.exe" $bundle | Out-String).Trim()
+            if ($LASTEXITCODE -ne 1 -or $said -notmatch '^refused \(Identity\)') { throw "for the pre-release $env:TAG the verifier should refuse $base for its identity; it said (exit $LASTEXITCODE): $said" }
+            Write-Host "as expected for a pre-release, $said"
+            exit 0
+          }
+          foreach ($arch in 'x64', 'arm64') {
+            $exe = "rexplorer-$v-$arch.exe"
+            & verifier\verify-release.exe $v $arch $exe $bundle
+            if ($LASTEXITCODE) { throw "$bundle does not prove $exe (exit $LASTEXITCODE): nothing is published" }
+            # The setup exe is the same bytes under another name; it is what a new user downloads.
+            if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne (Get-FileHash "rexplorer-setup-$v-$arch.exe" -Algorithm SHA256).Hash) { throw "rexplorer-setup-$v-$arch.exe differs from $exe" }
+          }
+          # And the verifier refuses: the same exe with one byte changed, and the x64 exe as the arm64 one.
+          $bytes = [IO.File]::ReadAllBytes((Join-Path $PWD "rexplorer-$v-x64.exe"))
+          $bytes[$bytes.Length / 2] = $bytes[$bytes.Length / 2] -bxor 1
+          $changed = Join-Path $env:RUNNER_TEMP 'changed.exe'
+          [IO.File]::WriteAllBytes($changed, $bytes)
+          & verifier\verify-release.exe $v x64 $changed $bundle
+          if ($LASTEXITCODE -ne 1) { throw "the verifier did not refuse a changed exe (exit $LASTEXITCODE)" }
+          & verifier\verify-release.exe $v arm64 "rexplorer-$v-x64.exe" $bundle
+          if ($LASTEXITCODE -ne 1) { throw "the verifier did not refuse the x64 exe as the arm64 one (exit $LASTEXITCODE)" }
+          # The runner ends a step with the last program's exit code, here the refusal that was wanted.
+          exit 0
