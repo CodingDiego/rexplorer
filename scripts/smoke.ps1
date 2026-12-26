@@ -463,6 +463,8 @@ $DesktopOnly = @{
   'menu-share'      = 'takes the foreground and needs the shell''s share sheet'
   'dnd'             = 'real mouse input over the foreground window'
   'views-tip'       = 'moves the real pointer over the foreground window'
+  'list-hover'      = 'moves the real pointer over the foreground window'
+  'selection-inactive' = 'takes the foreground, which a hidden desktop does not have'
   'desktop-send-to-zip' = "needs the session's Explorer desktop"
 }
 if ($env:REXPLORER_HEADLESS) {
@@ -546,9 +548,9 @@ function Go-Address($path) {
   $null = Send-Command 7
 }
 
-# perf, preview and search list this folder of 100,000 empty files; made once if missing.
+# perf, preview and search list this folder of 100,000 empty files; made once, and again when a cleanup emptied it.
 $Bench = Join-Path $env:TEMP 'rexplorer-bench'
-if (-not (Test-Path $Bench)) {
+if (-not (Test-Path (Join-Path $Bench 'file099999.txt'))) {
   New-Item -ItemType Directory -Path $Bench -Force | Out-Null
   for ($i = 0; $i -lt 100000; $i++) { [IO.File]::WriteAllText((Join-Path $Bench ('file{0:D6}.txt' -f $i)), '') }
 }
@@ -5753,6 +5755,175 @@ Run-Check 'dual-tools' {
     $ok = $ok -and $both -and $tp -and $tsaved -and $tcell -and $tren
     if ($ok) { @('PASS', ($d -join '; ')) } else { @('FAIL', ($d -join '; ')) }
   } finally { Remove-Fresh; Remove-Item $a, $b -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# ---- the look of a row under the pointer, and of the selection while another window is in front ----
+# Rows of the list as the window's own picture shows them (PrintWindow: right for a window that is behind another), one
+# picture for all. Fill is every colour on a line from side to side above the icon and the text: more than one, joined
+# with +, is a row not filled as one. Edge is the colour just inside the row's left end, where its focus ring runs;
+# Side the fill between that and the icon.
+function Read-Rows($list, [int[]]$rows) {
+  $w = Get-WinRect $script:main; $l = Get-WinRect $list; $dpi = [RexSmoke.Look]::GetDpiForWindow($list)
+  $px = { param($n) [int]($n * $dpi / 96) }
+  $c = New-Object W+RECT; $null = [W]::GetClientRect($list, [ref]$c); $right = $l.L + $c.R  # the scroll bar left out
+  $rects = @($rows | ForEach-Object { [W]::ItemRect($list, $_) })
+  $bmp = Get-WindowBitmap $script:main
+  try {
+    $at = { param($x, $y) '{0:X6}' -f ($bmp.GetPixel($x - $w.L, $y - $w.T).ToArgb() -band 0xFFFFFF) }
+    , @(foreach ($r in $rects) {
+      $mid = [int](($r.T + $r.B) / 2); $line = @{}
+      for ($x = $l.L + (& $px 12); $x -lt $right - (& $px 12); $x += 3) { $line[(& $at $x ($r.T + (& $px 4)))] = 1 }
+      [pscustomobject]@{ Fill = (@($line.Keys | Sort-Object) -join '+'); Edge = & $at ($l.L + (& $px 3) + 1) $mid; Side = & $at ($l.L + (& $px 3) + (& $px 3)) $mid }
+    })
+  } finally { $bmp.Dispose() }
+}
+# The window under test on a folder of six files, at a known place.
+function Launch-Rows($dir) {
+  if (-not ('RexSmoke.Look' -as [type])) { Add-Type -Namespace RexSmoke -Name Look -MemberDefinition '[DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hh, bool repaint); [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);' }
+  $script:back = $null
+  if (-not (Launch-Fresh $dir)) { return $false }
+  $null = [RexSmoke.Look]::MoveWindow($script:main, 20, 10, 900, 560, $true)
+  Wait-Until { (Get-Count $script:main) -eq 6 } 5000
+}
+# Another window of this run comes to the front, below row 5 of the first: started now, since Windows gives the front to
+# a program that starts and refuses it to this script later. On a settings folder of its own: on the first window's it
+# would become a tab there. Hide-Back minimizes it, which hands the front back to the window it came from.
+function Show-Back($dir) {
+  $first = @{ cur = $script:cur; main = $script:main }
+  $script:backProfile = Join-Path $env:TEMP "rexplorer-smoke-back-$PID"; New-Profile $script:backProfile
+  Set-Content -Path (Join-Path $script:backProfile 'rexplorer\window.txt') -Value '1 60 480 760 740'
+  $appdata = $env:APPDATA
+  try {
+    $env:APPDATA = $script:backProfile; $null = Launch $dir
+    $script:back = @{ cur = $script:cur; main = $script:main }
+    Set-Foreground $script:back.main
+  } finally { $env:APPDATA = $appdata; $script:cur = $first.cur; $script:main = $first.main }
+}
+function Hide-Back { $null = [W]::PostMessage($script:back.main, 0x112, [IntPtr]0xF020, [IntPtr]::Zero); Wait-Until { [W]::GetForegroundWindow() -eq $script:main } 3000 }
+function Remove-Rows($dir) {
+  if ($script:back) { Stop-App $script:back.cur; Start-Sleep -Milliseconds 200; Remove-Item $script:backProfile -Recurse -Force -ErrorAction SilentlyContinue }
+  Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Run-Check 'selection-inactive' {
+  # The selected row pales and loses its focus ring while another window is in front, and gets both back.
+  $dir = New-ViewDir 'rexplorer-smoke-selinactive'
+  $show = { param($r) "fill $($r.Fill), edge $($r.Edge)" }
+  # How much colour a fill has: a paler one has less, in a light theme and in a dark one.
+  $colour = { param($hex) $v = @(0, 2, 4 | ForEach-Object { [Convert]::ToInt32($hex.Substring($_, 2), 16) } | Sort-Object); $v[2] - $v[0] }
+  try {
+    if (-not (Launch-Rows $dir)) { return @('FAIL', "count=$(Get-Count $script:main)") }
+    $list = Get-List $script:main
+    if (-not (Set-Foreground $script:main)) { return @('SKIP', 'could not activate') }
+    # Home selects row 0 and gives it the focus; a ring shows once the keyboard is in use.
+    $null = [W]::PostMessage($list, 0x100, [IntPtr]0x24, [IntPtr]::Zero)
+    $read = { $script:seen = Read-Rows $list 0, 2; $script:seen[0] }
+    $null = Wait-Until { $r = & $read; $r.Edge -ne $r.Fill -and $r.Fill -ne $script:seen[1].Fill } 3000
+    $on = $script:seen[0]; $plain = $script:seen[1].Fill
+    if (-not (Show-Back $dir)) { return @('SKIP', 'the other window could not come to the front') }
+    $null = Wait-Until { $r = & $read; $r.Fill -ne $on.Fill -and $r.Edge -eq $r.Fill } 3000
+    $off = $script:seen[0]
+    $left = [W]::GetForegroundWindow() -eq $script:back.main
+    if (-not (Hide-Back)) { return @('SKIP', 'the window did not come back to the front') }
+    $null = Wait-Until { $r = & $read; $r.Fill -eq $on.Fill -and $r.Edge -eq $on.Edge } 3000
+    $again = $script:seen[0]
+    $d = "row 0 selected: active $(& $show $on); another window in front $(& $show $off); active again $(& $show $again); an unselected row $plain"
+    if (-not $left) { return @('SKIP', "the front moved to a third window during the check; $d") }
+    if (@($on, $off, $again | Where-Object { $_.Fill -like '*+*' }).Count) { return @('FAIL', "a row is not one fill: $d") }
+    $ring = $on.Edge -ne $on.Fill -and $off.Edge -eq $off.Fill
+    $paler = $off.Fill -ne $plain -and (& $colour $off.Fill) -lt (& $colour $on.Fill)
+    $same = $again.Fill -eq $on.Fill -and $again.Edge -eq $on.Edge
+    $d += "; ring only while active=$ring, paler=$paler, the same again=$same"
+    if ($ring -and $paler -and $same) { @('PASS', $d) } else { @('FAIL', $d) }
+  } finally { Remove-Rows $dir }
+}
+
+Run-Check 'list-hover' {
+  # The row under the real pointer is filled as one, the only one lit, and goes plain when the pointer leaves the rows,
+  # when the list scrolls away under it and when another window comes to the front. As in views-tip the pointer moves (no
+  # button, no key) only after 5 s without input, while this run's window is in front and under the point; it is put
+  # back after. The checks read what is lit only where the pointer is still the one put there.
+  $dir = New-ViewDir 'rexplorer-smoke-hover'
+  $old = New-Object W+POINT; $null = [W]::GetCursorPos([ref]$old)
+  $script:cut = $null; $script:put = $null
+  try {
+    if (-not (Launch-Rows $dir)) { return @('FAIL', "count=$(Get-Count $script:main)") }
+    $list = Get-List $script:main; $id = [uint32]$script:cur.Id
+    $null = [W]::PostMessage($list, 0x100, [IntPtr]0x24, [IntPtr]::Zero)
+    $null = Wait-Until { [W]::IdleMs() -ge 5000 } 60000
+    if ([W]::IdleMs() -lt 5000) { return @('SKIP', 'the PC is in use: no 5 s without input in 60 s') }
+    if (-not (Set-Foreground $script:main)) { return @('SKIP', 'the window could not come to the front') }
+    $move = {
+      param($x, $y)
+      if (-not [W]::OwnsForeground($id) -or -not [W]::Ours($id, $x, $y)) { throw 'cut: the window is not in front under the point any more' }
+      $null = [W]::SetCursorPos($x, $y); $script:put = "$x,$y"
+    }
+    # Waits until $want holds for the fills of `rows`; the fills as last read.
+    $fills = {
+      param($rows, $want)
+      $null = Wait-Until { $script:seen = @((Read-Rows $list $rows) | ForEach-Object { $_.Fill }); & $want $script:seen } 2000
+      $p = New-Object W+POINT; $null = [W]::GetCursorPos([ref]$p)
+      if ("$($p.X),$($p.Y)" -ne $script:put) { throw 'cut: someone moved the pointer' }
+      , $script:seen
+    }
+    $lr = Get-WinRect $list; $r3 = [W]::ItemRect($list, 3); $y3 = [int](($r3.T + $r3.B) / 2)
+    $x = $lr.L + (Col-Width $list 0) - 30  # the empty end of the Name column
+    $below = [W]::ItemRect($list, 5).B + 20
+    $rows = 1..5
+    $lit = { param($f) $f[2] -ne $f[0] }; $none = { param($f) @($f | Select-Object -Unique).Count -eq 1 }
+    # The status bar: the window's own, and no list.
+    $s = Get-WinRect ([W]::FindWindowEx($script:main, [IntPtr]::Zero, 'RexStatus', [NullString]::Value))
+    & $move ([int](($s.L + $s.R) / 2)) ([int](($s.T + $s.B) / 2))
+    $before = & $fills $rows $none; $plain = $before[0]
+    & $move $x $y3
+    $over = & $fills $rows $lit; $hover = $over[2]
+    $one = $hover -ne $plain -and $hover -notlike '*+*' -and @($over | Where-Object { $_ -eq $plain }).Count -eq 4
+    $side = (Read-Rows $list 3).Side
+    # With the row's info tip up: from here the list then answers LVM_HITTEST with that row (LVHT_NOWHERE) below the rows.
+    $tt = [W]::SendMessage($list, 0x104E, [IntPtr]::Zero, [IntPtr]::Zero)
+    $tip = Wait-Until { [W]::IsWindowVisible($tt) } 4000
+    & $move $x $below
+    $after = & $fills $rows $none
+    # Enough rows to scroll: three up at one wheel notch, sent to the list and not to the pointer; then back to the top.
+    foreach ($n in 10..60) { [IO.File]::WriteAllText((Join-Path $dir "d$n.txt"), 'x') }
+    $long = Wait-Until { (Get-Count $script:main) -eq 57 } 5000
+    $wheel = {
+      param($by)
+      $null = [W]::PostMessage($list, 0x20A, [IntPtr]($by -shl 16), [IntPtr](($y3 -shl 16) -bor $x))
+      $null = Wait-Until { ([int][W]::SendMessage($list, 0x1027, [IntPtr]::Zero, [IntPtr]::Zero) -gt 0) -eq ($by -lt 0) } 2000
+      [int][W]::SendMessage($list, 0x1027, [IntPtr]::Zero, [IntPtr]::Zero)
+    }
+    & $move ($x - 5) $y3
+    $litLong = & $fills $rows $lit
+    $top = & $wheel -120
+    # Row 3 is plain in its new place; the row that came under the pointer may be lit, no other.
+    $shown = @($top..($top + 7) | Where-Object { $_ -gt 0 -and $($r = [W]::ItemRect($list, $_); $y3 -lt $r.T -or $y3 -ge $r.B) })
+    $still = & $fills $shown $none; $now = @(Read-Rows $list ($top..($top + 7)) | ForEach-Object { $_ } | Where-Object { $_.Fill -ne $plain }).Count
+    $null = & $wheel 120
+    & $move $x $y3
+    $litLast = & $fills $rows $lit
+    # The front goes to the other window with the pointer still over row 3. Row 0, selected, pales in the same picture.
+    $sel = (Read-Rows $list 0).Fill
+    if (-not (Show-Back $dir)) { return @('SKIP', 'the other window could not come to the front') }
+    $away = & $fills (0..5) { param($f) $f[0] -ne $sel -and (& $none $f[1..5]) }
+    if (-not [W]::Ours($id, $x, $y3)) { return @('FAIL', 'the other window covers row 3: the check does not test what it says') }
+    $same = { param($f) @($f | Where-Object { $_ -ne $plain }).Count -eq 0 }
+    $bad = @(
+      if (-not (& $same $before)) { 'a row is lit before the pointer comes' }
+      if (-not $one -or $side -ne $hover) { 'the row under the pointer is not the one lit row, filled as one' }
+      if (-not $tip) { 'no info tip came up on the row, so leaving it with one was not tested' }
+      if (-not (& $same $after)) { 'a row stays lit with the pointer below the rows' }
+      if (-not $long -or $top -le 0 -or $litLong[2] -ne $hover) { 'the scroll part did not get a lit row and a scrolled list' }
+      elseif (-not (& $same $still)) { 'a row the pointer is not on stays lit after a scroll' }
+      if ($litLast[2] -ne $hover -or $away[0] -eq $sel) { 'the last part did not get a lit row and an inactive window' }
+      elseif (-not (& $same $away[1..5])) { 'a row stays lit with another window in front' }
+    )
+    $d = "row 3 plain $plain, under the pointer $hover (beside the icon $side; rows 1-5 $($over -join ' ')); info tip up=$tip, pointer below the rows: $($after -join ' '); row 3 $($litLong[2]), then the wheel to row $top, rows $($shown -join ','): $($still -join ' ') (lit, the one under the pointer included: $now); row 3 $($litLast[2]), then another window in front: $($away[1..5] -join ' ') (row 0 $sel -> $($away[0]))"
+    if ($bad.Count) { @('FAIL', "$($bad -join '; ') | $d") } else { @('PASS', $d) }
+  } catch {
+    if ($_.Exception.Message -notlike 'cut: *') { throw }
+    @('SKIP', $_.Exception.Message.Substring(5))
+  } finally { $null = [W]::SetCursorPos($old.X, $old.Y); Remove-Rows $dir }
 }
 
 if ($Screenshots) {

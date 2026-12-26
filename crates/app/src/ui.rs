@@ -9,7 +9,7 @@ use super::*;
 use rexplorer_core::i18n::{tr, trf};
 use crate::nav::{Target, cur, go, listing, source};
 use windows::Win32::Foundation::COLORREF;
-use windows::Win32::Graphics::Gdi::{COLOR_MENUTEXT, CreateCompatibleDC, DT_NOCLIP, DeleteDC, GdiFlush, GetSysColor, HBITMAP};
+use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, DT_NOCLIP, DeleteDC, GdiFlush, HBITMAP};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DrawTextW, EndPaint, FillRect, PAINTSTRUCT, SelectObject,
     SetBkMode, SetTextColor, TRANSPARENT,
@@ -213,7 +213,12 @@ pub(crate) unsafe fn sync_list_style_of(app: *mut App, list: HWND) {
     // LVIS_CUT: cut files show a faded icon (fill_dispinfo).
     SendMessageW(list, LVM_SETCALLBACKMASK, Some(WPARAM((LVIS_CUT.0 | if p.item_checkboxes { LVIS_STATEIMAGEMASK.0 } else { 0 }) as usize)), None);
     if p.item_checkboxes {
-        let checks = check_images(&(*app).theme, theme::text_dpi(GetDpiForWindow((*app).hwnd)) as i32);
+        let dpi = GetDpiForWindow((*app).hwnd);
+        let px = |v: i32| theme::muldiv(v, dpi as i32, 96);
+        // As big as the text, inside the row (14 px at 96 DPI in a compact one, clear of its focus ring); the room before
+        // it keeps it off the selection's edge.
+        let size = (16 * theme::text_dpi(dpi) as i32 / 96).min(views::row_px(dpi) - px(8));
+        let checks = check_images(&(*app).theme, size, px(8));
         let auto = HIMAGELIST(SendMessageW(list, LVM_SETIMAGELIST, Some(WPARAM(LVSIL_STATE as usize)), Some(LPARAM(checks.0))).0);
         if auto.0 != 0 && auto != checks {
             let _ = ImageList_Destroy(Some(auto));
@@ -222,38 +227,37 @@ pub(crate) unsafe fn sync_list_style_of(app: *mut App, list: HWND) {
 }
 
 /// The list's check box state images (1 unchecked, 2 checked) in the theme's colors: the system's stay light
-/// on the dark list, and keep their size at a larger text size. Pass the text DPI (`theme::text_dpi`).
-pub(crate) unsafe fn check_images(t: &Theme, dpi: i32) -> HIMAGELIST {
-    const KEY: u32 = 0x00FF_00FF;
-    let g = 16 * dpi / 96;
-    let il = ImageList_Create(g, g, ILC_COLOR32, 2, 0);
-    let glyphs = theme::icon_font(dpi as u32, 12);
+/// on the dark list, and keep their size at a larger text size. `g` px square, `lead` px of transparent room before it
+/// and one above: the list centers an image on the row's own (`views::ROW_PAD`), a pixel high.
+pub(crate) unsafe fn check_images(t: &Theme, g: i32, lead: i32) -> HIMAGELIST {
+    let il = ImageList_Create(lead + g, 1 + g, ILC_COLOR32, 2, 0);
+    let glyphs = theme::icon_font(96, g * 3 / 4);
     let dc = CreateCompatibleDC(None);
-    let radius = 4 * dpi / 96;
-    let r = RECT { left: 0, top: 0, right: g, bottom: g };
+    let r = RECT { left: lead, top: 1, right: lead + g, bottom: 1 + g };
     for on in [false, true] {
-        let Some((bmp, bits)) = views::dib(g, g) else { continue };
+        let Some((bmp, bits)) = views::dib(lead + g, 1 + g) else { continue };
         let old = SelectObject(dc, bmp.into());
-        let key = windows::Win32::Graphics::Gdi::CreateSolidBrush(COLORREF(KEY));
-        FillRect(dc, &r, key);
-        let _ = DeleteObject(key.into());
+        let ink = if on { t.accent } else { t.secondary_text };
+        let b = windows::Win32::Graphics::Gdi::CreateSolidBrush(COLORREF(ink));
+        FillRect(dc, &r, b);
+        let _ = DeleteObject(b.into());
         if on {
-            theme::fill_round(dc, &r, t.accent, radius);
             let old_font = SelectObject(dc, glyphs.into());
             SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, COLORREF(theme::on_selection(t, 0x00FF_FFFF)));
+            SetTextColor(dc, COLORREF(theme::on_accent(t)));
             let mut gr = r;
             DrawTextW(dc, &mut "\u{E73E}".encode_utf16().collect::<Vec<u16>>(), &mut gr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             SelectObject(dc, old_font);
-        } else {
-            theme::fill_round(dc, &r, t.secondary_text, radius);
-            theme::fill_round(dc, &RECT { left: 1, top: 1, right: g - 1, bottom: g - 1 }, KEY, (radius - 1).max(0));
         }
         let _ = GdiFlush();
-        // The key color becomes transparent, the rest opaque.
-        let px = std::slice::from_raw_parts_mut(bits as *mut u32, (g * g) as usize);
-        for p in px.iter_mut() {
-            *p = if *p & 0x00FF_FFFF == KEY { 0 } else { *p | 0xFF00_0000 };
+        // The box's shape is its alpha (an image list wants the colors multiplied by it): whole when checked, its 1 px
+        // edge when not.
+        let px = std::slice::from_raw_parts_mut(bits as *mut u32, ((lead + g) * (1 + g)) as usize);
+        for (i, p) in px.iter_mut().enumerate() {
+            let (x, y) = (i as i32 % (lead + g) - lead, i as i32 / (lead + g) - 1);
+            let (outer, inner) = if x < 0 || y < 0 { (0.0, 0.0) } else { theme::box_shares(x, y, g, g / 4, 1, t.contrast.is_some()) };
+            let a = if on { outer } else { outer - inner };
+            *p = theme::blend(0, *p & 0x00FF_FFFF, a) | ((a * 255.0).round() as u32) << 24;
         }
         SelectObject(dc, old);
         ImageList_Add(il, bmp, None);
@@ -518,15 +522,7 @@ pub(crate) unsafe fn paint(app: *mut App) {
     let f = (*app).search_field;
     if f.right > f.left {
         let dpi = GetDpiForWindow(hwnd);
-        theme::fill_round(dc, &f, t.surface, scale(8, dpi));
-        // A 1 px edge, the secondary text under the pointer, 2 px in the focus colour while the box has the focus.
-        let edge = RECT { right: f.right - 1, bottom: f.bottom - 1, ..f };
-        if GetFocus() == (*app).search {
-            theme::outline_round(dc, &edge, theme::focus_color(t, t.surface), scale(8, dpi), scale(2, dpi).max(1));
-        } else {
-            let hot = if (*app).search_hot { t.contrast.map_or(t.secondary_text, |c| c.hot) } else { theme::field_edge(t) };
-            theme::outline_round(dc, &edge, hot, scale(8, dpi), 1);
-        }
+        theme::field(dc, &f, t, (*app).search_hot, GetFocus() == (*app).search, dpi);
         let glyphs = theme::icon_font(dpi, 16);
         let old = SelectObject(dc, glyphs.into());
         SetBkMode(dc, TRANSPARENT);
@@ -647,7 +643,9 @@ pub(crate) unsafe fn popup(app: *mut App, entries: &[(usize, String)], checked: 
             let _ = AppendMenuW(menu, MF_STRING | mark, *id, PCWSTR(h.as_ptr()));
         }
     }
+    let drawn = crate::menu_draw::attach((*app).hwnd, menu, &(*app).theme, POINT { x, y });
     let picked = track(menu, (*app).hwnd, x, y);
+    drop(drawn);
     let _ = DestroyMenu(menu);
     picked
 }
@@ -714,14 +712,14 @@ impl Entry {
 /// can share the menu. Glyph bitmaps are pushed to `bitmaps`: delete them after the menu closes.
 pub(crate) unsafe fn build_menu(owner: HWND, entries: &[Entry], bitmaps: &mut Vec<HBITMAP>) -> HMENU {
     let Ok(menu) = CreatePopupMenu() else { return HMENU::default() };
-    insert_entries(owner, menu, entries, bitmaps);
+    insert_entries(owner, menu, 0, entries, bitmaps);
     menu
 }
 
-/// `build_menu`'s entries at the top of an existing `menu`.
-pub(crate) unsafe fn insert_entries(owner: HWND, menu: HMENU, entries: &[Entry], bitmaps: &mut Vec<HBITMAP>) {
+/// `build_menu`'s entries in an existing `menu`, from position `first` on.
+pub(crate) unsafe fn insert_entries(owner: HWND, menu: HMENU, first: u32, entries: &[Entry], bitmaps: &mut Vec<HBITMAP>) {
     for (pos, e) in entries.iter().enumerate() {
-        let at = pos as u32;
+        let at = first + pos as u32;
         if e.id == 0 && e.sub.is_empty() {
             let _ = InsertMenuW(menu, at, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
             continue;
@@ -735,7 +733,9 @@ pub(crate) unsafe fn insert_entries(owner: HWND, menu: HMENU, entries: &[Entry],
             build_menu(owner, &e.sub, bitmaps).0 as usize
         };
         let _ = InsertMenuW(menu, at, MF_BYPOSITION | flags, id, PCWSTR(text.as_ptr()));
+        // A contrast theme's highlight would hide a glyph drawn in one color.
         if e.glyph != 0
+            && !theme::high_contrast_on()
             && let Some(b) = glyph_bitmap(owner, e.glyph) {
                 bitmaps.push(b);
                 let mii = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_BITMAP, hbmpItem: b, ..Default::default() };
@@ -749,7 +749,9 @@ pub(crate) unsafe fn insert_entries(owner: HWND, menu: HMENU, entries: &[Entry],
 pub(crate) unsafe fn pick_entries(app: *mut App, entries: &[Entry], x: i32, y: i32) -> Option<usize> {
     let mut bitmaps = Vec::new();
     let menu = build_menu((*app).hwnd, entries, &mut bitmaps);
+    let drawn = crate::menu_draw::attach((*app).hwnd, menu, &(*app).theme, POINT { x, y });
     let picked = track(menu, (*app).hwnd, x, y);
+    drop(drawn);
     let _ = DestroyMenu(menu);
     for b in bitmaps {
         let _ = DeleteObject(b.into());
@@ -780,8 +782,7 @@ unsafe fn glyph_at(glyph: u16, dpi: u32) -> Option<HBITMAP> {
     let _ = DeleteObject(font.into());
     SelectObject(dc, old);
     let _ = DeleteDC(dc);
-    // The glyph takes the menu's text color: white on dark menus, the system's menu text otherwise.
-    let color = if theme::menus_dark() { 0x00FF_FFFF } else { GetSysColor(COLOR_MENUTEXT) };
+    let color = crate::menu_draw::ink();
     let (cr, cg, cb) = (color & 0xFF, (color >> 8) & 0xFF, (color >> 16) & 0xFF);
     let px = std::slice::from_raw_parts_mut(bits, (size * size * 4) as usize);
     for p in px.as_chunks_mut::<4>().0 {

@@ -581,7 +581,7 @@ unsafe fn menu_for(hwnd: HWND, list: HWND, at: At) {
     crate::theme::set_menu_theme(rexplorer_core::import_explorer::apps_use_dark());
     let mut bitmaps = Vec::new();
     if refs.is_empty() {
-        ui::insert_entries(hwnd, hmenu, &background_entries(&view), &mut bitmaps);
+        ui::insert_entries(hwnd, hmenu, 0, &background_entries(&view), &mut bitmaps);
     }
     take_foreground(hwnd);
     ACTIVE.with(|a| *a.borrow_mut() = Some(menu));

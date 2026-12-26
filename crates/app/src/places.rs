@@ -245,7 +245,8 @@ pub(crate) unsafe fn has_bar(app: *mut App, p: &crate::dual::PaneRef, i: usize) 
 }
 
 /// Paints the bar of the row `cd` is about, in the tile's empty first line: as wide as the text area, 12 px at 96 DPI,
-/// the used part in the accent (red below 10 % free), or in the text color with an outline in a contrast theme. A
+/// ending inside the
+/// selection's edge, the used part in the accent (red below 10 % free), or in the text color with an outline in a contrast theme. A
 /// mirrored (right to left) list paints it from the right on its own.
 pub(crate) unsafe fn draw_bar(app: *mut App, p: &crate::dual::PaneRef, cd: &NMLVCUSTOMDRAW) {
     use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect};
@@ -259,7 +260,7 @@ pub(crate) unsafe fn draw_bar(app: *mut App, p: &crate::dual::PaneRef, cd: &NMLV
     let (h, radius) = (12 * dpi / 96, 3 * dpi / 96);
     let line = (label.bottom - label.top) / 3;
     let top = label.top + line + (line - h) / 2;
-    let track = RECT { left: label.left, top, right: label.right - 4 * dpi / 96, bottom: top + h };
+    let track = RECT { left: label.left, top, right: label.right - 8 * dpi / 96, bottom: top + h };
     let selected = cd.nmcd.uItemState.0 & windows::Win32::UI::Controls::CDIS_SELECTED.0 != 0;
     let dc = cd.nmcd.hdc;
     match t.contrast {

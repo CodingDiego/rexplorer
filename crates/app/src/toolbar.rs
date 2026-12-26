@@ -570,16 +570,17 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
     let _ = DeleteObject(bg.into());
     SetBkMode(dc, TRANSPARENT);
     let old_font = SelectObject(dc, s.font.into());
-    let (radius, inner, m) = (scale(8, dpi), scale(6, dpi), scale(2, dpi));
-    // Each group's segment: one surface pill around its buttons.
-    for g in 0..s.groups {
+    let (radius, m) = (scale(6, dpi), scale(2, dpi));
+    // Each group's segment: one surface pill around its buttons, while any of them can be used.
+    let grouped = |g: Option<usize>| g.is_some() && s.buttons.iter().any(|b| b.group == g && b.enabled);
+    for g in (0..s.groups).filter(|&g| grouped(Some(g))) {
         let members: Vec<RECT> = (0..s.buttons.len()).filter(|&i| s.buttons[i].group == Some(g)).map(rect).collect();
         if let (Some(a), Some(z)) = (members.first(), members.last()) {
-            theme::fill_round(dc, &RECT { left: a.left, top: 0, right: z.right, bottom: ch }, t.surface, radius);
+            theme::item_fill(dc, &RECT { left: a.left, top: 0, right: z.right, bottom: ch }, t, t.background, t.surface, scale(8, dpi));
         }
     }
     let ui_font = if s.ui_font.is_invalid() { HFONT(GetStockObject(DEFAULT_GUI_FONT).0) } else { s.ui_font };
-    // The focused button's fill rectangle, corner radius and fill: its ring is drawn last.
+    // The focused button's rectangle, the colour around it and its fill: its ring is drawn last.
     let mut ring = None;
     for (i, b) in s.buttons.iter().enumerate() {
         let r = rect(i);
@@ -587,37 +588,37 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
             continue;
         }
         if b.is_separator() {
-            let (x, h) = ((r.left + r.right) / 2, ch * 6 / 10);
+            let w = scale(1, dpi).max(1);
+            let (x, h) = ((r.left + r.right - w) / 2, scale(18, dpi).min(ch));
             let line = CreateSolidBrush(COLORREF(t.border));
-            FillRect(dc, &RECT { left: x, top: (ch - h) / 2, right: x + scale(1, dpi).max(1), bottom: (ch + h) / 2 }, line);
+            FillRect(dc, &RECT { left: x, top: (ch - h) / 2, right: x + w, bottom: (ch - h) / 2 + h }, line);
             let _ = DeleteObject(line.into());
             continue;
         }
-        let fill = match (b.enabled, s.pressed == Some(i), s.hover == Some(i)) {
-            (true, true, true) => Some(theme::pressed(t)),
-            (true, _, true) => Some(theme::hover(t)),
-            _ if b.checked => Some(t.selection),
-            _ => None,
+        let hot = b.enabled && s.hover == Some(i);
+        let down = hot && s.pressed == Some(i);
+        let fr = RECT { left: r.left + m, top: r.top + m, right: r.right - m, bottom: r.bottom - m };
+        let parent = if grouped(b.group) { t.surface } else { t.background };
+        // A checked toggle keeps its fill and its mark under hover and press.
+        let fill = match (b.checked, down, hot) {
+            (true, ..) => theme::selected(t, hot, down),
+            (_, true, _) => theme::pressed(t),
+            (.., true) => theme::hover(t),
+            _ => parent,
         };
-        // Inside a segment the fill is inset on every side; a lone button's fill is the whole pill.
-        let (my, rad) = if b.group.is_some() { (m, inner) } else { (0, radius) };
-        let fr = RECT { left: r.left + m, top: r.top + my, right: r.right - m, bottom: r.bottom - my };
-        if let Some(c) = fill {
-            theme::fill_round(dc, &fr, c, rad);
-            if b.enabled && s.hover == Some(i) && s.pressed != Some(i) {
-                theme::hot_outline(dc, &fr, t, rad, dpi);
-            }
+        if b.checked || down {
+            theme::item_fill(dc, &fr, t, parent, fill, radius);
+        } else if hot {
+            theme::item_hover(dc, &fr, t, parent, radius, dpi);
         }
-        // A checked toggle keeps its mark under hover and press: a 2 px accent line along the fill's lower edge.
-        if b.checked {
-            let inset = scale(12, dpi).min((fr.right - fr.left) / 5);
-            let bar = RECT { left: fr.left + inset, top: fr.bottom - scale(2, dpi).max(1), right: fr.right - inset, bottom: fr.bottom };
-            theme::fill_round(dc, &bar, theme::on_selection(t, t.accent), 0);
+        let focused = s.focused && s.focus == i;
+        if b.checked && !focused {
+            theme::checked_mark(dc, &fr, theme::on_selection(t, t.accent), dpi);
         }
-        if s.focused && s.focus == i && b.is_item() {
-            ring = Some((fr, rad, fill.unwrap_or(if b.group.is_some() { t.surface } else { t.background })));
+        if focused {
+            ring = Some((fr, parent, fill));
         }
-        let lit = fill == Some(t.selection); // glyph on a selection fill (pressed is selection too in contrast)
+        let lit = b.checked || down; // glyph on a selection fill (pressed is selection too in contrast)
         let text = match t.contrast {
             Some(c) if !b.enabled => c.gray,
             _ if !b.enabled => theme::disabled_ink(t),
@@ -658,8 +659,8 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
         SelectObject(dc, s.font.into());
     }
     // The shared focus ring, last, on the focused button's own fill.
-    if let Some((fr, rad, fill)) = ring {
-        theme::focus_ring(dc, &fr, &s.theme, fill, rad, dpi);
+    if let Some((fr, parent, fill)) = ring {
+        theme::item_ring(dc, &fr, &s.theme, parent, fill, radius, dpi);
     }
     SelectObject(dc, old_font);
     let _ = BitBlt(wdc, 0, 0, cw, ch, Some(dc), 0, 0, SRCCOPY);
@@ -672,7 +673,9 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
 /// The button (not a separator or the spacer) under the mouse position in `lparam`.
 unsafe fn hit_at(hwnd: HWND, s: &State, lparam: LPARAM) -> Option<usize> {
     let (lefts, widths, _) = geometry(hwnd, s);
-    hit(lparam.0 as i16 as i32, &lefts, &widths).filter(|&i| s.buttons[i].is_item())
+    let mut rc = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rc); // a captured pointer may be above or below
+    hit(lparam.0 as i16 as i32, &lefts, &widths).filter(|&i| s.buttons[i].is_item() && (0..rc.bottom).contains(&((lparam.0 >> 16) as i16 as i32)))
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -793,7 +796,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         WM_LBUTTONDOWN => {
-            s.pressed = hit_at(hwnd, s, lparam).filter(|&i| s.buttons[i].enabled);
+            s.hover = hit_at(hwnd, s, lparam);
+            s.pressed = s.hover.filter(|&i| s.buttons[i].enabled);
             if let Some(i) = s.pressed {
                 SetCapture(hwnd);
                 if s.buttons[i].hold {
@@ -805,7 +809,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         // Held long enough: the menu instead of the click.
         WM_TIMER if wparam.0 == HOLD_TIMER => {
             let _ = KillTimer(Some(hwnd), HOLD_TIMER);
-            if let Some(i) = s.pressed.filter(|&i| s.buttons[i].hold) {
+            if let Some(i) = s.pressed.filter(|&i| s.buttons[i].hold && s.hover == Some(i)) {
                 s.pressed = None;
                 let _ = ReleaseCapture();
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1064,6 +1068,11 @@ mod tests {
             SendMessageW(tb, WM_LBUTTONUP, Some(WPARAM(0)), Some(first));
             assert_eq!(take(), [menu], "held: the menu, no click");
             assert_eq!(KEYED.take(), Some(false));
+            // Dragged off below the bar: neither the menu nor the click.
+            for (msg, at) in [(WM_LBUTTONDOWN, first), (WM_MOUSEMOVE, LPARAM(first.0 + (90 << 16))), (WM_TIMER, LPARAM(0)), (WM_LBUTTONUP, LPARAM(first.0 + (90 << 16)))] {
+                SendMessageW(tb, msg, Some(WPARAM(1)), Some(at));
+            }
+            assert_eq!(take(), []);
             // A button without a hold menu ignores the timer and clicks.
             SendMessageW(tb, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(second));
             SendMessageW(tb, WM_TIMER, Some(WPARAM(HOLD_TIMER)), None);
