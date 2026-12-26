@@ -26,8 +26,8 @@ pub(crate) struct Store {
     pending: Vec<Change>,
     /// tags.txt is from a newer rexplorer: nothing of it is shown and nothing is written to it.
     newer: bool,
-    /// The file's last write time when this window last read or wrote it (Some(None): not there); None: never read.
-    seen: Option<Option<SystemTime>>,
+    /// The file's last write time and length when this window last read or wrote it (Some(None): not there); None: never read.
+    seen: Option<Option<(SystemTime, u64)>>,
 }
 
 /// Why a change was not saved.
@@ -42,8 +42,9 @@ pub(crate) fn file() -> PathBuf {
     crate::session::folders_path().with_file_name("tags.txt")
 }
 
-fn modified(p: &Path) -> Option<SystemTime> {
-    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+/// The length too: two writes within one tick of the clock (about 16 ms) carry the same time.
+fn modified(p: &Path) -> Option<(SystemTime, u64)> {
+    std::fs::metadata(p).and_then(|m| Ok((m.modified()?, m.len()))).ok()
 }
 
 fn now() -> u64 {
@@ -410,6 +411,22 @@ mod tests {
         let after = std::fs::read(&p).unwrap();
         assert_eq!(b.commit_at(&p, mv()), Ok(false));
         assert_eq!(std::fs::read(&p).unwrap(), after);
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+
+    #[test]
+    fn a_write_in_the_same_clock_tick_is_still_seen() {
+        let p = temp("tick");
+        let (mut a, mut b) = (Store::default(), Store::default());
+        a.fresh_at(&p);
+        b.fresh_at(&p);
+        assert_eq!(a.commit_at(&p, vec![set("C:\\a.txt", "from-a")]), Ok(true));
+        let at = std::fs::metadata(&p).unwrap().modified().unwrap();
+        assert_eq!(b.commit_at(&p, vec![set("C:\\b.txt", "from-b")]), Ok(true));
+        // What a coarse clock does on its own: B's write carries the time of A's.
+        std::fs::File::options().write(true).open(&p).unwrap().set_modified(at).unwrap();
+        assert!(a.fresh_at(&p));
+        assert!(a.get("C:\\b.txt").is_some());
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
     }
 
