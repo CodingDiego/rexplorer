@@ -305,7 +305,9 @@ accessibility server through `access.rs` (`WM_ACC_ITEMS`), and so does the sugge
 suggestions under the address bar and the search box: a popup that never takes the keyboard; `main.rs`'s message
 loop hands it the boxes' keys before the accelerators), `RexConnect` (`connect.rs`, the connect
 dialog), `RexRenameSeveral` (`rename_dialog.rs`, Rename several) and `RexOptList` inside `RexFolderOptions` (`folder_options.rs`). The file list is a system list-view
-(`ICC_LISTVIEW_CLASSES`, `main.rs:424`) that `list.rs` draws and subclasses. Colors and metrics come from
+(`ICC_LISTVIEW_CLASSES`, `main.rs:424`) that `list.rs` draws and subclasses. The main window's popup menus are Windows'
+own with rows drawn by `menu_draw.rs`, a whole popup at a time: one owner-drawn row takes the visual style off every
+row of its popup, so a popup with a row that holds a shell extension's own data stays as Windows draws it. Colors and metrics come from
 `theme.rs`; text comes from `i18n.rs`.
 
 ## Settings, session and language

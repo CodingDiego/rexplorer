@@ -448,12 +448,16 @@ fn tile_parts(r: RECT, dpi: u32, line: i32, pinned: bool) -> [RECT; 3] {
     [RECT { left, top, right, bottom: top + line }, RECT { left, top: top + line + d(4), right, bottom: top + 2 * line + d(4) }, pin]
 }
 
-/// Left edge of each table column in `left..right`: the name takes 45%, the others share the rest.
-fn column_lefts(left: i32, right: i32, n: usize) -> Vec<i32> {
+/// Left edge of each table column in `left..right`: the name takes 45%, the others share the rest. The two after the
+/// name (date and type) get 112 px each, so they show whole: up to 64 from the name, which keeps at least 200.
+fn column_lefts(left: i32, right: i32, n: usize, dpi: u32) -> Vec<i32> {
     let w = right - left;
+    let d = |v: i32| scale(v, dpi);
     let name = w * 45 / 100;
     let rest = if n > 1 { (w - name) / (n as i32 - 1) } else { 0 };
-    (0..n).map(|i| if i == 0 { left } else { left + name + (i as i32 - 1) * rest }).collect()
+    let wide = n.saturating_sub(1).min(2) as i32;
+    let more = if wide > 0 { (d(112) - rest).min(d(64).min(name - d(200)) / wide).max(0) } else { 0 };
+    (0..n as i32).map(|i| if i == 0 { left } else { left + name - wide * more + (i - 1) * rest + (i - 1).min(wide) * more }).collect()
 }
 
 /// The table column under x, from the columns' left edges (`column_lefts`); None left of the first.
@@ -595,6 +599,8 @@ struct State {
     typed: String,
     typed_at: u32,
     hover: Option<usize>,
+    /// Another window is the active one: the selection is drawn paler.
+    inactive: bool,
     /// Client point of a left press on an entry (no Ctrl); a drag starts when the pointer leaves it.
     press: Option<(i32, i32)>,
     /// The already-selected entry whose name the current press landed on: a rename candidate.
@@ -691,6 +697,7 @@ pub fn create(parent: HWND, id: usize) -> Result<HWND> {
             typed: String::new(),
             typed_at: 0,
             hover: None,
+            inactive: false,
             press: None,
             again: None,
             rename_at: None,
@@ -720,6 +727,14 @@ pub fn create(parent: HWND, id: usize) -> Result<HWND> {
             Some(hinst),
             Some(st as *const c_void),
         )
+    }
+}
+
+/// The window is not the active one any more, or is again: the selection pales.
+pub unsafe fn set_inactive(hwnd: HWND, inactive: bool) {
+    if let Some(s) = unsafe { state(hwnd) } {
+        s.inactive = inactive;
+        let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
     }
 }
 
@@ -1080,7 +1095,7 @@ unsafe fn name_rect(hwnd: HWND, s: &State, e: usize) -> RECT {
         let name = tile_parts(r, raw, theme::line(raw), s.content.tiles[e].pinned)[0];
         (name.left, name.top, name.right, name.bottom)
     } else {
-        let cols = column_lefts(r.left, r.right, s.content.columns.len().max(1));
+        let cols = column_lefts(r.left, r.right, s.content.columns.len().max(1), theme::text_dpi(GetDpiForWindow(hwnd)));
         (r.left + sc(42), r.top + sc(4), cols.get(1).copied().unwrap_or(r.right) - sc(8), r.top + sc(26))
     };
     RECT { left, top: top - s.scroll, right, bottom: bottom - s.scroll }
@@ -1496,7 +1511,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // A click on a column title sorts by it, as Explorer's header does.
                 let h = l.header;
                 if x >= h.left && x < h.right && y >= h.top && y < h.bottom {
-                    if let Some(c) = column_at(&column_lefts(h.left, h.right, s.content.columns.len().max(1)), x).filter(|&c| c < s.content.columns.len()) {
+                    if let Some(c) = column_at(&column_lefts(h.left, h.right, s.content.columns.len().max(1), theme::text_dpi(GetDpiForWindow(hwnd))), x).filter(|&c| c < s.content.columns.len()) {
                         s.sort = Some(next_sort(s.sort, c, true));
                         resort(hwnd, s);
                     }
@@ -1740,31 +1755,27 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
     let dy = |r: RECT| RECT { top: r.top - s.scroll, bottom: r.bottom - s.scroll, ..r };
     let one = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
     let ui = ui_font(s);
-    let focused = GetFocus() == hwnd;
+    let focused = GetFocus() == hwnd && !s.inactive;
     let picked = |e: usize| s.selected.get(e) == Some(&true);
-    // Contrast: the keyboard focus is a rectangle, hover an outline, selection always the full HIGHLIGHT.
     let fill_for = |e: usize| -> Option<u32> {
         if picked(e) {
-            Some(if focused || t.contrast.is_some() { t.selection } else { theme::blend(t.selection, t.surface, 0.4) })
+            Some(if s.inactive { theme::selected_inactive(t) } else { theme::selected(t, s.hover == Some(e), false) })
         } else if s.hover == Some(e) {
             Some(theme::hover(t))
         } else {
             None
         }
     };
-    let hot = |dc: HDC, e: usize, r: &RECT, radius: i32| {
-        if s.hover == Some(e) && !picked(e) {
-            theme::hot_outline(dc, r, t, radius, dpi);
-        }
-        // The keyboard entry: the shared focus ring on its own fill, selected or not (a rectangle in a contrast theme).
+    let radius = scale(6, dpi);
+    let under = |dc: HDC, e: usize, r: &RECT| match fill_for(e) {
+        Some(c) if picked(e) => theme::item_fill(dc, r, t, t.surface, c, radius),
+        Some(_) => theme::item_hover(dc, r, t, t.surface, radius, dpi),
+        None => {}
+    };
+    // The keyboard entry's ring, over its content, on its own fill's edge.
+    let over = |dc: HDC, e: usize, r: &RECT| {
         if focused && s.pill.is_none() && s.focus == Some(e) {
-            if t.contrast.is_some() {
-                SetTextColor(dc, COLORREF(t.text));
-                SetBkColor(dc, COLORREF(t.surface));
-                let _ = DrawFocusRect(dc, r);
-            } else {
-                theme::focus_ring(dc, r, t, fill_for(e).unwrap_or(t.surface), radius, dpi);
-            }
+            theme::item_ring(dc, r, t, t.surface, fill_for(e).unwrap_or(t.surface), radius, dpi);
         }
     };
 
@@ -1782,11 +1793,8 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
         if r.bottom < 0 || r.top > ch {
             continue;
         }
-        if let Some(c) = fill_for(i) {
-            theme::fill_round(dc, &r, c, sc(8));
-        }
-        hot(dc, i, &r, sc(8));
-        let sel = |c: u32| if picked(i) { theme::on_selection(t, c) } else { c };
+        under(dc, i, &r);
+        let sel = |c: u32| if picked(i) { theme::on_selection(t, t.text) } else { c };
         let (icon, x) = (scale(40, dpi), r.left + scale(12, dpi));
         let iy = r.top + (r.bottom - r.top - icon) / 2;
         match s.icon(i) {
@@ -1810,6 +1818,7 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
             SelectObject(dc, s.fonts.small_glyph.into());
             text(dc, "\u{E718}", pin, one | DT_CENTER);
         }
+        over(dc, i, &r);
     }
 
     // The pills (the active one filled), the header, the rows.
@@ -1817,26 +1826,21 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
     for (i, (p, (f, label, _))) in l.pills.iter().zip(PILLS).enumerate() {
         let p = dy(*p);
         let on = f == s.filter;
+        let at = focused && s.pill == Some(i);
         if on {
-            theme::fill_round(dc, &p, t.selection, (p.bottom - p.top) / 2);
-            // The active filter's mark beside its fill: a 2 px accent line along the lower edge.
-            let inset = sc(12).min((p.right - p.left) / 5).max((p.bottom - p.top) / 2);
-            theme::fill_round(dc, &RECT { left: p.left + inset, top: p.bottom - sc(2).max(1), right: p.right - inset, bottom: p.bottom }, theme::on_selection(t, t.accent), 0);
+            theme::item_fill(dc, &p, t, t.surface, t.selection, radius);
+            if !at {
+                theme::checked_mark(dc, &p, theme::on_selection(t, t.accent), dpi);
+            }
         }
         SetTextColor(dc, COLORREF(if on { theme::on_selection(t, t.text) } else { t.secondary_text }));
         text(dc, tr(label), p, one | DT_CENTER);
-        if focused && s.pill == Some(i) {
-            if t.contrast.is_some() {
-                SetTextColor(dc, COLORREF(t.text));
-                SetBkColor(dc, COLORREF(t.surface));
-                let _ = DrawFocusRect(dc, &RECT { left: p.left + 1, top: p.top + 1, right: p.right - 1, bottom: p.bottom - 1 });
-            } else {
-                theme::focus_ring(dc, &p, t, if on { t.selection } else { t.surface }, (p.bottom - p.top) / 2, dpi);
-            }
+        if at {
+            theme::item_ring(dc, &p, t, t.surface, if on { t.selection } else { t.surface }, radius, dpi);
         }
     }
     let header = dy(l.header);
-    let cols = column_lefts(header.left, header.right, s.content.columns.len().max(1));
+    let cols = column_lefts(header.left, header.right, s.content.columns.len().max(1), theme::text_dpi(dpi));
     let col_right = |c: usize| cols.get(c + 1).copied().unwrap_or(header.right) - sc(8);
     SetTextColor(dc, COLORREF(t.secondary_text));
     for (c, title) in s.content.columns.iter().enumerate() {
@@ -1860,11 +1864,8 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
             continue;
         }
         let pill = RECT { top: r.top + sc(1), bottom: r.bottom - sc(1), ..r };
-        if let Some(c) = fill_for(n + i) {
-            theme::fill_round(dc, &pill, c, sc(6));
-        }
-        hot(dc, n + i, &pill, sc(6));
-        let sel = |c: u32| if picked(n + i) { theme::on_selection(t, c) } else { c };
+        under(dc, n + i, &pill);
+        let sel = |c: u32| if picked(n + i) { theme::on_selection(t, t.text) } else { c };
         let (icon, x) = (scale(20, dpi), r.left + sc(12));
         if let Some(b) = s.icon(n + i) {
             draw_bitmap(dc, b, x, r.top + (r.bottom - r.top - icon) / 2, icon);
@@ -1878,9 +1879,10 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
         for (c, cell) in e.cells.iter().enumerate().take(cols.len().saturating_sub(1)) {
             text(dc, cell, RECT { left: cols[c + 1], right: col_right(c + 1), ..r }, one);
         }
+        over(dc, n + i, &pill);
     }
 
-    theme::paint_card_corners(hwnd, hwnd, dc, t.background);
+    theme::paint_card_corners(hwnd, hwnd, dc, t.background, None);
     let _ = BitBlt(wdc, 0, 0, cw, ch, Some(dc), 0, 0, SRCCOPY);
     SelectObject(dc, old_bmp);
     let _ = DeleteObject(bmp.into());
@@ -2110,7 +2112,11 @@ mod tests {
         assert_eq!((k(6, VK_DOWN), k(7, VK_UP), k(7, VK_DOWN), k(8, VK_UP), k(8, VK_DOWN)), (Some(7), Some(6), Some(8), Some(7), Some(8)));
         // The first table row goes up to the first tile of the last row of tiles.
         assert_eq!(step(9, 6, 3, Some(6), VK_UP), Some(3));
-        assert_eq!(column_lefts(0, 1000, 4), [0, 450, 633, 816]);
+        assert_eq!(column_lefts(0, 1000, 4, 96), [0, 450, 633, 816]);
+        assert_eq!(column_lefts(0, 800, 6, 96), [0, 312, 424, 536, 624, 712], "date and type get 112 each from the name");
+        assert_eq!(column_lefts(0, 460, 4, 96), [0, 201, 288, 375], "which keeps 200");
+        assert_eq!(column_lefts(0, 400, 4, 96)[1], 180, "and gives nothing when it has less");
+        assert_eq!(column_lefts(0, 400, 1, 96), [0], "alone it gives nothing");
     }
 
     static LAST: std::sync::Mutex<Vec<(u32, usize)>> = std::sync::Mutex::new(Vec::new());

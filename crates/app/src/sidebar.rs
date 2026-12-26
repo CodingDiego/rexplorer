@@ -157,6 +157,8 @@ struct State {
     typed: String,
     typed_at: u32,
     hover: Option<usize>,
+    /// Another window is the active one: the current place is drawn paler.
+    inactive: bool,
     pressed: Option<usize>,
     tracking: bool,
     scroll: i32,
@@ -235,6 +237,7 @@ pub fn create(parent: HWND, id: usize) -> Result<HWND> {
             typed: String::new(),
             typed_at: 0,
             hover: None,
+            inactive: false,
             pressed: None,
             tracking: false,
             scroll: 0,
@@ -260,6 +263,14 @@ pub fn create(parent: HWND, id: usize) -> Result<HWND> {
             Some(hinst),
             Some(st as *const c_void),
         )
+    }
+}
+
+/// The window is not the active one any more, or is again: the current place pales.
+pub unsafe fn set_inactive(hwnd: HWND, inactive: bool) {
+    if let Some(s) = unsafe { state(hwnd) } {
+        s.inactive = inactive;
+        let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
     }
 }
 
@@ -624,7 +635,7 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
     let old_font = SelectObject(dc, font.into());
     let sc = |v: i32| scale(v, dpi);
     let (inset, icon) = (sc(INSET), sc(16));
-    let focused = GetFocus() == hwnd;
+    let focused = GetFocus() == hwnd && !s.inactive;
     for (i, row) in s.rows.iter().enumerate() {
         let Some(r) = s.rects.get(i) else { break };
         let (top, bottom) = (r.top - s.scroll, r.bottom - s.scroll);
@@ -640,16 +651,20 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
             DrawTextW(dc, &mut text, &mut hr, f);
             SelectObject(dc, font.into());
         }
-        let pill = RECT { left: inset, top, right: cw - inset, bottom };
-        let mut fill = t.background;
-        if s.selected == Some(i) {
-            fill = t.selection;
-            theme::fill_round(dc, &pill, fill, sc(6));
-            theme::selection_mark(dc, pill.left + (inset - sc(3)) / 2, top, bottom, t, dpi);
-        } else if s.hover == Some(i) {
-            fill = theme::hover(t);
-            theme::fill_round(dc, &pill, fill, sc(6));
-            theme::hot_outline(dc, &pill, t, sc(6), dpi);
+        // One silhouette, as a file's row: the current place fills it, the keyboard focus follows its edge.
+        let (gap, radius) = (theme::muldiv(1, dpi as i32, 96), theme::muldiv(6, dpi as i32, 96));
+        let pill = RECT { left: inset, top: top + gap, right: cw - inset, bottom: bottom - gap };
+        let (on, hot) = (s.selected == Some(i), s.hover == Some(i));
+        let fill = match (on, hot) {
+            (true, _) if s.inactive => theme::selected_inactive(t),
+            (true, hot) => theme::selected(t, hot, false),
+            (false, true) => theme::hover(t),
+            _ => t.background,
+        };
+        if on {
+            theme::item_fill(dc, &pill, t, t.background, fill, radius);
+        } else if hot {
+            theme::item_hover(dc, &pill, t, t.background, radius, dpi);
         }
         if let Some(h) = row.icon {
             let _ = DrawIconEx(dc, pill.left + inset, top + (bottom - top - icon) / 2, h, icon, icon, 0, None, DI_NORMAL | DI_NOMIRROR);
@@ -659,14 +674,14 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
             let mut pr = RECT { left: lr.right - icon, ..lr };
             lr.right = pr.left - inset / 2;
             SelectObject(dc, s.pin_font.into());
-            SetTextColor(dc, COLORREF(if s.selected == Some(i) { theme::on_selection(t, t.secondary_text) } else { t.secondary_text }));
+            SetTextColor(dc, COLORREF(if s.selected == Some(i) { theme::on_selection(t, t.text) } else { t.secondary_text }));
             DrawTextW(dc, &mut [0xE718], &mut pr, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
             SelectObject(dc, font.into());
         }
         SetTextColor(dc, COLORREF(if s.selected == Some(i) { theme::on_selection(t, t.text) } else { t.text }));
         theme::draw_text(dc, &row.label, &mut lr, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
         if focused && s.focus == Some(i) {
-            theme::focus_ring(dc, &pill, t, fill, sc(6), dpi);
+            theme::item_ring(dc, &pill, t, t.background, fill, radius, dpi);
         }
     }
     SelectObject(dc, old_font);

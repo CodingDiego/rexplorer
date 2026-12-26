@@ -21,7 +21,6 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Result, w};
 
-use crate::theme::fill_round;
 
 /// The user clicked crumb `index`.
 pub const CN_CRUMB: u32 = 0x9011;
@@ -130,7 +129,6 @@ struct State {
     text: u32,
     secondary: u32,
     selection: u32,
-    hover_fill: u32,
     accent: u32,
     /// Some while a Windows contrast theme is on.
     contrast: Option<Contrast>,
@@ -187,7 +185,6 @@ pub fn create(parent: HWND, id: usize) -> Result<HWND> {
             text: t.text,
             secondary: t.secondary_text,
             selection: t.selection,
-            hover_fill: crate::theme::hover(&t),
             accent: t.accent,
             contrast: t.contrast,
             theme: t.clone(),
@@ -231,7 +228,6 @@ pub fn set_theme(hwnd: HWND, t: &Theme) {
             s.text = t.text;
             s.secondary = t.secondary_text;
             s.selection = t.selection;
-            s.hover_fill = crate::theme::hover(t);
             s.accent = t.accent;
             s.contrast = t.contrast;
             s.theme = t.clone();
@@ -587,18 +583,10 @@ unsafe fn paint(hwnd: HWND, st: &mut State) {
         let old_bmp = SelectObject(mem, bmp.into());
         crate::rtl::match_dc(mem, hdc);
 
-        // The field: a surface pill with a 1 px edge, the secondary text under the pointer, a 2 px focus stroke while
-        // the address Edit over it has the focus. outline_round includes right and bottom: one pixel in keeps them in.
+        // The field; its focus stroke shows while the address Edit over it has the focus.
         let bg = CreateSolidBrush(COLORREF(st.background));
         FillRect(mem, &rc, bg);
-        fill_round(mem, &rc, st.surface, s(8));
-        let edge = RECT { right: cw - 1, bottom: ch - 1, ..rc };
-        if st.edit_focus {
-            crate::theme::outline_round(mem, &edge, crate::theme::focus_color(&st.theme, st.surface), s(8), s(2).max(1));
-        } else {
-            let hot = if st.tracking { st.contrast.map_or(st.secondary, |c| c.hot) } else { crate::theme::field_edge(&st.theme) };
-            crate::theme::outline_round(mem, &edge, hot, s(8), 1);
-        }
+        crate::theme::field(mem, &rc, &st.theme, st.tracking, st.edit_focus, dpi as u32);
 
         let text_font = if st.font.is_invalid() { HFONT(GetStockObject(DEFAULT_GUI_FONT).0) } else { st.font };
         let glyph = glyph_font(mem, s(12));
@@ -641,16 +629,15 @@ unsafe fn paint(hwnd: HWND, st: &mut State) {
             .collect();
         sync_tips(hwnd, st, trimmed);
 
-        // Each crumb is its own pill, 28 px in the 32 px field (both grow with the text size): hover fill, the
-        // current folder (last crumb) in the selection color.
-        let top = (ch - ch * 28 / 32) / 2;
-        let (bottom, origin) = (top + ch * 28 / 32, st.origin);
+        // Each crumb is its own pill, 3 px inside the field's edges: hover fill, the current folder (last crumb) in the
+        // selection color.
+        let (top, bottom, origin) = (s(3), ch - s(3), st.origin);
         let at = |r: &RECT| RECT { left: r.left + origin, top, right: r.right + origin, bottom };
         let first = st.layout.first_visible;
         let last = st.crumbs.len().checked_sub(1);
         // The current folder is the semibold crumb; a contrast theme keeps its selection fill.
         if let (Some((c, _)), true) = (st.layout.items.last(), st.contrast.is_some()) {
-            fill_round(mem, &at(c), st.selection, s(6));
+            crate::theme::item_fill(mem, &at(c), &st.theme, st.surface, st.selection, s(6));
         }
         let hover_rect = match st.hover {
             Hit::Crumb(i) if i >= first && Some(i) != last => st.layout.items.get(i - first).map(|(c, _)| at(c)),
@@ -659,10 +646,7 @@ unsafe fn paint(hwnd: HWND, st: &mut State) {
             _ => None,
         };
         if let Some(r) = hover_rect {
-            fill_round(mem, &r, st.hover_fill, s(6));
-            if let Some(c) = st.contrast {
-                crate::theme::outline_round(mem, &r, c.hot, s(6), (dpi / 96).max(1));
-            }
+            crate::theme::item_hover(mem, &r, &st.theme, st.surface, s(6), dpi as u32);
         }
 
         let flags = DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX;
@@ -690,10 +674,10 @@ unsafe fn paint(hwnd: HWND, st: &mut State) {
             DrawTextW(mem, &mut wide(&chevron), &mut kr, flags);
         }
 
-        if st.focused
+        if st.focused && !st.edit_focus
             && let Some((c, _)) = st.focus.checked_sub(first).and_then(|k| st.layout.items.get(k)) {
                 let fill = if st.contrast.is_some() && st.focus + 1 == st.crumbs.len() { st.selection } else { st.surface };
-                crate::theme::focus_ring(mem, &at(c), &st.theme, fill, s(6), dpi as u32);
+                crate::theme::item_ring(mem, &at(c), &st.theme, st.surface, fill, s(6), dpi as u32);
             }
 
         SelectObject(mem, old_font);
