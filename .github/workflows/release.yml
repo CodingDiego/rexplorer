@@ -4,7 +4,8 @@ on:
   push:
     tags: ["v*"]
 
-# Actions are pinned to a commit; the comment names its tag. Only the publish job can write.
+# Actions are pinned to a commit; the comment names its tag. Only the attest job can sign and only the publish job
+# can write, and neither runs anything this repository built.
 permissions:
   contents: read
 
@@ -14,9 +15,18 @@ jobs:
     env:
       TAG: ${{ github.ref_name }}
     steps:
+      # The whole history, for the step below.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          fetch-depth: 0
+      # A tag can be pushed on any commit, and the attestation would vouch for it all the same: only what is on
+      # master is built, attested and published. First, so such a tag stops here, in seconds and with a read-only token.
+      - name: The tag is on master
+        shell: pwsh
+        run: |
+          git merge-base --is-ancestor $env:GITHUB_SHA origin/master
+          if ($LASTEXITCODE) { throw "the commit of $env:TAG ($env:GITHUB_SHA) is not on origin/master: nothing is built or published" }
       # Pinned so a tag rebuilds to the same bytes; bump on purpose, together with the clippy job in ci.yml.
       - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
         with:
@@ -109,6 +119,14 @@ jobs:
             foreach ($f in "$d.zip", "$d/rexplorer.exe", "$d.exe", $setup) { "{0}  {1}" -f (Get-FileHash $f -Algorithm SHA256).Hash.ToLower(), $f }
           }
           $sums | Set-Content -Encoding ascii SHA256SUMS.txt
+      # The provenance check "Update now" makes (crates/core/src/attest.rs), as a program for the verify job, which
+      # has no toolchain. Built for this runner from the tagged source; not a release file, so in its own artifact.
+      - name: Build the provenance verifier
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p rexplorer-core --example verify_release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item target\release\examples\verify_release.exe verify-release.exe
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-files
@@ -118,6 +136,11 @@ jobs:
             rexplorer-*-x64.exe
             rexplorer-*-arm64.exe
             SHA256SUMS.txt
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verifier
+          path: verify-release.exe
           if-no-files-found: error
 
   # The packed exes before anything is published, on every hosted Windows image (#32). x64 on Windows Server 2025:
@@ -156,24 +179,26 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts\smoke.ps1 ${{ matrix.args }} -Exe $exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
-  publish:
+  # Publishing is three jobs, so that no job both holds a token that can write or sign and runs something this
+  # repository built (a compromised build dependency would otherwise get the release identity or write access through
+  # the verifier): attest signs and runs only the pinned action; verify runs the repository's verifier with a
+  # read-only token; publish creates the release and runs only gh.
+  attest:
     needs: [build, smoke]
     runs-on: windows-latest
     permissions:
-      contents: write
+      contents: read
       id-token: write
       attestations: write
     env:
       TAG: ${{ github.ref_name }}
     steps:
-      # For .github/release-notes.md and gh's repository; no build runs here.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
+      # No checkout: nothing of the repository is here but the files the build job made, as data.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-files
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        id: attest
         with:
           subject-path: |
             rexplorer-*-x64.zip
@@ -181,6 +206,104 @@ jobs:
             rexplorer-*-x64.exe
             rexplorer-*-arm64.exe
             SHA256SUMS.txt
+      # The bundle the step above made becomes a release file, rexplorer-<version>.sigstore.json: "Update now" installs
+      # an exe only with it (crates/core/src/update.rs). It is not listed in SHA256SUMS.txt, whose lines releases
+      # 1.2.0 to 1.4.1 read strictly. Saved once, here: the verify job checks this artifact and the publish job uploads
+      # the same one.
+      - name: Provenance bundle
+        shell: pwsh
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          $out = "rexplorer-$($env:TAG.TrimStart('v')).sigstore.json"
+          # One attestation for all the files: one line, one JSON object.
+          $lines = @([IO.File]::ReadAllText($env:BUNDLE) -split "`r?`n" | Where-Object { $_ -ne '' })
+          if ($lines.Count -ne 1) { throw "$env:BUNDLE has $($lines.Count) lines, expected the one bundle" }
+          if ($lines[0][0] -ne '{' -or -not ($lines[0] | ConvertFrom-Json).mediaType) { throw "$env:BUNDLE is not a bundle" }
+          [IO.File]::WriteAllText((Join-Path $PWD $out), $lines[0] + "`n", (New-Object Text.UTF8Encoding $false))
+          if ((Get-Item $out).Length -gt 256KB) { throw "$out is $((Get-Item $out).Length) bytes, over the 256 KiB the app reads" }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bundle
+          path: rexplorer-*.sigstore.json
+          if-no-files-found: error
+
+  # Before anything is published, the verifier built from this tag must take both exes with the bundle and refuse a
+  # changed one: a Sigstore format or key change stops the release here, instead of publishing one that no installed
+  # copy would accept. This is the one job after the build that runs the repository's code, so it can write nothing.
+  verify:
+    needs: attest
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bundle
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verifier
+          path: verifier
+      - name: The verifier accepts the release
+        shell: pwsh
+        run: |
+          $v = $env:TAG.TrimStart('v')
+          $bundle = "rexplorer-$v.sigstore.json"
+          # The test the Publish step makes: what skips the full check below is never published as the latest release.
+          if ($v.Contains('-')) {
+            # A pre-release is never offered by "Update now", and the verifier takes plain versions only. Asked for
+            # the version this tag leads to, it must get as far as the certificate's tag and refuse there: the bundle's
+            # shape, the log's timestamp and the certificate have then passed on a real run. So a release candidate's
+            # tag shows whether the real tag will pass, before a tag that cannot be moved is spent on it.
+            $base = $v -replace '-.*$', ''
+            $said = (& verifier\verify-release.exe $base x64 "rexplorer-$v-x64.exe" $bundle | Out-String).Trim()
+            if ($LASTEXITCODE -ne 1 -or $said -notmatch '^refused \(Identity\)') { throw "for the pre-release $env:TAG the verifier should refuse $base for its identity; it said (exit $LASTEXITCODE): $said" }
+            Write-Host "as expected for a pre-release, $said"
+            exit 0
+          }
+          foreach ($arch in 'x64', 'arm64') {
+            $exe = "rexplorer-$v-$arch.exe"
+            & verifier\verify-release.exe $v $arch $exe $bundle
+            if ($LASTEXITCODE) { throw "$bundle does not prove $exe (exit $LASTEXITCODE): nothing is published" }
+            # The setup exe is the same bytes under another name; it is what a new user downloads.
+            if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne (Get-FileHash "rexplorer-setup-$v-$arch.exe" -Algorithm SHA256).Hash) { throw "rexplorer-setup-$v-$arch.exe differs from $exe" }
+          }
+          # And the verifier refuses: the same exe with one byte changed, and the x64 exe as the arm64 one.
+          $bytes = [IO.File]::ReadAllBytes((Join-Path $PWD "rexplorer-$v-x64.exe"))
+          $bytes[$bytes.Length / 2] = $bytes[$bytes.Length / 2] -bxor 1
+          $changed = Join-Path $env:RUNNER_TEMP 'changed.exe'
+          [IO.File]::WriteAllBytes($changed, $bytes)
+          & verifier\verify-release.exe $v x64 $changed $bundle
+          if ($LASTEXITCODE -ne 1) { throw "the verifier did not refuse a changed exe (exit $LASTEXITCODE)" }
+          & verifier\verify-release.exe $v arm64 "rexplorer-$v-x64.exe" $bundle
+          if ($LASTEXITCODE -ne 1) { throw "the verifier did not refuse the x64 exe as the arm64 one (exit $LASTEXITCODE)" }
+          # The runner ends a step with the last program's exit code, here the refusal that was wanted.
+          exit 0
+
+  publish:
+    needs: verify
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      # For .github/release-notes.md and gh's repository; nothing of the repository runs here, only gh.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+      # The bundle the verify job checked: the same artifact, never made again.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bundle
       - name: Publish
         shell: pwsh
         env:
@@ -189,4 +312,4 @@ jobs:
           $v = $env:TAG.TrimStart('v')
           # A pre-release tag (v1.0.0-rc.1) is never "latest": the update notice and the winget manifests follow latest.
           $pre = if ($v.Contains('-')) { '--prerelease', '--latest=false' } else { @() }
-          gh release create $env:TAG "rexplorer-$v-x64.zip" "rexplorer-$v-arm64.zip" "rexplorer-$v-x64.exe" "rexplorer-$v-arm64.exe" "rexplorer-setup-$v-x64.exe" "rexplorer-setup-$v-arm64.exe" SHA256SUMS.txt --title "rexplorer $env:TAG" --notes-file .github/release-notes.md --verify-tag @pre
+          gh release create $env:TAG "rexplorer-$v-x64.zip" "rexplorer-$v-arm64.zip" "rexplorer-$v-x64.exe" "rexplorer-$v-arm64.exe" "rexplorer-setup-$v-x64.exe" "rexplorer-setup-$v-arm64.exe" SHA256SUMS.txt "rexplorer-$v.sigstore.json" --title "rexplorer $env:TAG" --notes-file .github/release-notes.md --verify-tag @pre
