@@ -5428,7 +5428,8 @@ Run-Check 'dual-compare' {
 # Sync (CMD_SYNC 121, Ctrl+F9), first to second: the plan rows over MSAA, Run, the second folder then holds what the
 # first had newer or alone (whole folder copied, the older file replaced), what was only in the second is still there,
 # the clash is skipped; Ctrl+Z (63) puts the second folder back as it was, the replaced file's own bytes included.
-function Get-Tree($dir) { @(Get-ChildItem -LiteralPath $dir -Recurse -Force | Sort-Object FullName | ForEach-Object { $r = $_.FullName.Substring($dir.Length + 1); if ($_.PSIsContainer) { "$r\" } else { "$r=$([IO.File]::ReadAllText($_.FullName))" } }) -join ', ' }
+# A file the sync or its undo moves between the listing and the read reads as "?": the caller waits and reads again.
+function Get-Tree($dir) { @(Get-ChildItem -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue | Sort-Object FullName | ForEach-Object { $r = $_.FullName.Substring($dir.Length + 1); if ($_.PSIsContainer) { "$r\" } else { "$r=$(try { [IO.File]::ReadAllText($_.FullName) } catch { '?' })" } }) -join ', ' }
 Run-Check 'dual-sync' {
   $a = Join-Path $env:TEMP "rexplorer-smoke-sync-a-$PID"; $b = Join-Path $env:TEMP "rexplorer-smoke-sync-b-$PID"
   New-Item -ItemType Directory -Path $a, $b, (Join-Path $a 'sub'), (Join-Path $b 'x') -Force | Out-Null
