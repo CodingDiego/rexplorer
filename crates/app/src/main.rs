@@ -30,6 +30,7 @@ mod instance;
 mod keys;
 mod list;
 mod mailbox;
+mod menu_draw;
 mod nav;
 mod own_cols;
 mod palette;
@@ -434,6 +435,9 @@ pub(crate) struct App {
     tags: tags::Store,
     /// Handlers running for the window and its lists (`dual::Enter`): over one, a handler is pumping messages.
     depth: u32,
+    /// Another window is the active one: selections pale. A popup menu has the keyboard: the lists show no focus.
+    inactive: bool,
+    in_menu: bool,
     /// Which of the skeleton's two shades is showing.
     pulse: bool,
     /// A `--new-window` window: it saves no session, placement or recents, so the first window's stay.
@@ -671,6 +675,8 @@ fn main() -> Result<()> {
             dual: None,
             tags: tags::Store::default(),
             depth: 0,
+            inactive: false,
+            in_menu: false,
             pulse: false,
             secondary: args.new_window,
             // Never `--elevated`, nor a test run's scratch registry (the smoke script's, cargo test's): neither may come back.
@@ -989,6 +995,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // Another window may have tagged something meanwhile.
                 tags::fresh(app);
             }
+            (*app).inactive = (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE;
+            list::repaint_states(app);
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        WM_ENTERMENULOOP | WM_EXITMENULOOP => {
+            (*app).in_menu = msg == WM_ENTERMENULOOP;
+            list::repaint_states(app);
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
         WM_DEVICECHANGE => {
@@ -1301,12 +1314,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
         }
         WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR => {
-            if let Some(menu) = &(*app).active_menu
-                && let Some(result) = menu.handle_message(msg, wparam, lparam) {
-                    return result;
-                }
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
+            return menu_draw::on_message(hwnd, msg, wparam, lparam, || (*app).active_menu.as_ref().and_then(|m| m.handle_message(msg, wparam, lparam)));
         }
+        WM_MENUSELECT | WM_UNINITMENUPOPUP => return menu_draw::on_message(hwnd, msg, wparam, lparam, || None),
         WM_DPICHANGED => {
             suggest_list::close(app);
             let r = &*(lparam.0 as *const RECT);

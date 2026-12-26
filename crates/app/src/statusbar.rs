@@ -330,17 +330,14 @@ unsafe fn paint(hwnd: HWND, st: &State) {
         let glyphs = crate::theme::icon_font(dpi, crate::theme::glyph_px() - 2);
         SelectObject(mem, glyphs.into());
         for (i, (r, &(_, _, _, glyph))) in button_rects(w, h, dpi).iter().zip(&BUTTONS).enumerate() {
-            let on = st.active == Some(i);
-            if on || st.hot == Some(i) {
-                crate::theme::fill_round(mem, r, if on { st.theme.selection } else { crate::theme::pressed(&st.theme) }, scale(4, dpi));
-            }
-            // The active view's mark beside its fill: a 2 px accent line along the lower edge.
+            let (on, hot, t) = (st.active == Some(i), st.hot == Some(i), &st.theme);
             if on {
-                let inset = scale(12, dpi).min((r.right - r.left) / 5);
-                let bar = RECT { left: r.left + inset, top: r.bottom - scale(2, dpi).max(1), right: r.right - inset, bottom: r.bottom };
-                crate::theme::fill_round(mem, &bar, crate::theme::on_selection(&st.theme, st.theme.accent), 0);
+                crate::theme::item_fill(mem, r, t, t.background, crate::theme::selected(t, hot, false), scale(4, dpi));
+                crate::theme::checked_mark(mem, r, crate::theme::on_selection(t, t.accent), dpi);
+            } else if hot {
+                crate::theme::item_hover(mem, r, t, t.background, scale(4, dpi), dpi);
             }
-            SetTextColor(mem, COLORREF(if on { crate::theme::on_selection(&st.theme, st.theme.text) } else { st.theme.secondary_text }));
+            SetTextColor(mem, COLORREF(if on { crate::theme::on_selection(t, t.text) } else if hot { t.text } else { t.secondary_text }));
             let mut gr = *r;
             let g = String::from_utf16_lossy(&[glyph]);
             crate::theme::draw_text(mem, &g, &mut gr, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);

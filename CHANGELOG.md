@@ -13,6 +13,12 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
   does. It did nothing before.
 - A program that adds the same command to the right-click menu in both the old and the Windows 11 way, as Acrobat does
   with "Convert to Adobe PDF", is listed once.
+- Menus are easier to read: the current entry is filled, with a clear ring when you move with the keys, instead of a
+  thin outline; icons, names and shortcuts line up, and rows have more room. A submenu another program fills, and a
+  dark menu taller than the screen, still look as Windows draws them, as do all menus in a contrast theme.
+- Menus and submenus no longer flicker, or flash light in the dark theme, for a moment as they open.
+- A file's right-click menu starts with Open and its group, as in Explorer; Copy SHA-256 and Tags and note come right
+  after.
 
 ## 1.4.1 - 2026-12-22
 

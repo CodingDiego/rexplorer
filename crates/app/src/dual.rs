@@ -738,10 +738,10 @@ pub(crate) unsafe fn place(app: *mut App, card: RECT) -> RECT {
     body(if d.focused == Side::First { first } else { second })
 }
 
-/// WM_PAINT: each pane's caption (its folder's name; the focused one bold and in the accent colour, so it never relies
-/// on colour alone) and the focused list's outline.
+/// WM_PAINT: each pane's caption (its folder's name; the focused one bold, in the accent colour
+/// and with a mark under it, so it never relies on colour alone).
 pub(crate) unsafe fn paint(app: *mut App, dc: windows::Win32::Graphics::Gdi::HDC) {
-    use windows::Win32::Graphics::Gdi::{CreateFontIndirectW, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, GetObjectW, LOGFONTW, SelectObject, SetBkMode, SetTextColor, TRANSPARENT};
+    use windows::Win32::Graphics::Gdi::{CreateFontIndirectW, DT_CALCRECT, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, GetObjectW, LOGFONTW, SelectObject, SetBkMode, SetTextColor, TRANSPARENT};
     let Some(d) = on(app) else { return };
     let (focused, rects, other) = (d.focused, d.rects, d.other);
     let t = &(*app).theme;
@@ -763,14 +763,17 @@ pub(crate) unsafe fn paint(app: *mut App, dc: windows::Win32::Graphics::Gdi::HDC
         let old = SelectObject(dc, if on { bold.into() } else { font.into() });
         SetTextColor(dc, windows::Win32::Foundation::COLORREF(if on { accent } else { t.secondary_text }));
         let pad = 8 * dpi / 96;
-        let mut text = RECT { left: r.left + pad, top: r.top, right: r.right - pad, bottom: r.top + cap };
+        // The name keeps clear of the mark's 4 px at the caption's foot.
+        let strip = RECT { left: r.left + pad, top: r.top, right: r.right - pad, bottom: r.top + cap };
+        let mut text = RECT { bottom: strip.bottom - 4 * dpi / 96, ..strip };
         theme::draw_text(dc, &name, &mut text, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-        SelectObject(dc, old);
         if on {
-            let w = (2 * dpi / 96).max(2);
-            let body = RECT { left: r.left - w, top: r.top + cap - w, right: r.right + w, bottom: r.bottom + w };
-            theme::outline_round(dc, &body, accent, theme::card_radius(dpi as u32) + w, w);
+            // Centred under the name, 2 px clear of the list's card.
+            let mut m = text;
+            theme::draw_text(dc, &name, &mut m, DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX);
+            theme::checked_mark(dc, &RECT { right: m.right.min(strip.right).max(strip.left), ..strip }, accent, dpi as u32);
         }
+        SelectObject(dc, old);
     }
     let _ = windows::Win32::Graphics::Gdi::DeleteObject(bold.into());
 }

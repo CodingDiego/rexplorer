@@ -90,6 +90,11 @@ impl View {
         }
     }
 
+    /// An icon view: the name is under the image.
+    pub fn has_captions(self) -> bool {
+        self.px() > 0 && !matches!(self, View::Tiles | View::Content)
+    }
+
     const COMMANDS: [(View, u16); 9] = [
         (View::Details, CMD_VIEW1),
         (View::Icons, CMD_VIEW1 + 1),
@@ -134,6 +139,29 @@ fn content_width(client: i32, scrollbar: i32, dpi: i32) -> i32 {
     (client - scrollbar - 8 * dpi / 96).max(100 * dpi / 96)
 }
 
+/// Transparent room a small icon has in its image slot, before and after it (96-DPI pixels), and a tile's 48 px one:
+/// the list paints a row's icon flush with the row's edge, so the room between the selection's edge and the icon is
+/// part of the image.
+const ICON_LEAD: i32 = 8;
+const ICON_TRAIL: i32 = 4;
+
+/// The label's least width in an icon view, and the room above the icon, between it and the label, and under the
+/// label's last line (96-DPI pixels).
+const LABEL_MIN: i32 = 88;
+pub(crate) const ICON_DROP: i32 = 4;
+pub(crate) const LABEL_GAP: i32 = 4;
+pub(crate) const LABEL_FOOT: i32 = 4;
+/// What an icon view's image slot is taller than its image: the control's own bounds then reach as far as the shape drawn
+/// (the rooms above and the selection's edge), so it scrolls the whole of an item into view, the last row's too.
+pub(crate) const ICON_ROOM: i32 = 14;
+
+/// Distance between item origins in an icon view of `size` px images: the image and a label of up to two lines, with
+/// the room the selection's edge needs around both.
+fn icon_pitch(size: i32, dpi: u32) -> (i32, i32) {
+    let tdpi = theme::text_dpi(dpi) as i32;
+    ((size + 40 * tdpi / 96).max((LABEL_MIN + 16) * tdpi / 96), size + 2 * theme::line(dpi) + theme::muldiv(20, dpi as i32, 96))
+}
+
 /// Tells the tile view how many lines a tile has and, for Content, how wide it is. No-op in the other views.
 pub(crate) unsafe fn set_tile_info(app: *mut App) {
     let a = &*app;
@@ -143,17 +171,23 @@ pub(crate) unsafe fn set_tile_info(app: *mut App) {
     }
     let mut info = LVTILEVIEWINFO {
         cbSize: size_of::<LVTILEVIEWINFO>() as u32,
-        dwMask: LVTVIM_COLUMNS | LVTVIM_TILESIZE,
-        dwFlags: LVTVIF_AUTOSIZE,
+        dwMask: LVTVIM_COLUMNS | LVTVIM_TILESIZE | LVTVIM_LABELMARGIN,
+        dwFlags: LVTVIF_FIXEDHEIGHT,
         cLines: tile_columns(view, usize::MAX).len() as i32,
         ..Default::default()
     };
+    let dpi = GetDpiForWindow(a.hwnd);
+    // The control's own height leaves the 48 px icon no room inside the selection's edge.
+    let px = |v: i32| theme::muldiv(v, dpi as i32, 96);
+    let (least, lines) = if view == View::Content { (76, 4) } else { (60, 3) };
+    // Its text ends inside the selection's edge.
+    info.rcLabelMargin.right = px(8);
+    info.sizeTile.cy = px(least).max(lines * theme::line(dpi) + px(10));
     if tile_follows_width(app) {
-        let dpi = GetDpiForWindow(a.hwnd);
         let mut rc = RECT::default();
         let _ = GetClientRect(a.list, &mut rc);
         let width = content_width(rc.right, GetSystemMetricsForDpi(SM_CXVSCROLL, dpi), dpi as i32);
-        info.dwFlags = LVTVIF_FIXEDWIDTH;
+        info.dwFlags = LVTVIF_FIXEDSIZE;
         // Tiles: as wide as at 100 % for this text size, but never wider than the list.
         info.sizeTile.cx = if view == View::Content { width } else { width.min(TILE_WIDTH * theme::text_dpi(dpi) as i32 / 96) };
     }
@@ -217,6 +251,8 @@ pub(crate) struct Views {
     /// LVSIL_NORMAL list for the icon views; index 0 is the transparent placeholder.
     normal: HIMAGELIST,
     size: i32,
+    /// Where an image starts in its slot of `normal`, and the slot's width: tiles have room around the icon.
+    slot: (i32, i32),
     /// Image index per item of the active listing, or UNKNOWN / REQUESTED.
     slots: Vec<i32>,
     /// Goes into the high bits of each request id, so deliveries for an older listing are recognised.
@@ -233,8 +269,10 @@ pub(crate) struct Views {
     /// The list small-icon indices refer to: the system image list, or the icon theme's.
     small: HIMAGELIST,
     /// What LVSIL_SMALL really holds: each small icon centered in a row-high cell, so details rows get the
-    /// height of these images (28 px at 96 DPI) instead of the icons' 16 px.
+    /// height of these images (28 px at 96 DPI) instead of the icons' 16 px. `tall_at`: where the icon starts in its
+    /// cell, and the icon's size.
     tall: HIMAGELIST,
+    tall_at: (i32, i32),
     /// Small-icon index to `tall` index, filled on first use.
     tall_index: HashMap<i32, i32>,
     /// `small` was handed to this list (`set_small_source`).
@@ -248,6 +286,7 @@ impl Views {
             wheel: 0,
             normal: HIMAGELIST::default(),
             size: 0,
+            slot: (0, 0),
             slots: Vec::new(),
             token: 0,
             member_bytes: 0,
@@ -258,6 +297,7 @@ impl Views {
             icon_theme: None,
             small: HIMAGELIST::default(),
             tall: HIMAGELIST::default(),
+            tall_at: (0, 0),
             tall_index: HashMap::new(),
             small_set: false,
         }
@@ -265,6 +305,11 @@ impl Views {
 }
 
 impl Views {
+    /// Edge of the icon views' images, in pixels.
+    pub(crate) fn image_px(&self) -> i32 {
+        self.size
+    }
+
     #[cfg(test)]
     pub(crate) fn token(&self) -> usize {
         self.token
@@ -325,8 +370,10 @@ pub(crate) unsafe fn rebuild_tall_in(app: *mut App, p: &mut dual::PaneRef) {
     // list keeps the scale the process started with). The row holds a line of text, so its height follows the text
     // size.
     let dpi = GetDpiForWindow((*app).hwnd);
+    let px = |v: i32| theme::muldiv(v, dpi as i32, 96);
     let w = SMALL * dpi as i32 / 96;
-    let tall = ImageList_Create(w, (row_px(dpi) - ROW_PAD).max(w), ILC_COLOR32, 64, 64);
+    p.views.tall_at = (px(ICON_LEAD), w);
+    let tall = ImageList_Create(px(ICON_LEAD) + w + px(ICON_TRAIL), (row_px(dpi) - ROW_PAD).max(w), ILC_COLOR32, 64, 64);
     let old = std::mem::replace(&mut p.views.tall, tall);
     p.views.tall_index.clear();
     SendMessageW(p.list, LVM_SETIMAGELIST, Some(WPARAM(LVSIL_SMALL as usize)), Some(LPARAM(tall.0)));
@@ -352,37 +399,70 @@ pub(crate) unsafe fn tall_icon(app: *mut App, p: &mut dual::PaneRef, index: i32)
         let _ = InvalidateRect(Some(p.list), None, false);
     }
     let v = &mut *p.views;
-    let (mut w, mut h) = (0, 0);
-    let _ = ImageList_GetIconSize(v.tall, Some(&mut w), Some(&mut h));
-    let Some((bmp, bits)) = dib(w, h) else { return 0 };
+    let (lead, w) = v.tall_at;
+    let Some((bmp, bits)) = dib(w, w) else { return 0 };
     let dc = CreateCompatibleDC(None);
     let old = SelectObject(dc, bmp.into());
     let (base, overlay) = rexplorer_core::item::split_icon(index);
-    draw_small(dc, bits, v.small, base, overlay, w, (h - w) / 2);
+    draw_small(dc, bits, v.small, base, overlay, w);
     let _ = GdiFlush();
     SelectObject(dc, old);
     let _ = DeleteDC(dc);
     let cloud = rexplorer_core::item::cloud_of(index);
     if cloud != 0 {
         let m = (w * 5 / 8).max(6);
-        cloud_mark(std::slice::from_raw_parts_mut(bits, (w * h * 4) as usize), w, h, ((h - w) / 2 + w - m).max(0), m, cloud);
+        cloud_mark(std::slice::from_raw_parts_mut(bits, (w * w * 4) as usize), w, w, (w - m).max(0), m, cloud);
     }
-    let t = ImageList_Add(v.tall, bmp, None).max(0);
+    let t = add_padded(v.tall, bmp, lead);
     let _ = DeleteObject(bmp.into());
     v.tall_index.insert(index, t);
     t
 }
 
-/// Draws image `base` of `small` with shell overlay `overlay` as a `px`-pixel square at (0, `y`) of the DIB selected
-/// in `dc`, whose pixels are `dst` (`px` wide): as it is when the list's images are that size, scaled otherwise (the
+/// Adds `bmp` (a top-down 32-bit DIB) to `list`, whose slots may be bigger: `lead` px from the slot's leading edge,
+/// centered in its height, transparent around. Its index, 0 when it cannot be added.
+unsafe fn add_padded(list: HIMAGELIST, bmp: HBITMAP, lead: i32) -> i32 {
+    let (mut w, mut h) = (0, 0);
+    let _ = ImageList_GetIconSize(list, Some(&mut w), Some(&mut h));
+    let mut bm = BITMAP::default();
+    if GetObjectW(bmp.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void)) == 0 {
+        return 0;
+    }
+    let (sw, sh) = (bm.bmWidth, bm.bmHeight.abs());
+    if (sw, sh) == (w, h) || bm.bmBits.is_null() || bm.bmBitsPixel != 32 {
+        return ImageList_Add(list, bmp, None).max(0);
+    }
+    let Some((slot, bits)) = dib(w, h) else { return 0 };
+    let src = std::slice::from_raw_parts(bm.bmBits as *const u8, (sw * sh * 4) as usize);
+    pad(src, sw, std::slice::from_raw_parts_mut(bits, (w * h * 4) as usize), w, lead);
+    let index = ImageList_Add(list, slot, None).max(0);
+    let _ = DeleteObject(slot.into());
+    index
+}
+
+/// Copies the image `src` (`sw` px wide, 4 bytes a pixel) into `dst` (`w` px wide): `lead` px in, centered in height;
+/// what does not fit is left out.
+fn pad(src: &[u8], sw: i32, dst: &mut [u8], w: i32, lead: i32) {
+    let (sh, h) = (src.len() as i32 / 4 / sw.max(1), dst.len() as i32 / 4 / w.max(1));
+    // Rounded down the cell: a row has its spare pixel (ROW_PAD) under the image.
+    let (top, n) = (((h - sh + 1) / 2).max(0), sw.min(w - lead).max(0));
+    for y in 0..sh.min(h - top) {
+        let (from, to) = ((y * sw * 4) as usize, (((top + y) * w + lead) * 4) as usize);
+        let len = (n * 4) as usize;
+        dst[to..to + len].copy_from_slice(&src[from..from + len]);
+    }
+}
+
+/// Draws image `base` of `small` with shell overlay `overlay` into the `px`-pixel square DIB selected in `dc`, whose
+/// pixels are `dst`: as it is when the list's images are that size, scaled otherwise (the
 /// window's display scale changed since the list was made).
-unsafe fn draw_small(dc: HDC, dst: *mut u8, small: HIMAGELIST, base: i32, overlay: u32, px: i32, y: i32) {
+unsafe fn draw_small(dc: HDC, dst: *mut u8, small: HIMAGELIST, base: i32, overlay: u32, px: i32) {
     // INDEXTOOVERLAYMASK: the overlay image's 1-based index goes in bits 8-11 of the draw style.
     let style = ILD_TRANSPARENT | ILD_PRESERVEALPHA | IMAGE_LIST_DRAW_STYLE(overlay << 8);
     let (mut sw, mut sh) = (0, 0);
     let _ = ImageList_GetIconSize(small, Some(&mut sw), Some(&mut sh));
     if sw == px && sh == px {
-        let _ = ImageList_Draw(small, base, dc, 0, y, style);
+        let _ = ImageList_Draw(small, base, dc, 0, 0, style);
         return;
     }
     // ILD_SCALE takes the nearest pixel, which drops an icon's thin lines (a pale page, #33): the icon and its overlay
@@ -396,7 +476,7 @@ unsafe fn draw_small(dc: HDC, dst: *mut u8, small: HIMAGELIST, base: i32, overla
     let _ = ImageList_Draw(from, base, mdc, 0, 0, style);
     let _ = GdiFlush();
     let src = std::slice::from_raw_parts(bits, (fs * fs * 4) as usize);
-    resample(src, fs, std::slice::from_raw_parts_mut(dst.add((y * px * 4) as usize), (px * px * 4) as usize), px);
+    resample(src, fs, std::slice::from_raw_parts_mut(dst, (px * px * 4) as usize), px);
     SelectObject(mdc, old);
     let _ = DeleteDC(mdc);
     let _ = DeleteObject(bmp.into());
@@ -654,23 +734,25 @@ pub(crate) unsafe fn apply(app: *mut App) {
     } else {
         let dpi = GetDpiForWindow(a.hwnd) as i32;
         let size = view.px() * dpi / 96;
-        if size != a.views.size || a.views.normal.is_invalid() {
+        let px = |v: i32| theme::muldiv(v, dpi, 96);
+        let tiles = matches!(view, View::Tiles | View::Content);
+        let slot = if tiles { (px(ICON_LEAD), px(ICON_LEAD) + size + px(ICON_TRAIL)) } else { (0, size) };
+        // Medium's images are as big as the tiles', in a slot without room around them.
+        if size != a.views.size || slot != a.views.slot || a.views.normal.is_invalid() {
             let old = a.views.normal;
-            a.views.normal = ImageList_Create(size, size, ILC_COLOR32, 64, 64);
-            a.views.size = size;
+            a.views.normal = ImageList_Create(slot.1, size + if tiles { 0 } else { px(ICON_ROOM) }, ILC_COLOR32, 64, 64);
+            (a.views.size, a.views.slot) = (size, slot);
             a.views.cache = ImageCache::new((max_images(size) / 3).max(32) as usize);
             SendMessageW(list, LVM_SETIMAGELIST, Some(WPARAM(LVSIL_NORMAL as usize)), Some(LPARAM(a.views.normal.0)));
             if !old.is_invalid() {
                 let _ = ImageList_Destroy(Some(old));
             }
         }
-        if matches!(view, View::Tiles | View::Content) {
+        if tiles {
             set_tile_info(app);
             SendMessageW(list, LVM_SETVIEW, Some(WPARAM(LV_VIEW_TILE as usize)), None);
         } else {
-            // Distance between tile origins: image plus room for two lines of label.
-            let tdpi = theme::text_dpi(dpi as u32) as i32;
-            let (cx, cy) = (size + 40 * tdpi / 96, size + 44 * tdpi / 96);
+            let (cx, cy) = icon_pitch(size, dpi as u32);
             SendMessageW(list, LVM_SETICONSPACING, Some(WPARAM(0)), Some(LPARAM(((cy as isize) << 16) | cx as isize)));
             SendMessageW(list, LVM_SETVIEW, Some(WPARAM(LV_VIEW_ICON as usize)), None);
         }
@@ -696,6 +778,7 @@ pub(crate) unsafe fn reset_in(app: *mut App, p: &mut dual::PaneRef, count: usize
         SendMessageW(tips, TTM_POP, None, None);
     }
     crate::list::forget_tip_in(app, p);
+    crate::list::forget_hot(p.list);
     // The rows a drag marked are other items now; the next DragOver marks the one under the pointer.
     p.view.drop_row = None;
     let v = &mut *p.views;
@@ -713,7 +796,7 @@ pub(crate) unsafe fn reset_in(app: *mut App, p: &mut dual::PaneRef, count: usize
         if let Some((bmp, bits)) = dib(v.size, v.size) {
             // An image whose alpha is all zero is drawn opaque (black); one barely-there pixel keeps it transparent.
             *bits.add(3) = 1;
-            ImageList_Add(v.normal, bmp, None);
+            add_padded(v.normal, bmp, v.slot.0);
             let _ = DeleteObject(bmp.into());
         }
     }
@@ -858,7 +941,7 @@ unsafe fn request(app: *mut App, p: &mut dual::PaneRef, i: usize) -> i32 {
     let v = &mut *p.views;
     let key = cache_key(v.view, v.size, &parsing);
     if let Some(bmp) = v.cache.get(&key) {
-        let index = ImageList_Add(v.normal, bmp, None).max(0);
+        let index = add_padded(v.normal, bmp, v.slot.0);
         v.slots[i] = index;
         return index;
     }
@@ -914,7 +997,7 @@ pub(crate) unsafe fn on_thumb_done(app: *mut App) {
     // One whose slot left the window while it rendered (a reload's jump to the end and back) is still cached.
     let shown = v.slots.get(i) == Some(&REQUESTED);
     if shown {
-        v.slots[i] = ImageList_Add(v.normal, bmp, None).max(0);
+        v.slots[i] = add_padded(v.normal, bmp, v.slot.0);
     }
     match row_key(app, p.tab, i) {
         Some(k) => v.cache.insert(cache_key(v.view, v.size, &k), bmp),
@@ -1252,16 +1335,21 @@ mod tests {
             let _ = DeleteObject(bmp.into());
             // Drawn for a window now at 100 % (16 px) in a 16 x 28 row cell, and for one at 150 % (24 px) in 24 x 42.
             for (size, row, overlay) in [(16, 28, 0), (24, 42, 0), (20, 35, 0), (16, 28, 1), (24, 42, 1), (20, 35, 1)] {
-                let (out, obits) = dib(size, row).unwrap();
+                let (out, obits) = dib(size, size).unwrap();
                 let dc = CreateCompatibleDC(None);
                 let old = SelectObject(dc, out.into());
-                let top = (row - size) / 2;
-                draw_small(dc, obits, src, 0, overlay, size, top);
+                let top = (row - size + 1) / 2;
+                draw_small(dc, obits, src, 0, overlay, size);
                 let _ = GdiFlush();
                 SelectObject(dc, old);
                 let _ = DeleteDC(dc);
-                let o = std::slice::from_raw_parts(obits, (size * row * 4) as usize);
-                let at = |x: i32, y: i32| &o[((y * size + x) * 4) as usize..][..4];
+                // The cell: 8 px before the icon, 4 after, all transparent.
+                let (lead, w) = (8, 8 + size + 4);
+                let mut o = vec![0u8; (w * row * 4) as usize];
+                pad(std::slice::from_raw_parts(obits, (size * size * 4) as usize), size, &mut o, w, lead);
+                let at = |x: i32, y: i32| &o[((y * w + lead + x) * 4) as usize..][..4];
+                assert!((0..row).all(|y| (-lead..0).chain(size..size + 4).all(|x| at(x, y)[3] == 0)), "{size}: the room around the icon is transparent");
+                assert_eq!([at(0, top)[3], at(size - 1, top)[3]], [255, 255], "{size}: the icon fills its own width");
                 assert_eq!(at(1, top + 1)[2], 255, "{size}: red at the icon's first corner");
                 let corner = at(size - 1, top + size - 1);
                 assert!(corner[1] > 200 && corner[2] < 60, "{size}: the source's last corner is the icon's last corner (scaled, not cut off): {corner:?}");

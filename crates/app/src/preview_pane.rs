@@ -511,7 +511,7 @@ unsafe fn paint(hwnd: HWND, s: *mut State) {
             SelectObject(mem, of);
         }
 
-        crate::theme::paint_card_corners(hwnd, hwnd, mem, (*s).frame);
+        crate::theme::paint_card_corners(hwnd, hwnd, mem, (*s).frame, None);
         let _ = BitBlt(hdc, 0, 0, w, h, Some(mem), 0, 0, SRCCOPY);
         SelectObject(mem, old);
         let _ = DeleteObject(bmp.into());
