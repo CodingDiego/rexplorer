@@ -42,6 +42,12 @@ fn main() {
         let a: Vec<String> = std::env::args().collect();
         return probe_command(&a[2], &a[3]);
     }
+    // `--sub <file> [text]`: every submenu of the file's menu, filled as a shown menu fills it (WM_INITMENUPOPUP);
+    // with `text`, the first submenu entry whose words hold it is run (Send to > Bluetooth: `--sub a.png Bluetooth`).
+    if path == "--sub" {
+        let a: Vec<String> = std::env::args().skip(2).collect();
+        return submenus(&a[0], a.get(1).map(String::as_str));
+    }
     // `--background <parsing name>`: only the background menu of a folder (the Recycle Bin: `shell:RecycleBinFolder`).
     if path == "--background" {
         let folder = ShellFolder::parse(&std::env::args().nth(2).expect("folder")).expect("folder");
@@ -146,6 +152,63 @@ fn packaged_dump(label: &str, regs: &[&packaged::Registration], targets: &[Targe
     println!("  {label}: {} commands in {:?}", cmds.len(), t.elapsed());
     for c in cmds {
         println!("    {:<30} {:?} took={:?} icon={}", c.title, c.clsid, c.took, c.icon.is_some());
+    }
+}
+
+fn submenus(path: &str, pick: Option<&str>) {
+    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::Shell::{CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, IContextMenu3, SEE_MASK_UNICODE};
+    use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetSubMenu, MSG, PM_REMOVE, PeekMessageW, SW_SHOWNORMAL, TranslateMessage, WM_INITMENUPOPUP};
+    use windows::core::{Interface, PCSTR, PCWSTR};
+    let parent = ShellFolder::parse(std::path::Path::new(path).parent().expect("parent").to_str().unwrap()).expect("parent folder");
+    let item = parent.enumerate().expect("enumerate").into_iter().find(|i| i.parsing_name().eq_ignore_ascii_case(path)).expect("item in parent");
+    unsafe {
+        let menu: IContextMenu = parent.folder.GetUIObjectOf(HWND::default(), &[item.pidl.as_ptr()], None).expect("item menu");
+        let m3: IContextMenu3 = menu.cast().expect("IContextMenu3");
+        let h = CreatePopupMenu().expect("menu");
+        menu.QueryContextMenu(h, 0, 1, 0x6FFF, 0x4 | 0x10).ok().expect("QueryContextMenu");
+        let mut found = None;
+        for pos in 0..GetMenuItemCount(Some(h)) {
+            let sub = GetSubMenu(h, pos);
+            if sub.is_invalid() {
+                continue;
+            }
+            let mut r = LRESULT(0);
+            let filled = m3.HandleMenuMsg2(WM_INITMENUPOPUP, WPARAM(sub.0 as usize), LPARAM(pos as isize), Some(&mut r));
+            let mut title = [0u16; 256];
+            let n = GetMenuStringW(h, pos as u32, Some(&mut title), MF_BYPOSITION).max(0) as usize;
+            println!("== submenu at {pos} '{}' (WM_INITMENUPOPUP: {filled:?})", String::from_utf16_lossy(&title[..n]));
+            for i in 0..GetMenuItemCount(Some(sub)) {
+                let mut text = [0u16; 256];
+                let n = GetMenuStringW(sub, i as u32, Some(&mut text), MF_BYPOSITION).max(0) as usize;
+                let (id, t) = (GetMenuItemID(sub, i), String::from_utf16_lossy(&text[..n]));
+                println!("  {i:>3} id={id:<6} {t}");
+                if found.is_none() && (1..=0x6FFF).contains(&id) && pick.is_some_and(|p| t.to_lowercase().contains(&p.to_lowercase())) {
+                    found = Some((id, t));
+                }
+            }
+        }
+        let Some((id, text)) = found else { return };
+        let info = CMINVOKECOMMANDINFOEX {
+            cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+            fMask: SEE_MASK_UNICODE,
+            lpVerb: PCSTR((id - 1) as usize as *const u8),
+            lpVerbW: PCWSTR((id - 1) as usize as *const u16),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        println!("invoke '{text}' (id {id}): {:?}", menu.InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO));
+        // The handler may finish on a message of this thread: pumped for a while, the menu still alive.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut msg = MSG::default();
+        while std::time::Instant::now() < end {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = DestroyMenu(h);
     }
 }
 

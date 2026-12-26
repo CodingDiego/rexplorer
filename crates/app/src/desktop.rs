@@ -613,6 +613,10 @@ unsafe fn menu_for(hwnd: HWND, list: HWND, at: At) {
             Ok(())
         }
         Some(Ok(Picked::Own(PASTE))) => menu.map_or(Ok(()), |m| m.invoke_verb(hwnd, "paste", false)),
+        Some(Ok(Picked::Share(paths))) => {
+            commands::share_files(hwnd, paths);
+            Ok(())
+        }
         // In Explorer, so its Ctrl+Z on the desktop brings the icons back; here only when it cannot.
         Some(Ok(Picked::Delete)) => {
             let paths: Vec<String> = items.iter().map(ShellItem::parsing_name).collect();

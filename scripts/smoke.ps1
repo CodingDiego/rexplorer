@@ -3,8 +3,9 @@
 #   -Exe <path>    the rexplorer.exe to test (default target\release\rexplorer.exe)
 #   -Only <regex>  runs just the checks whose names match
 #   -NoSkip        a SKIP counts as a failure (the release run)
-#   -UserState     lets 'pin' and 'home-open' change this user's Quick Access, Recent list and an HKCU file class
-#                  (each restored afterwards); without it they SKIP. Use it on CI or a test account.
+#   -UserState     lets 'pin' and 'home-open' change this user's Quick Access, Recent list and an HKCU file class,
+#                  and 'send-to-lnk' its SendTo folder (each restored afterwards); without it they SKIP.
+#                  Use it on CI or a test account.
 #   -Screenshots   also writes docs\screenshots\dark.png, light.png and home.png (rendered with PrintWindow)
 #   -Hosted        a hosted CI runner: SKIPs the checks in $DesktopOnly below (real input, the foreground, the user's
 #                  Explorer shell, timings budgeted for a known machine); every other check is driven by window
@@ -459,6 +460,7 @@ $DesktopOnly = @{
   'handoff'         = 'a time budget for a known machine, not a shared runner'
   'explorer-hotkey' = "opens a window in the user's Explorer shell"
   'share'           = 'takes the foreground and needs the shell''s share sheet'
+  'menu-share'      = 'takes the foreground and needs the shell''s share sheet'
   'dnd'             = 'real mouse input over the foreground window'
   'views-tip'       = 'moves the real pointer over the foreground window'
   'desktop-send-to-zip' = "needs the session's Explorer desktop"
@@ -1444,11 +1446,37 @@ Run-Check 'sidebar-menu' {
   } finally { Remove-Fresh }
 }
 
+# Waits for the share sheet that `what` opened and closes it; the check's result. The sheet is a new top-level window that
+# takes the foreground (owned by the shell; its title is localized, e.g. "Compartir"); those in `before` do not count.
+function Close-ShareSheet($before, $what) {
+  $script:sheet = [IntPtr]::Zero
+  $null = Wait-Until { $f = [W]::GetForegroundWindow(); if ($f -ne $script:main -and -not $before.ContainsKey([int64]$f) -and -not [W]::Cloaked($f)) { $script:sheet = $f }; $script:sheet -ne [IntPtr]::Zero } 4000
+  $sheet = $script:sheet
+  if ($sheet -eq [IntPtr]::Zero) {
+    if ($before.ContainsKey([int64][W]::GetForegroundWindow())) { return @('SKIP', 'focus moved to another window during the check') }
+    return @('FAIL', "$what`: no new window came to the foreground within 4 s")
+  }
+  $cls = New-Object System.Text.StringBuilder 128; $null = [W]::GetClassName($sheet, $cls, 128)
+  [uint32]$spid = 0; $null = [W]::GetWindowThreadProcessId($sheet, [ref]$spid)
+  $sproc = (Get-Process -Id $spid -ErrorAction SilentlyContinue).ProcessName
+  $title = "$(Get-Title $sheet)' class $cls of $sproc"
+  # Only the sheet is closed: a window rexplorer owns (GW_OWNER), one of its process, or the share host's
+  # (SharePickerUI lives in ShellExperienceHost; on Windows Server it is a frame window of Explorer made by this
+  # click). Any other new window is left as it is.
+  $serverSheet = $sproc -eq 'explorer' -and "$cls" -eq 'ApplicationFrameWindow'
+  if ([W]::GetWindow($sheet, 4) -ne $script:main -and $spid -ne $script:cur.Id -and $sproc -ne 'ShellExperienceHost' -and -not $serverSheet) {
+    return @('SKIP', "$what`: the new foreground window '$title' is not rexplorer's or the share host's; left open")
+  }
+  # WM_CLOSE to that one window (the sheet this click opened), not a key to whatever is in front.
+  $null = [W]::PostMessage($sheet, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
+  $closed = Wait-Until { [W]::GetForegroundWindow() -ne $sheet } 2000
+  @('PASS', "$what -> share sheet '$title' in the foreground; WM_CLOSE closed it=$closed")
+}
+
 Run-Check 'share' {
   $dir = Join-Path $env:TEMP "rexplorer-smoke-share-$PID"
   New-Item -ItemType Directory -Path $dir -Force | Out-Null
   $file = Join-Path $dir 'share-me.txt'; Set-Content -Path $file -Value 'x'
-  $sheet = [IntPtr]::Zero
   try {
     if (-not (Launch-FreshArgs "--select `"$file`"")) { return @('FAIL', 'no main window within 5 s') }
     $bar = Get-CmdBar
@@ -1457,35 +1485,10 @@ Run-Check 'share' {
     if (-not $on) { return @('FAIL', "Share state=$(Get-ButtonState $bar 49) with $file selected") }
     # The share sheet only opens over the foreground window.
     if (-not (Set-Foreground $script:main)) { return @('SKIP', 'could not activate') }
-    # The sheet is a top-level window created by the click that takes the foreground (owned by the shell; its title
-    # is localized, e.g. "Compartir"). Windows that existed before do not count.
     $before = @{}; $null = [W]::EnumWindows({ param($h, $l) $before[[int64]$h] = 1; $true }, [IntPtr]::Zero)
     Click-Button $bar 49
-    $script:sheet = [IntPtr]::Zero
-    $null = Wait-Until { $f = [W]::GetForegroundWindow(); if ($f -ne $script:main -and -not $before.ContainsKey([int64]$f) -and -not [W]::Cloaked($f)) { $script:sheet = $f }; $script:sheet -ne [IntPtr]::Zero } 4000
-    $sheet = $script:sheet
-    if ($sheet -eq [IntPtr]::Zero) {
-      if ($before.ContainsKey([int64][W]::GetForegroundWindow())) { return @('SKIP', 'focus moved to another window during the check') }
-      return @('FAIL', 'Share click: no new window came to the foreground within 4 s')
-    }
-    $cls = New-Object System.Text.StringBuilder 128; $null = [W]::GetClassName($sheet, $cls, 128)
-    [uint32]$spid = 0; $null = [W]::GetWindowThreadProcessId($sheet, [ref]$spid)
-    $sproc = (Get-Process -Id $spid -ErrorAction SilentlyContinue).ProcessName
-    $title = "$(Get-Title $sheet)' class $cls of $sproc"
-    # Only the sheet is closed: a window rexplorer owns (GW_OWNER), one of its process, or the share host's
-    # (SharePickerUI lives in ShellExperienceHost; on Windows Server it is a frame window of Explorer made by this
-    # click). Any other new window is left as it is.
-    $serverSheet = $sproc -eq 'explorer' -and "$cls" -eq 'ApplicationFrameWindow'
-    if ([W]::GetWindow($sheet, 4) -ne $script:main -and $spid -ne $script:cur.Id -and $sproc -ne 'ShellExperienceHost' -and -not $serverSheet) {
-      $sheet = [IntPtr]::Zero
-      return @('SKIP', "Share click: the new foreground window '$title' is not rexplorer's or the share host's; left open")
-    }
-    # WM_CLOSE to that one window (the sheet this click opened), not a key to whatever is in front.
-    $null = [W]::PostMessage($sheet, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
-    $closed = Wait-Until { [W]::GetForegroundWindow() -ne $sheet } 2000
-    @('PASS', "Share enabled with a file selected; click -> share sheet '$title' in the foreground; WM_CLOSE closed it=$closed")
+    Close-ShareSheet $before 'Share enabled with a file selected; click'
   } finally {
-    if ($sheet -ne [IntPtr]::Zero) { $null = [W]::PostMessage($sheet, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }
     Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
   }
 }
@@ -3752,6 +3755,47 @@ Run-Check 'folder-menu-tabs' {
   } finally { Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
+Run-Check 'menu-share' {
+  # Share in a file's menu is the shell's entry, whose own command fails from a desktop app: it opens the same sheet.
+  $dir = Join-Path $env:TEMP "rexplorer-smoke-menushare-$PID"
+  New-Item -ItemType Directory -Path $dir -Force | Out-Null
+  Set-Content -Path (Join-Path $dir 'share-me.txt') -Value 'x'
+  try {
+    if (-not (Launch-Fresh $dir)) { return @('FAIL', 'no main window within 5 s') }
+    $list = Get-List $script:main
+    if (-not (Wait-Until { (Get-Count $script:main) -eq 1 } 4000)) { return @('FAIL', "count=$(Get-Count $script:main)") }
+    [W]::SetItemState($list, -1, 0, 3); [W]::SetItemState($list, 0, 3, 3)
+    if (-not (Set-Foreground $script:main)) { return @('SKIP', 'could not activate') }
+    $null = [W]::PostMessage($list, 0x7B, [IntPtr]0, [IntPtr](-1))
+    if ((Wait-Menu 8000) -eq [IntPtr]::Zero) { return @('FAIL', 'no context menu on share-me.txt') }
+    $e = @([W]::MenuEntries($script:menu) | ForEach-Object { $_ -replace '^\*', '' })
+    $name = @($e | Where-Object { $_ -in 'Share', 'Compartir' })[0]
+    if (-not $name) { Close-Menu; return @('SKIP', "no Share in [$($e -join ' | ')] (not English or Spanish Windows)") }
+    $before = @{}; $null = [W]::EnumWindows({ param($h, $l) $before[[int64]$h] = 1; $true }, [IntPtr]::Zero)
+    if (-not (Menu-Pick $name)) { Close-Menu; return @('FAIL', "'$name' could not be picked") }
+    Close-ShareSheet $before "'$name' picked in the file's menu"
+  } finally { Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# Picks `entry` in whichever submenu of the open menu `root` lists it; false, with the menu closed, when none does.
+function SubMenu-Pick($root, $entry) {
+  $e = @([W]::MenuEntries($root) | ForEach-Object { $_ -replace '^\*', '' })
+  # Each entry in turn, Right to open its submenu (Send to first where Windows speaks English), until one lists `entry`.
+  $order = @(@($e | Where-Object { $_ -eq 'Send to' }) + @($e | Where-Object { $_ -ne 'Send to' -and $_ -ne '-' }))
+  foreach ($name in $order) {
+    $script:menu = $root
+    $k = [Array]::IndexOf($e, $name)
+    for ($n = 0; $n -le 2 * $e.Count -and @([W]::MenuEntries($root))[$k] -notlike '[*]*'; $n++) { $null = [W]::PostMessage($root, 0x100, [IntPtr]0x28, [IntPtr]::Zero); Start-Sleep -Milliseconds 30 }
+    $null = [W]::PostMessage($root, 0x100, [IntPtr]0x27, [IntPtr]::Zero)
+    if (-not (Wait-Until { $script:menu = [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32768'); $script:menu -ne $root } 1500)) { continue }
+    if (@([W]::MenuEntries($script:menu) | ForEach-Object { $_ -replace '^\*', '' }) -contains $entry) { return Menu-Pick $entry }
+    $null = [W]::PostMessage($script:menu, 0x100, [IntPtr]0x25, [IntPtr]::Zero)
+    $null = Wait-Until { [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32768') -eq $root } 1500
+  }
+  $script:menu = $root; Close-Menu
+  $false
+}
+
 Run-Check 'send-to-zip' {
   # A file's menu, Send to > Compressed (zipped) folder, as a user picks it with the keys: the new zip comes up alone
   # selected with its name being edited, as in Explorer. Both entries are the shell's, in Windows' language: Send to is
@@ -3769,21 +3813,7 @@ Run-Check 'send-to-zip' {
     [W]::SetItemState($list, -1, 0, 3); [W]::SetItemState($list, 0, 3, 3)
     $null = [W]::PostMessage($list, 0x7B, [IntPtr]0, [IntPtr](-1))
     if (($root = Wait-Menu 8000) -eq [IntPtr]::Zero) { return @('FAIL', 'no context menu on zipme.txt') }
-    $e = @([W]::MenuEntries($root) | ForEach-Object { $_ -replace '^\*', '' })
-    # Each entry in turn, Right to open its submenu (Send to first where Windows speaks English), until one lists the zip.
-    $order = @(@($e | Where-Object { $_ -eq 'Send to' }) + @($e | Where-Object { $_ -ne 'Send to' -and $_ -ne '-' }))
-    $picked = $false
-    foreach ($name in $order) {
-      $script:menu = $root
-      $k = [Array]::IndexOf($e, $name)
-      for ($n = 0; $n -le 2 * $e.Count -and @([W]::MenuEntries($root))[$k] -notlike '[*]*'; $n++) { $null = [W]::PostMessage($root, 0x100, [IntPtr]0x28, [IntPtr]::Zero); Start-Sleep -Milliseconds 30 }
-      $null = [W]::PostMessage($root, 0x100, [IntPtr]0x27, [IntPtr]::Zero)
-      if (-not (Wait-Until { $script:menu = [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32768'); $script:menu -ne $root } 1500)) { continue }
-      if (@([W]::MenuEntries($script:menu) | ForEach-Object { $_ -replace '^\*', '' }) -contains $zipName) { $picked = Menu-Pick $zipName; break }
-      $null = [W]::PostMessage($script:menu, 0x100, [IntPtr]0x25, [IntPtr]::Zero)
-      $null = Wait-Until { [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32768') -eq $root } 1500
-    }
-    if (-not $picked) { $script:menu = $root; Close-Menu; return @('FAIL', "no submenu of [$($e -join ' | ')] lists '$zipName'") }
+    if (-not (SubMenu-Pick $root $zipName)) { return @('FAIL', "no submenu lists '$zipName'") }
     $made = Wait-Until { @(Get-ChildItem -LiteralPath $dir -Filter *.zip).Count -eq 1 } 10000
     $script:edit = [IntPtr]::Zero
     $editing = Wait-Until { $script:edit = [W]::SendMessage($list, 0x1018, [IntPtr]::Zero, [IntPtr]::Zero); $script:edit -ne [IntPtr]::Zero } 8000
@@ -3794,6 +3824,41 @@ Run-Check 'send-to-zip' {
     $d = "'$zipName' picked; zip on disk=$made ($(@(Get-ChildItem -LiteralPath $dir | ForEach-Object Name) -join ', ')); selected [$($sel -join ', ')]; label edit open=$editing reading '$editText'"
     if ($made -and $editing -and $sel.Count -eq 1 -and $sel[0] -like '*.zip') { @('PASS', $d) } else { @('FAIL', $d) }
   } finally { Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Run-Check 'send-to-lnk' {
+  # Send to > a program's shortcut runs it with the selected file's path: a scratch shortcut in the user's SendTo folder
+  # to a batch file that writes down its arguments.
+  if (-not $UserState) { return @('SKIP', "puts a shortcut in this user's SendTo folder for a moment; run with -UserState") }
+  $dir = Join-Path $env:TEMP "rexplorer-smoke-sendto-$PID"; $name = "rexplorer-smoke-sendto-$PID"
+  $lnk = Join-Path ([Environment]::GetFolderPath('SendTo')) "$name.lnk"
+  $got = Join-Path $dir 'got.log'; $files = Join-Path $dir 'files'
+  New-Item -ItemType Directory -Path $files -Force | Out-Null
+  Set-Content -Path (Join-Path $files 'send me.txt') -Value 'x'
+  Set-Content -Path (Join-Path $dir 'got.cmd') -Value '@echo %*> "%~dp0got.log"'
+  try {
+    # A run that was killed before its cleanup left its shortcut behind: removed once that run is gone.
+    Get-ChildItem ([Environment]::GetFolderPath('SendTo')) -Filter 'rexplorer-smoke-sendto-*.lnk' |
+      Where-Object { -not (Get-Process -Id ($_.BaseName -replace '.*-') -ErrorAction SilentlyContinue) } | Remove-Item -Force
+    $s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
+    $s.TargetPath = Join-Path $dir 'got.cmd'; $s.WindowStyle = 7; $s.Save()
+    if (-not (Launch-Fresh $files)) { return @('FAIL', 'no main window within 5 s') }
+    $list = Get-List $script:main
+    if (-not (Wait-Until { (Get-Count $script:main) -eq 1 } 4000)) { return @('FAIL', "count=$(Get-Count $script:main)") }
+    [W]::SetItemState($list, -1, 0, 3); [W]::SetItemState($list, 0, 3, 3)
+    $null = [W]::PostMessage($list, 0x7B, [IntPtr]0, [IntPtr](-1))
+    if (($root = Wait-Menu 8000) -eq [IntPtr]::Zero) { return @('FAIL', "no context menu on 'send me.txt'") }
+    if (-not (SubMenu-Pick $root $name)) { return @('FAIL', "no submenu lists '$name'") }
+    $script:args1 = ''
+    $null = Wait-Until { $script:args1 = "$(Get-Content -LiteralPath $got -ErrorAction SilentlyContinue)".Trim(); $script:args1 } 10000
+    # By its end, which holds this run's own folder: %TEMP% may be spelled with 8.3 names.
+    $ok = $script:args1.Trim('"') -like "*\rexplorer-smoke-sendto-$PID\files\send me.txt"
+    $d = "'$name' picked; its program got [$($script:args1)]"
+    if ($ok) { @('PASS', $d) } else { @('FAIL', $d) }
+  } finally {
+    Remove-Item -LiteralPath $lnk -Force -ErrorAction SilentlyContinue; Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $lnk) { Write-Warning "left behind: $lnk" }
+  }
 }
 
 Run-Check 'desktop-send-to-zip' {
@@ -5363,7 +5428,8 @@ Run-Check 'dual-compare' {
 # Sync (CMD_SYNC 121, Ctrl+F9), first to second: the plan rows over MSAA, Run, the second folder then holds what the
 # first had newer or alone (whole folder copied, the older file replaced), what was only in the second is still there,
 # the clash is skipped; Ctrl+Z (63) puts the second folder back as it was, the replaced file's own bytes included.
-function Get-Tree($dir) { @(Get-ChildItem -LiteralPath $dir -Recurse -Force | Sort-Object FullName | ForEach-Object { $r = $_.FullName.Substring($dir.Length + 1); if ($_.PSIsContainer) { "$r\" } else { "$r=$([IO.File]::ReadAllText($_.FullName))" } }) -join ', ' }
+# A file the sync or its undo moves between the listing and the read reads as "?": the caller waits and reads again.
+function Get-Tree($dir) { @(Get-ChildItem -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue | Sort-Object FullName | ForEach-Object { $r = $_.FullName.Substring($dir.Length + 1); if ($_.PSIsContainer) { "$r\" } else { "$r=$(try { [IO.File]::ReadAllText($_.FullName) } catch { '?' })" } }) -join ', ' }
 Run-Check 'dual-sync' {
   $a = Join-Path $env:TEMP "rexplorer-smoke-sync-a-$PID"; $b = Join-Path $env:TEMP "rexplorer-smoke-sync-b-$PID"
   New-Item -ItemType Directory -Path $a, $b, (Join-Path $a 'sub'), (Join-Path $b 'x') -Force | Out-Null

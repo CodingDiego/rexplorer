@@ -879,6 +879,7 @@ unsafe fn menu_for(hwnd: HWND, list: HWND, lparam: LPARAM) {
             ZIP.set(Some(std::time::SystemTime::now()));
             SetTimer(Some(hwnd), TIMER_RELOAD, 300, None);
         }
+        Some(Ok(Picked::Share(paths))) => crate::commands::share_files(hwnd, paths),
         Some(Ok(Picked::Own(ARRANGE_NAME))) => arrange_by_name(list),
         Some(Ok(Picked::Own(CLOSE))) => {
             let _ = DestroyWindow(hwnd);

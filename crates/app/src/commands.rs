@@ -110,14 +110,19 @@ pub(crate) unsafe fn share(app: *mut App) {
     let paths: Vec<String> = listing(app)
         .map(|l| rows.iter().filter_map(|&i| l.items.get(i)).map(|i| i.parsing_name()).filter(|p| std::path::Path::new(p).is_file()).collect())
         .unwrap_or_default();
-    if paths.is_empty() || share_files((*app).hwnd, paths).is_err() {
+    share_files((*app).hwnd, paths);
+}
+
+/// The share sheet over `hwnd` for `paths`; beeps when there are none or it does not open.
+pub(crate) unsafe fn share_files(hwnd: HWND, paths: Vec<String>) {
+    if paths.is_empty() || show_share_sheet(hwnd, paths).is_err() {
         let _ = MessageBeep(MB_OK);
     }
 }
 
 /// Opens the share sheet over `hwnd` for `paths`. The shell's own "Windows.ModernShare" verb fails from a desktop
 /// app (0x80070578, invalid window), so this goes through IDataTransferManagerInterop as Microsoft documents.
-unsafe fn share_files(hwnd: HWND, paths: Vec<String>) -> windows::core::Result<()> {
+unsafe fn show_share_sheet(hwnd: HWND, paths: Vec<String>) -> windows::core::Result<()> {
     use windows::ApplicationModel::DataTransfer::{DataRequestedEventArgs, DataTransferManager};
     use windows_collections::IIterable;
     use windows::Foundation::TypedEventHandler;
