@@ -777,9 +777,9 @@ unsafe fn draw(dc: HDC, s: &State, lay: &TabLayout, dpi: u32, cw: i32, ch: i32) 
     let bold = if s.bold.is_invalid() { font } else { s.bold };
     let glyphs = icon_font(dc, scale(if theme::text_scale() > 100 { 14 } else { 12 }, dpi));
     let pad = scale(12, dpi);
-    let radius = scale(8, dpi);
+    let radius = scale(6, dpi);
     let m = scale(4, dpi);
-    // Each tab is a pill inset in its slot: active = surface, hovered = the hover fill, others transparent.
+    // Each tab is a pill inset in its slot: active = the selection, hovered = the hover fill, others transparent.
     let pill = |r: &RECT| RECT { left: r.left + m / 2, top: r.top + m, right: r.right - m / 2, bottom: r.bottom - m };
     let fmt = DT_END_ELLIPSIS | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
     let glyph_fmt = DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
@@ -789,29 +789,33 @@ unsafe fn draw(dc: HDC, s: &State, lay: &TabLayout, dpi: u32, cw: i32, ch: i32) 
         let p = pill(&r);
         let is_active = i == s.active;
         let hovered = matches!(s.hover, Hit::Tab(j) | Hit::Close(j) if j == i);
+        let fill = if is_active { theme::selected(t, hovered, false) } else if hovered { theme::hover(t) } else { t.background };
         if is_active {
-            theme::fill_round(dc, &p, t.surface, radius);
-            // Surface and background are the same color in a contrast theme: the pill needs an edge.
-            if t.contrast.is_some() {
-                theme::outline_round(dc, &p, t.text, radius, scale(2, dpi));
+            theme::item_fill(dc, &p, t, t.background, fill, radius);
+            if !s.focused {
+                theme::checked_mark(dc, &p, theme::on_selection(t, t.accent), dpi);
             }
-            // The active mark: an accent line 2 px high along the pill's lower edge, 12 px in from both ends.
-            let line = RECT { left: p.left + pad, top: p.bottom - scale(2, dpi).max(1), right: p.right - pad, bottom: p.bottom };
-            fill(dc, &line, t.accent);
         } else if hovered {
-            theme::fill_round(dc, &p, theme::hover(t), radius);
-            theme::hot_outline(dc, &p, t, radius, dpi);
+            theme::item_hover(dc, &p, t, t.background, radius, dpi);
         }
-        // The other pane's tab: an outline, in every theme.
+        // The other pane's tab: a quiet outline, in every theme.
         if s.partner == Some(i) && !is_active {
-            theme::outline_round(dc, &p, t.secondary_text, radius, scale(1, dpi).max(1));
+            theme::shape(dc, &p, radius, theme::Paint { parent: t.background, fill, stroke: Some((t.border, scale(1, dpi).max(1))), solid: t.contrast.is_some() }, false);
         }
-        SetTextColor(dc, COLORREF(if is_active { t.text } else { t.secondary_text }));
+        let ink = if is_active { theme::on_selection(t, t.text) } else { t.secondary_text };
+        SetTextColor(dc, COLORREF(ink));
         let c = lay.close_rect(i);
         let old = SelectObject(dc, if is_active { bold } else { font }.into());
         let mut tr = RECT { left: r.left + pad, top: r.top, right: c.left - scale(4, dpi), bottom: r.bottom };
         text(dc, title, &mut tr, fmt);
         if is_active || hovered {
+            // The close button's own hover, under its glyph.
+            if s.hover == Hit::Close(i) {
+                let side = scale(20, dpi);
+                let (left, top) = ((c.left + c.right - side) / 2, (c.top + c.bottom - side) / 2);
+                theme::item_hover(dc, &RECT { left, top, right: left + side, bottom: top + side }, t, fill, scale(4, dpi), dpi);
+                SetTextColor(dc, COLORREF(t.text));
+            }
             SelectObject(dc, glyphs.into());
             let mut cr = c;
             text(dc, "\u{E8BB}", &mut cr, glyph_fmt);
@@ -819,7 +823,8 @@ unsafe fn draw(dc: HDC, s: &State, lay: &TabLayout, dpi: u32, cw: i32, ch: i32) 
         SelectObject(dc, old);
     }
     if s.focused && lay.is_shown(s.active) {
-        theme::focus_ring(dc, &pill(&lay.rect(s.active)), t, t.surface, radius, dpi);
+        let hovered = matches!(s.hover, Hit::Tab(j) | Hit::Close(j) if j == s.active);
+        theme::item_ring(dc, &pill(&lay.rect(s.active)), t, t.background, theme::selected(t, hovered, false), radius, dpi);
     }
 
     let old = SelectObject(dc, glyphs.into());
@@ -829,8 +834,7 @@ unsafe fn draw(dc: HDC, s: &State, lay: &TabLayout, dpi: u32, cw: i32, ch: i32) 
         }
         let b = RECT { left: r.left + m, top: r.top + m, right: r.right - m, bottom: r.bottom - m };
         if hot {
-            theme::fill_round(dc, &b, theme::hover(t), radius);
-            theme::hot_outline(dc, &b, t, radius, dpi);
+            theme::item_hover(dc, &b, t, t.background, radius, dpi);
         }
         SetTextColor(dc, COLORREF(t.secondary_text));
         let mut nr = r;
@@ -1124,7 +1128,7 @@ mod tests {
     }
 
     #[test]
-    fn contrast_active_tab_is_outlined() {
+    fn contrast_active_tab_is_the_selection() {
         use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, COLOR_WINDOWTEXT};
         unsafe {
             let parent = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), PCWSTR::null(), WS_OVERLAPPEDWINDOW, 0, 0, 800, 600, None, None, None, None).unwrap();
@@ -1150,8 +1154,16 @@ mod tests {
             let r = lay.rect(1);
             let (left, y) = (r.left + scale(4, 96) / 2, (r.top + r.bottom) / 2);
             let at = |x: i32| px[(y * 400 + x) as usize] & 0xFF_FFFF;
-            assert_eq!((at(left), at(left + 1)), (0, 0), "the outline is the text color");
-            assert_eq!(at(left + 6), 0xFF_FFFF, "inside the pill");
+            // 0x0000FF as a COLORREF is red, 0xFF0000 as a DIB pixel.
+            assert_eq!((at(left - 1), at(left), at(left + 6)), (0xFF_FFFF, 0xFF_0000, 0xFF_0000), "the active tab is the selection, edge to edge");
+            assert_eq!(at(lay.rect(0).left + 6), 0xFF_FFFF, "the other one is not");
+            // The pointer on its close button: a 20 px square of the plain hover on the selection.
+            (*state(tabs)).hover = Hit::Close(1);
+            draw(dc, &*state(tabs), &lay, 96, 400, h);
+            let _ = GdiFlush();
+            let c = lay.close_rect(1);
+            let mid = (c.left + c.right) / 2;
+            assert_eq!((at(mid - 12), at(mid - 8), at(mid + 8), at(mid + 11)), (0xFF_0000, 0xFF_FFFF, 0xFF_FFFF, 0xFF_0000));
             SelectObject(dc, old);
             let _ = DeleteObject(bmp.into());
             let _ = DeleteDC(dc);

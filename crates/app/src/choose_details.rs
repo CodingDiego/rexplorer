@@ -142,7 +142,7 @@ unsafe fn create_children(hwnd: HWND, st: &mut State, rows: &[Row]) {
     }
     // The system's check boxes keep their size at a larger text size: ours grow with it (and so does their click zone).
     if theme::text_scale() > 100 {
-        let checks = crate::ui::check_images(t, dpi_of(st.list));
+        let checks = crate::ui::check_images(t, 16 * dpi_of(st.list) / 96, 0);
         let auto = HIMAGELIST(SendMessageW(st.list, LVM_SETIMAGELIST, Some(WPARAM(LVSIL_STATE as usize)), Some(LPARAM(checks.0))).0);
         if !auto.is_invalid() && auto != checks {
             let _ = ImageList_Destroy(Some(auto));

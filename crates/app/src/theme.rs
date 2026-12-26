@@ -59,19 +59,20 @@ pub fn set_menu_theme(dark: bool) {
     }
 }
 
-/// How often a menu that just opened is painted again, and how many times: past the end of its fade-in (200 ms).
+/// How often a menu that just opened is looked at, and how many times: past the end of its fade-in (200 ms).
 const REPAINT_MS: u32 = 20;
 const REPAINTS: u8 = 15;
 
 thread_local! {
-    /// Menu windows still to be painted again, with the times left, and the timer that does it (0: none).
+    /// Menu windows still to be looked at, with the times left, and the timer that does it (0: none).
     static OPENED: std::cell::RefCell<Vec<(HWND, u8)>> = const { std::cell::RefCell::new(Vec::new()) };
     static REPAINT_TIMER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Windows (seen on build 26300) at times never paints a menu it fades in: it stays white until the pointer passes
 /// over each entry. TPM_NOANIMATION spares our own menus the fade but not their submenus, nor the menus Windows opens
-/// itself (a text box's, the title bar's). So every menu this thread opens is painted again while it would fade.
+/// itself (a text box's, the title bar's). So every menu this thread opens is looked at while it would fade, and painted
+/// again when it is blank: painting a healthy one again shows as a blink.
 pub fn keep_menus_painted() {
     use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
     use windows::Win32::UI::Accessibility::SetWinEventHook;
@@ -83,6 +84,10 @@ unsafe extern "system" fn menu_opened(_: windows::Win32::UI::Accessibility::HWIN
     if hwnd.is_invalid() {
         return; // RedrawWindow without a window repaints the whole screen
     }
+    // The popups menu_draw.rs draws lose Windows 11's own corners. Any other keeps what Windows gave it.
+    if crate::menu_draw::draws(HMENU(unsafe { SendMessageW(hwnd, MN_GETHMENU, None, None) }.0 as *mut _)) {
+        dwm_set(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND);
+    }
     OPENED.with(|o| o.borrow_mut().push((hwnd, REPAINTS)));
     if REPAINT_TIMER.get() == 0 {
         REPAINT_TIMER.set(unsafe { SetTimer(None, 0, REPAINT_MS, Some(repaint_menus)) });
@@ -92,15 +97,44 @@ unsafe extern "system" fn menu_opened(_: windows::Win32::UI::Accessibility::HWIN
 unsafe extern "system" fn repaint_menus(_: HWND, _: u32, id: usize, _: u32) {
     // Taken out first: painting sends messages, and nothing may be borrowed while they run.
     let open = OPENED.take();
-    for (hwnd, _) in &open {
-        // A menu closed meanwhile is no window any more, and this does nothing.
-        let _ = unsafe { RedrawWindow(Some(*hwnd), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_UPDATENOW) };
+    for (hwnd, _) in open.iter().filter(|(h, _)| unsafe { unpainted(*h) }) {
+        // A menu closed meanwhile is no window any more, and this does nothing. Not RDW_ERASE: the menu would show blank,
+        // and a dark one white, between the erase and its rows, which cover it anyway.
+        let _ = unsafe { RedrawWindow(Some(*hwnd), None, None, RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW) };
     }
     OPENED.with(|o| o.borrow_mut().extend(open.into_iter().filter(|(_, left)| *left > 1).map(|(h, left)| (h, left - 1))));
     if OPENED.with(|o| o.borrow().is_empty()) {
         let _ = unsafe { KillTimer(None, id) };
         REPAINT_TIMER.set(0);
     }
+}
+
+/// Whether the menu window `hwnd` holds no rows. A fading (layered) menu's DC reads as one color whatever is on screen,
+/// so it is painted again until the fade ends, unseen.
+unsafe fn unpainted(hwnd: HWND) -> bool {
+    unsafe {
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let Some((bmp, bits)) = crate::views::dib(rc.right, rc.bottom) else { return false };
+        let dc = GetDC(Some(hwnd));
+        let mem = CreateCompatibleDC(Some(dc));
+        let old = SelectObject(mem, bmp.into());
+        let _ = BitBlt(mem, 0, 0, rc.right, rc.bottom, Some(dc), 0, 0, SRCCOPY);
+        let _ = GdiFlush();
+        let blank = half_blank(std::slice::from_raw_parts(bits as *const u32, (rc.right * rc.bottom) as usize));
+        SelectObject(mem, old);
+        let _ = DeleteDC(mem);
+        let _ = DeleteObject(bmp.into());
+        ReleaseDC(Some(hwnd), dc);
+        blank
+    }
+}
+
+/// Whether the upper or the lower half of the pixels is one color. Not the whole: the row a key or the pointer lights is
+/// painted even on a menu that is blank otherwise.
+// shortcut: a lit row lying across the middle hides a blank menu; go by the items' own rectangles (MN_GETHMENU) if seen.
+fn half_blank(px: &[u32]) -> bool {
+    px.chunks(px.len().div_ceil(2)).any(|half| half.iter().all(|p| (p ^ half[0]) & 0xFF_FFFF == 0))
 }
 
 /// What `set_menu_theme` last chose: menu glyphs are drawn in the matching text color.
@@ -178,6 +212,202 @@ pub unsafe fn fill_round(dc: HDC, r: &RECT, color: u32, radius: i32) {
     }
 }
 
+/// What `shape` paints: the colour around the item (its corners blend into it), the item's fill, and a stroke (colour,
+/// width) lying wholly inside its edge.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Paint {
+    pub parent: u32,
+    pub fill: u32,
+    pub stroke: Option<(u32, i32)>,
+    /// Contrast themes: every pixel a system colour, none blended.
+    pub solid: bool,
+}
+
+/// The four corners of a shape as one bitmap, `2 * radius` square, kept in a DC of its own: a page of selected rows
+/// needs one, not a bitmap per row.
+struct Corners {
+    radius: i32,
+    paint: Paint,
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+}
+
+impl Drop for Corners {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            let _ = DeleteObject(self.bmp.into());
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+/// How many corner bitmaps are kept: the states of a view's items at one display scale, and those of the bars.
+const CORNERS_MAX: usize = 16;
+
+thread_local! {
+    static CORNERS: std::cell::RefCell<Vec<Corners>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Shares of corner pixel (x, y), counted from the outermost, that lie inside a shape of radius `r` and inside its
+/// `width` px stroke's inner edge.
+fn corner_shares(x: i32, y: i32, r: i32, width: i32, solid: bool) -> (f32, f32) {
+    let inner = (r - width).max(0);
+    let (ix, iy) = (x - width, y - width);
+    let b = if ix < 0 || iy < 0 { 0.0 } else if ix < inner && iy < inner { coverage(ix, iy, inner) } else { 1.0 };
+    let a = coverage(x, y, r);
+    if solid { (a.round(), b.round()) } else { (a, b) }
+}
+
+/// `corner_shares` of pixel (x, y) of a `g` px square box with corners of radius `r`: anywhere on it.
+pub fn box_shares(x: i32, y: i32, g: i32, r: i32, width: i32, solid: bool) -> (f32, f32) {
+    let (x, y) = (x.min(g - 1 - x), y.min(g - 1 - y));
+    if x < r && y < r { corner_shares(x, y, r, width, solid) } else { (1.0, if x < width || y < width { 0.0 } else { 1.0 }) }
+}
+
+impl Corners {
+    unsafe fn new(dc: HDC, radius: i32, paint: Paint) -> Option<Corners> {
+        let n = 2 * radius;
+        let header = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: n, biHeight: -n, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() };
+        unsafe {
+            let mut bits = std::ptr::null_mut();
+            let bmp = CreateDIBSection(None, &BITMAPINFO { bmiHeader: header, ..Default::default() }, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+            let px = std::slice::from_raw_parts_mut(bits as *mut u32, (n * n) as usize);
+            let (stroke, width) = paint.stroke.unwrap_or((paint.fill, 0));
+            for y in 0..n {
+                for x in 0..n {
+                    let (a, b) = corner_shares(x.min(n - 1 - x), y.min(n - 1 - y), radius, width, paint.solid);
+                    // parent * (1 - a) + stroke * (a - b) + fill * b, per channel.
+                    let c = (0..3).fold(0, |acc, i| {
+                        let ch = |c: u32| ((c >> (8 * i)) & 0xFF) as f32;
+                        acc | ((ch(paint.parent) * (1.0 - a) + ch(stroke) * (a - b) + ch(paint.fill) * b).round() as u32) << (8 * i)
+                    });
+                    // DIB pixels are 0x00RRGGBB, a COLORREF 0x00BBGGRR.
+                    px[(y * n + x) as usize] = (c & 0x00FF00) | (c & 0xFF) << 16 | (c >> 16) & 0xFF;
+                }
+            }
+            let mem = CreateCompatibleDC(Some(dc));
+            let old = SelectObject(mem, bmp.into());
+            Some(Corners { radius, paint, dc: mem, bmp, old })
+        }
+    }
+}
+
+/// Fills `r` with `color`: a straight span of a shape (right and bottom excluded, no brush made).
+unsafe fn span(dc: HDC, r: RECT, color: u32) {
+    if r.right > r.left && r.bottom > r.top {
+        unsafe {
+            SetDCBrushColor(dc, COLORREF(color));
+            FillRect(dc, &r, HBRUSH(GetStockObject(DC_BRUSH).0));
+        }
+    }
+}
+
+/// One item's silhouette: `r` (right and bottom excluded), corners rounded by `radius` and antialiased. With
+/// `interior` it is painted whole, before the item's content; without, only its stroke and the pixels the stroke
+/// blends into, so a focus ring goes over an icon or a name without erasing any of it. Painting it twice gives the
+/// same pixels.
+pub unsafe fn shape(dc: HDC, r: &RECT, radius: i32, paint: Paint, interior: bool) {
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let k = radius.clamp(0, w.min(h) / 2);
+    unsafe {
+        if interior {
+            span(dc, RECT { left: r.left + k, right: r.right - k, ..*r }, paint.fill);
+            span(dc, RECT { top: r.top + k, bottom: r.bottom - k, right: r.left + k, ..*r }, paint.fill);
+            span(dc, RECT { top: r.top + k, bottom: r.bottom - k, left: r.right - k, ..*r }, paint.fill);
+        }
+        if let Some((color, n)) = paint.stroke {
+            span(dc, RECT { left: r.left + k, right: r.right - k, bottom: r.top + n, ..*r }, color);
+            span(dc, RECT { left: r.left + k, right: r.right - k, top: r.bottom - n, ..*r }, color);
+            span(dc, RECT { top: r.top + k, bottom: r.bottom - k, right: r.left + n, ..*r }, color);
+            span(dc, RECT { top: r.top + k, bottom: r.bottom - k, left: r.right - n, ..*r }, color);
+        }
+        if k == 0 {
+            return;
+        }
+        CORNERS.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if !cache.iter().any(|c| c.radius == k && c.paint == paint) {
+                let Some(c) = Corners::new(dc, k, paint) else { return };
+                if cache.len() == CORNERS_MAX {
+                    cache.remove(0);
+                }
+                cache.push(c);
+            }
+            let Some(c) = cache.iter().find(|c| c.radius == k && c.paint == paint) else { return };
+            for (right, bottom) in [(false, false), (true, false), (false, true), (true, true)] {
+                let (x, y) = (if right { r.right - k } else { r.left }, if bottom { r.bottom - k } else { r.top });
+                let (sx, sy) = (if right { k } else { 0 }, if bottom { k } else { 0 });
+                if interior {
+                    let _ = BitBlt(dc, x, y, k, k, Some(c.dc), sx, sy, SRCCOPY);
+                    continue;
+                }
+                let Some((_, n)) = paint.stroke else { return };
+                // Row by row, the pixels the stroke touches: neither outside the shape nor whole inside the stroke.
+                for row in 0..k {
+                    let touched = |i: &i32| {
+                        let (a, b) = corner_shares(*i, row, k, n, paint.solid);
+                        a > 0.0 && b < 1.0
+                    };
+                    let Some(from) = (0..k).find(touched) else { continue };
+                    let to = (from..k).rev().find(touched).unwrap_or(from) + 1;
+                    let (i, j) = (if right { k - to } else { from }, if bottom { k - 1 - row } else { row });
+                    let _ = BitBlt(dc, x + i, y + j, to - from, 1, Some(c.dc), sx + i, sy + j, SRCCOPY);
+                }
+            }
+        });
+    }
+}
+
+/// An item's fill in its parent's colour, no stroke: `shape` for rows, tiles and buttons.
+pub unsafe fn item_fill(dc: HDC, r: &RECT, t: &Theme, parent: u32, fill: u32, radius: i32) {
+    unsafe { shape(dc, r, radius, Paint { parent, fill, stroke: None, solid: t.contrast.is_some() }, true) };
+}
+
+/// An item under the pointer: `item_fill` in the hover fill, which a contrast theme shows by its edge.
+pub unsafe fn item_hover(dc: HDC, r: &RECT, t: &Theme, parent: u32, radius: i32, dpi: u32) {
+    let stroke = t.contrast.map(|c| (c.hot, muldiv(1, dpi as i32, 96).max(1)));
+    unsafe { shape(dc, r, radius, Paint { parent, fill: hover(t), stroke, solid: t.contrast.is_some() }, true) };
+}
+
+/// What is on (the active tab, a pressed toggle, a filter) beside its fill: a 16 x 2 px bar centred 2 px above the
+/// bottom of `r`. Leave it out while that control has the focus ring, whose lower edge it would double.
+pub unsafe fn checked_mark(dc: HDC, r: &RECT, color: u32, dpi: u32) {
+    let s = |v: i32| muldiv(v, dpi as i32, 96).max(1);
+    let (left, bottom) = (r.left + (r.right - r.left - s(16)) / 2, r.bottom - s(2));
+    unsafe { fill_round(dc, &RECT { left, top: bottom - s(2), right: left + s(16), bottom }, color, s(1)) };
+}
+
+/// A text field of the window's own: the card fill with one edge, 1 px at rest, the metadata ink under the pointer,
+/// 2 px in the focus colour while it is edited.
+pub unsafe fn field(dc: HDC, r: &RECT, t: &Theme, hot: bool, focused: bool, dpi: u32) {
+    let s = |v: i32| muldiv(v, dpi as i32, 96).max(1);
+    let stroke = match (focused, hot) {
+        (true, _) => (focus_color(t, t.surface), s(2)),
+        (_, true) => (t.contrast.map_or(t.secondary_text, |c| c.hot), s(1)),
+        _ => (field_edge(t), s(1)),
+    };
+    unsafe { shape(dc, r, s(6), Paint { parent: t.background, fill: t.surface, stroke: Some(stroke), solid: t.contrast.is_some() }, true) };
+}
+
+/// The keyboard focus of an item `item_fill` painted in `r`: a 2 px stroke along that same edge, nothing inside it
+/// touched. Paint it after the content. `fill` is what the item shows (the parent's own colour when it has no fill).
+/// On a contrast theme's selection it goes one pixel in: HIGHLIGHTTEXT may be the colour of the window around it, and
+/// the ring would only make the selection look smaller.
+pub unsafe fn item_ring(dc: HDC, r: &RECT, t: &Theme, parent: u32, fill: u32, radius: i32, dpi: u32) {
+    let stroke = Some((focus_color(t, fill), muldiv(2, dpi as i32, 96).max(1)));
+    if t.contrast.is_some() && fill == t.selection {
+        let n = muldiv(1, dpi as i32, 96).max(1);
+        let inner = RECT { left: r.left + n, top: r.top + n, right: r.right - n, bottom: r.bottom - n };
+        return unsafe { shape(dc, &inner, radius - n, Paint { parent: fill, fill, stroke, solid: true }, false) };
+    }
+    unsafe { shape(dc, r, radius, Paint { parent, fill, stroke, solid: t.contrast.is_some() }, false) };
+}
+
 /// DrawTextW of `s`, skipped when it is empty: an empty Vec<u16> hands DrawTextW a dangling pointer, which it read
 /// and faulted on (the preview pane crash, 2026-11-11). An empty text measures (DT_CALCRECT) zero wide.
 pub unsafe fn draw_text(dc: HDC, s: &str, r: &mut RECT, flags: DRAW_TEXT_FORMAT) {
@@ -212,7 +442,8 @@ pub fn coverage(x: i32, y: i32, r: i32) -> f32 {
 /// `outer`, the frame color, antialiased: an arc pixel blends `outer` with the color at its corner's innermost pixel
 /// (r - 1, r - 1), which this never writes, so painting again gives the same result. A corner whose innermost pixel
 /// is clipped out of `dc` (another window or DC owns that corner) is left alone.
-pub unsafe fn paint_corners(dc: HDC, rect: &RECT, radius: i32, outer: u32) {
+/// `card`: the card's colour, where an item may lie over that innermost pixel; None reads it there.
+pub unsafe fn paint_corners(dc: HDC, rect: &RECT, radius: i32, outer: u32, card: Option<u32>) {
     let r = radius.min((rect.right - rect.left) / 2).min((rect.bottom - rect.top) / 2);
     if r <= 0 {
         return;
@@ -230,7 +461,8 @@ pub unsafe fn paint_corners(dc: HDC, rect: &RECT, radius: i32, outer: u32) {
         let old = SelectObject(mem, bmp.into());
         let px = std::slice::from_raw_parts_mut(bits as *mut u32, (r * r) as usize);
         // DIB pixels are 0x00RRGGBB, a COLORREF 0x00BBGGRR; `blend` works on either as long as both match.
-        let outer = (outer & 0x00FF00) | (outer & 0xFF) << 16 | (outer >> 16) & 0xFF;
+        let dib = |c: u32| (c & 0x00FF00) | (c & 0xFF) << 16 | (c >> 16) & 0xFF;
+        let outer = dib(outer);
         for (right, bottom) in [(false, false), (true, false), (false, true), (true, true)] {
             let (left, top) = (if right { rect.right - r } else { rect.left }, if bottom { rect.bottom - r } else { rect.top });
             // Corner-local (x, y), (0, 0) the outermost pixel, to an index into the square.
@@ -241,7 +473,7 @@ pub unsafe fn paint_corners(dc: HDC, rect: &RECT, radius: i32, outer: u32) {
             }
             let _ = BitBlt(mem, 0, 0, r, r, Some(dc), left, top, SRCCOPY);
             let _ = GdiFlush();
-            let inner = px[at(r - 1, r - 1)] & 0xFF_FFFF;
+            let inner = card.map_or(px[at(r - 1, r - 1)] & 0xFF_FFFF, dib);
             for y in 0..r {
                 for x in 0..r {
                     let c = coverage(x, y, r);
@@ -264,8 +496,8 @@ pub fn card_radius(dpi: u32) -> i32 {
 }
 
 /// Paints the corners of the card window `card` on `dc`, a DC of `owner` (the card itself, or a child of it such as
-/// the list's header) in `owner`'s client coordinates. Call at the end of the owner's painting.
-pub unsafe fn paint_card_corners(card: HWND, owner: HWND, dc: HDC, outer: u32) {
+/// the list's header) in `owner`'s client coordinates. Call at the end of the owner's painting. `inner`: see `paint_corners`.
+pub unsafe fn paint_card_corners(card: HWND, owner: HWND, dc: HDC, outer: u32, inner: Option<u32>) {
     unsafe {
         let mut wr = RECT::default();
         if GetWindowRect(card, &mut wr).is_err() {
@@ -274,7 +506,7 @@ pub unsafe fn paint_card_corners(card: HWND, owner: HWND, dc: HDC, outer: u32) {
         let mut o = POINT::default();
         let _ = ClientToScreen(owner, &mut o);
         let rect = crate::rtl::screen_to_local(wr, o, crate::rtl::mirrored(owner));
-        paint_corners(dc, &rect, card_radius(GetDpiForWindow(card)), outer);
+        paint_corners(dc, &rect, card_radius(GetDpiForWindow(card)), outer, inner);
     }
 }
 
@@ -311,7 +543,7 @@ pub unsafe fn paint_frame_corners(hwnd: HWND, radius: i32, outer: u32) {
         let at = crate::rtl::screen_to_local(RECT { left: origin.x, top: origin.y, right: origin.x, bottom: origin.y }, corner, rtl);
         let (ox, oy) = (at.left, at.top);
         ExcludeClipRect(dc, ox, oy, ox + cr.right, oy + cr.bottom);
-        paint_corners(dc, &RECT { left: 0, top: 0, right: wr.right - wr.left, bottom: wr.bottom - wr.top }, radius, outer);
+        paint_corners(dc, &RECT { left: 0, top: 0, right: wr.right - wr.left, bottom: wr.bottom - wr.top }, radius, outer, None);
         ReleaseDC(Some(hwnd), dc);
     }
 }
@@ -390,7 +622,7 @@ pub fn header_font(t: &Theme, dpi: u32, pt: i32) -> HFONT {
 }
 
 /// Rounded `a * b / c` (what MulDiv does; its feature is not enabled here).
-fn muldiv(a: i32, b: i32, c: i32) -> i32 {
+pub fn muldiv(a: i32, b: i32, c: i32) -> i32 {
     ((a as i64 * b as i64 + c as i64 / 2) / c as i64) as i32
 }
 
@@ -516,8 +748,14 @@ pub fn blend(a: u32, b: u32, t: f32) -> u32 {
     })
 }
 
+/// The fill of an unselected item under the pointer; in a contrast theme unchanged (`hot_outline` shows it).
 pub fn hover(t: &Theme) -> u32 {
-    if t.contrast.is_some() { t.background } else { blend(t.background, t.text, 0.08) }
+    match stock(t) {
+        Some(true) => rgb(0x363B43),
+        Some(false) => rgb(0xE8EDF3),
+        None if t.contrast.is_some() => t.background,
+        None => blend(t.background, t.text, 0.08),
+    }
 }
 
 /// The row tint of a folder compare's mark, `kind` 0 only here, 1 newer or older, 2 different or clash: the card's
@@ -532,14 +770,43 @@ pub fn compare_tint(t: &Theme, kind: u8) -> Option<u32> {
     Some(blend(t.surface, *HUES.get(kind as usize)?, if t.dark { 0.24 } else { 0.16 }))
 }
 
+/// The fill of an unselected item held down.
 pub fn pressed(t: &Theme) -> u32 {
-    if t.contrast.is_some() { t.selection } else { blend(t.background, t.text, 0.14) }
+    match stock(t) {
+        Some(true) => rgb(0x404751),
+        Some(false) => rgb(0xDCE3EC),
+        None if t.contrast.is_some() => t.selection,
+        None => blend(t.background, t.text, 0.14),
+    }
+}
+
+/// The fill of a selected item: at rest, under the pointer, held down. HIGHLIGHT for all three in a contrast theme.
+pub fn selected(t: &Theme, hot: bool, down: bool) -> u32 {
+    match (stock(t), down, hot) {
+        (_, false, false) => t.selection,
+        (Some(true), true, _) => rgb(0x315573),
+        (Some(true), ..) => rgb(0x2A4B67),
+        (Some(false), true, _) => rgb(0xBAD9FC),
+        (Some(false), ..) => rgb(0xC9E2FF),
+        (None, ..) if t.contrast.is_some() => t.selection,
+        (None, down, _) => blend(t.selection, t.accent, if down { 0.20 } else { 0.10 }),
+    }
+}
+
+/// The fill of a selected item while its window is not the active one.
+pub fn selected_inactive(t: &Theme) -> u32 {
+    match stock(t) {
+        Some(true) => rgb(0x303D4B),
+        Some(false) => rgb(0xDFE7F1),
+        None if t.contrast.is_some() => t.selection,
+        None => blend(t.selection, t.surface, 0.45),
+    }
 }
 
 /// Which built-in palette `t` shows unchanged (Some(dark)), or None for a person's own colors.
 fn stock(t: &Theme) -> Option<bool> {
     let same = |b: &Theme| {
-        [t.background, t.surface, t.text, t.secondary_text, t.accent] == [b.background, b.surface, b.text, b.secondary_text, b.accent]
+        [t.background, t.surface, t.text, t.secondary_text, t.accent, t.selection] == [b.background, b.surface, b.text, b.secondary_text, b.accent, b.selection]
     };
     if t.contrast.is_some() {
         None
@@ -771,6 +1038,12 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_menu_with_a_blank_half_is_unpainted() {
+        assert!(half_blank(&[7; 6]) && half_blank(&[7, 7, 7, 1, 2, 3]) && half_blank(&[1, 2, 3, 0xFF00_0007, 7, 7]));
+        assert!(!half_blank(&[7, 7, 1, 7, 2, 7]));
+    }
+
     fn face_of(f: HFONT) -> String {
         unsafe {
             let mut lf = LOGFONTW::default();
@@ -880,24 +1153,33 @@ mod tests {
     fn hover_pressed_in_contrast() {
         let c = contrast_theme(Theme::dark());
         assert_eq!((hover(&c), pressed(&c)), (c.background, c.selection));
-        let l = Theme::light();
-        assert_eq!((hover(&l), pressed(&l)), (blend(l.background, l.text, 0.08), blend(l.background, l.text, 0.14)));
+        assert_eq!([selected(&c, false, false), selected(&c, true, false), selected(&c, true, true), selected_inactive(&c)], [c.selection; 4]);
+        // A person's own colors keep the blends.
+        let own = Theme { accent: rgb(0x8A2BE2), ..Theme::light() };
+        assert_eq!((hover(&own), pressed(&own)), (blend(own.background, own.text, 0.08), blend(own.background, own.text, 0.14)));
+        assert_eq!((selected(&own, true, false), selected(&own, true, true)), (blend(own.selection, own.accent, 0.10), blend(own.selection, own.accent, 0.20)));
+        assert_eq!(selected_inactive(&own), blend(own.selection, own.surface, 0.45));
     }
 
     #[test]
     fn roles_follow_the_design_table() {
+        let own = Theme { selection: 0x20_60_20, ..Theme::dark() };
+        assert_eq!(selected_inactive(&own), blend(own.selection, own.surface, 0.45), "a person's own selection never turns the stock blue");
         let (l, d) = (Theme::light(), Theme::dark());
         assert_eq!([field_edge(&l), disabled_ink(&l), on_accent(&l)], [rgb(0x687789), rgb(0x939EAC), 0xFF_FFFF]);
         assert_eq!([field_edge(&d), disabled_ink(&d), on_accent(&d)], [rgb(0x8996A6), rgb(0x777F89), rgb(0x0F2338)]);
         assert_eq!([primary_fill(&l, false, false), primary_fill(&l, true, false), primary_fill(&l, true, true)], [l.accent, rgb(0x00539F), rgb(0x004889)]);
         assert_eq!([primary_fill(&d, false, false), primary_fill(&d, true, false), primary_fill(&d, false, true)], [d.accent, rgb(0x7EC7FF), rgb(0x48A6EB)]);
-        assert_eq!((hover(&l), pressed(&l), hover(&d), pressed(&d)), (rgb(0xE0E2E6), rgb(0xD3D6DB), rgb(0x313439), rgb(0x3D4045)));
+        assert_eq!((hover(&l), pressed(&l), hover(&d), pressed(&d)), (rgb(0xE8EDF3), rgb(0xDCE3EC), rgb(0x363B43), rgb(0x404751)));
+        assert_eq!([selected(&l, false, false), selected(&l, true, false), selected(&l, true, true), selected_inactive(&l)], [0xD9EAFF, 0xC9E2FF, 0xBAD9FC, 0xDFE7F1].map(rgb));
+        assert_eq!([selected(&d, false, false), selected(&d, true, false), selected(&d, true, true), selected_inactive(&d)], [0x233E57, 0x2A4B67, 0x315573, 0x303D4B].map(rgb));
         // The spec's checked pairs, rounded down to two places.
         let at_least = |a: u32, b: u32, min: f32| assert!(contrast_ratio(a, b) >= min, "{a:06X} on {b:06X}: {}", contrast_ratio(a, b));
         for t in [&l, &d] {
             at_least(t.secondary_text, t.surface, 6.1);
             at_least(t.secondary_text, t.selection, 5.0);
             at_least(focus_color(t, t.selection), t.selection, 5.1);
+            at_least(focus_color(t, selected(t, true, true)), selected(t, true, true), 3.0);
             at_least(field_edge(t), t.surface, 4.5);
             at_least(on_accent(t), t.accent, 6.0);
             at_least(on_accent(t), primary_fill(t, true, true), 6.0);
@@ -942,6 +1224,101 @@ mod tests {
             assert_eq!((at(20, 6), at(20, 7)), (dib, dib), "2 px stroke from 2 px in");
             assert_eq!((at(20, 5), at(20, 8), at(20, 20)), (0xA06020, 0xA06020, 0xA06020), "nothing else");
         });
+    }
+
+    /// Every pixel of a 40x40 DIB after `f`.
+    fn pixels(f: impl FnOnce(HDC)) -> Vec<u32> {
+        let mut out = Vec::new();
+        on_dib(|dc, at| {
+            f(dc);
+            out = (0..1600).map(|i| at(i % 40, i / 40)).collect();
+        });
+        out
+    }
+
+    #[test]
+    fn an_item_ring_lies_on_the_edge_of_its_fill() {
+        let (t, parent) = (Theme::light(), 0x2060A0);
+        let dib = |c: u32| (c & 0xFF) << 16 | (c & 0xFF00) | (c >> 16) & 0xFF;
+        let (bg, fill, accent) = (dib(parent), dib(t.selection), dib(t.accent));
+        let r = RECT { left: 3, top: 5, right: 37, bottom: 35 };
+        for dpi in [96, 120, 144, 192] {
+            let (k, w) = (muldiv(6, dpi, 96), muldiv(2, dpi, 96) as usize);
+            let filled = pixels(|dc| unsafe { item_fill(dc, &r, &t, parent, t.selection, k) });
+            let at = |px: &[u32], x: usize, y: usize| px[y * 40 + x];
+            assert_eq!([at(&filled, 3, 20), at(&filled, 36, 20), at(&filled, 20, 5), at(&filled, 20, 34)], [fill; 4], "the fill reaches its bounds");
+            assert_eq!([at(&filled, 2, 20), at(&filled, 37, 20), at(&filled, 20, 4), at(&filled, 20, 35)], [bg; 4], "and stops there");
+            let ringed = pixels(|dc| unsafe {
+                item_fill(dc, &r, &t, parent, t.selection, k);
+                item_ring(dc, &r, &t, parent, t.selection, k, dpi as u32);
+            });
+            for i in 0..w {
+                assert_eq!([at(&ringed, 3 + i, 20), at(&ringed, 36 - i, 20), at(&ringed, 20, 5 + i), at(&ringed, 20, 34 - i)], [accent; 4], "stroke px {i} at {dpi} DPI");
+            }
+            assert_eq!([at(&ringed, 3 + w, 20), at(&ringed, 36 - w, 20), at(&ringed, 20, 5 + w), at(&ringed, 20, 34 - w)], [fill; 4], "no halo, no second stroke");
+            for y in 0..40 {
+                for x in 0..40 {
+                    // Mirrored about the rectangle's center: x 3..=36, y 5..=34.
+                    let (mx, my) = (39usize.wrapping_sub(x), 39usize.wrapping_sub(y));
+                    assert_eq!(at(&ringed, x, y), at(&ringed, mx, my), "the corners match at ({x}, {y})");
+                    if at(&filled, x, y) == bg {
+                        assert_eq!(at(&ringed, x, y), bg, "the ring adds nothing outside the fill, ({x}, {y})");
+                    }
+                }
+            }
+            let twice = pixels(|dc| unsafe {
+                for _ in 0..2 {
+                    item_fill(dc, &r, &t, parent, t.selection, k);
+                    item_ring(dc, &r, &t, parent, t.selection, k, dpi as u32);
+                }
+            });
+            assert!(ringed == twice, "painting again changes nothing");
+        }
+    }
+
+    #[test]
+    fn an_item_ring_leaves_the_content_alone() {
+        // The item's inside holds something else by the time the ring goes on: a picture, a name.
+        let t = Theme::dark();
+        let r = RECT { left: 4, top: 4, right: 36, bottom: 36 };
+        let content = |dc: HDC| unsafe { span(dc, RECT { left: 4, top: 4, right: 36, bottom: 36 }, 0x00FF00) };
+        let px = pixels(|dc| unsafe {
+            content(dc);
+            item_ring(dc, &r, &t, t.surface, t.selection, 8, 96);
+        });
+        assert_eq!([px[20 * 40 + 20], px[7 * 40 + 20], px[8 * 40 + 8]], [0x00FF00; 3], "inside the ring");
+        assert_eq!(px[4 * 40 + 4], 0x00FF00, "the pixel outside the arc is the parent's, painted before");
+    }
+
+    #[test]
+    fn shapes_in_contrast_blend_nothing() {
+        let t = contrast_theme(Theme::dark());
+        let r = RECT { left: 4, top: 4, right: 36, bottom: 36 };
+        let px = pixels(|dc| unsafe {
+            item_fill(dc, &r, &t, 0x2060A0, t.selection, 8);
+            item_ring(dc, &r, &t, 0x2060A0, t.selection, 8, 96);
+        });
+        let allowed = [0xA06020, t.selection, t.contrast.unwrap().highlight_text];
+        assert!(px.iter().all(|c| allowed.contains(c)), "only the parent, HIGHLIGHT and HIGHLIGHTTEXT");
+        assert_eq!([px[4 * 40 + 20], px[5 * 40 + 20], px[7 * 40 + 20]], [t.selection, allowed[2], t.selection], "the ring has the selection on both sides");
+    }
+
+    #[test]
+    fn a_mirrored_dc_gets_the_same_shape() {
+        let t = Theme::light();
+        let draw = |dc: HDC| unsafe {
+            let r = RECT { left: 3, top: 5, right: 30, bottom: 35 };
+            item_fill(dc, &r, &t, 0x2060A0, t.selection, 7);
+            item_ring(dc, &r, &t, 0x2060A0, t.selection, 7, 96);
+        };
+        let plain = pixels(draw);
+        let mirrored = pixels(|dc| unsafe {
+            SetLayout(dc, LAYOUT_RTL);
+            draw(dc);
+            SetLayout(dc, DC_LAYOUT(0));
+        });
+        let flipped: Vec<u32> = (0..1600).map(|i| mirrored[i / 40 * 40 + 39 - i % 40]).collect();
+        assert!(plain == flipped, "the same pixels, counted from the right");
     }
 
     #[test]
@@ -1068,14 +1445,14 @@ mod tests {
             // Read the bitmap's memory (0x00RRGGBB), not GetPixel.
             let px = std::slice::from_raw_parts(bits as *const u32, 1600);
             let at = |x: usize, y: usize| { let _ = GdiFlush(); px[y * 40 + x] & 0xFF_FFFF };
-            paint_corners(dc, &rc, 10, 0x000000);
+            paint_corners(dc, &rc, 10, 0x000000, None);
             let first: Vec<u32> = (0..40).flat_map(|y| (0..40).map(move |x| (x, y))).map(|(x, y)| at(x, y)).collect();
             assert_eq!((at(0, 0), at(39, 0), at(0, 39), at(39, 39)), (0, 0, 0, 0), "every corner is the frame");
             assert_eq!((at(20, 20), at(9, 9), at(30, 30)), (0xA06020, 0xA06020, 0xA06020), "the card untouched");
             let mid = at(3, 2);
             assert!(mid & 0xFF > 0 && mid & 0xFF < 0x20, "the arc pixel is a blend: {mid:#08x}");
             assert_eq!(at(36, 2), mid, "mirrored");
-            paint_corners(dc, &rc, 10, 0x000000);
+            paint_corners(dc, &rc, 10, 0x000000, None);
             let second: Vec<u32> = (0..40).flat_map(|y| (0..40).map(move |x| (x, y))).map(|(x, y)| at(x, y)).collect();
             assert_eq!(first, second, "idempotent");
             SelectObject(dc, old);

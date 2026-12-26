@@ -14,7 +14,7 @@ use rexplorer_core::dragdrop;
 use rexplorer_core::undo::{self, Op};
 use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL, POINTL, S_OK};
-use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, IntersectClipRect, RestoreDC, SaveDC, ScreenToClient};
 use windows::Win32::System::Com::IDataObject;
 use windows::Win32::System::Ole::IDropTarget;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
@@ -29,9 +29,9 @@ pub(crate) unsafe fn on_notify(app: *mut App, lparam: LPARAM) -> LRESULT {
     // that list would pull it straight back.
     // An empty list asks for its empty text as it paints (LVN_GETEMPTYMARKUP), then sends LVN_FIRST - 61 (not in the
     // headers; seen right after it, 2026-12-21): a second list painted before its listing lands took the focus at start.
-    let passive = matches!(hdr.code, LVN_GETDISPINFOW | LVN_ODCACHEHINT | NM_CUSTOMDRAW | LVN_GETINFOTIPW | LVN_GETEMPTYMARKUP)
+    let passive = matches!(hdr.code, LVN_GETDISPINFOW | LVN_ODCACHEHINT | NM_CUSTOMDRAW | LVN_GETINFOTIPW | LVN_GETEMPTYMARKUP | LVN_HOTTRACK)
         || hdr.code == LVN_FIRST.wrapping_sub(61);
-    let echo = matches!(hdr.code, NM_KILLFOCUS | NM_SETFOCUS | LVN_ITEMCHANGED | LVN_ITEMCHANGING | LVN_ODSTATECHANGED | LVN_HOTTRACK | NM_HOVER | NM_RELEASEDCAPTURE | LVN_DELETEALLITEMS);
+    let echo = matches!(hdr.code, NM_KILLFOCUS | NM_SETFOCUS | LVN_ITEMCHANGED | LVN_ITEMCHANGING | LVN_ODSTATECHANGED | NM_HOVER | NM_RELEASEDCAPTURE | LVN_DELETEALLITEMS);
     if !passive && hdr.hwndFrom != (*app).list && (echo || !dual::focus_list(app, hdr.hwndFrom)) {
         return match hdr.code {
             LVN_BEGINLABELEDITW | NM_RCLICK => LRESULT(1),
@@ -64,6 +64,7 @@ pub(crate) unsafe fn on_notify(app: *mut App, lparam: LPARAM) -> LRESULT {
                 copy_text(&info_tip(app, &mut p, tip.iItem, tip.dwFlags.0 & LVGIT_UNFOLDED.0 == 0), tip.pszText, tip.cchTextMax);
             }
         }
+        LVN_HOTTRACK => return LRESULT(isize::from(!(*app).profile.single_click)), // see `hover_at`
         LVN_COLUMNCLICK => {
             let nm = &*(lparam.0 as *const NMLISTVIEW);
             on_column_click(app, nm.iSubItem as usize);
@@ -1162,7 +1163,8 @@ pub(crate) unsafe fn show_menu(app: *mut App, on_item: bool, at: Option<POINT>) 
     // What New will be told apart from: the menu pumps messages, and the change watch may reload the listing with the
     // new item before the pick returns.
     let before = if on_item { None } else { commands::names_now(app) };
-    let picked = track_menu(app, menu, &own, pt);
+    // A file's menu starts as Explorer's does, with the default entry: ours come after its group.
+    let picked = track_menu_with(app, menu, &own, on_item && !home && !folders, pt);
     match picked {
         Ok(Picked::Rename) => begin_rename(app),
         Ok(Picked::Own(OPEN_LOCATION)) => {
@@ -1215,6 +1217,12 @@ pub(crate) unsafe fn show_menu(app: *mut App, on_item: bool, at: Option<POINT>) 
 /// Shows the shell's `menu` with `own` entries above it at `pt` and runs a shell command picked. The menu stays in
 /// `active_menu` meanwhile: a command may still be running (InvokeCommand pumps) after the pick.
 pub(crate) unsafe fn track_menu(app: *mut App, menu: ContextMenu, own: &[Entry], pt: POINT) -> Result<Picked> {
+    track_menu_with(app, menu, own, false, pt)
+}
+
+/// `track_menu`, with `own` after the group of the shell's default entry when `default_first` (above the shell's entries
+/// when there is no such group).
+unsafe fn track_menu_with(app: *mut App, menu: ContextMenu, own: &[Entry], default_first: bool, pt: POINT) -> Result<Picked> {
     let hwnd = (*app).hwnd;
     let mut bitmaps = Vec::new();
     let hmenu = ui::build_menu(hwnd, own, &mut bitmaps);
@@ -1224,7 +1232,18 @@ pub(crate) unsafe fn track_menu(app: *mut App, menu: ContextMenu, own: &[Entry],
     let picked = (*app)
         .active_menu
         .as_ref()
-        .map_or(Err(windows::Win32::Foundation::E_UNEXPECTED.into()), |m| m.show_in(hwnd, hmenu, at, pt.x, pt.y, extended));
+        .map_or(Err(windows::Win32::Foundation::E_UNEXPECTED.into()), |m| {
+            let prepared = m.prepare(hmenu, at, extended)?;
+            // Moved only now: the shell orders its own entries another way in an empty menu.
+            if default_first && let Some(to) = after_default_group(hmenu).filter(|&to| to > at) {
+                for _ in 0..at {
+                    let _ = DeleteMenu(hmenu, 0, MF_BYPOSITION);
+                }
+                ui::insert_entries(hwnd, hmenu, to - at, own, &mut bitmaps);
+            }
+            let _drawn = crate::menu_draw::attach(hwnd, hmenu, &(*app).theme, pt);
+            m.track(hwnd, hmenu, &prepared, pt.x, pt.y)
+        });
     (*app).active_menu = None;
     let _ = DestroyMenu(hmenu);
     for b in bitmaps {
@@ -1234,6 +1253,16 @@ pub(crate) unsafe fn track_menu(app: *mut App, menu: ContextMenu, own: &[Entry],
         commands::share_files(hwnd, paths.clone());
     }
     picked
+}
+
+/// The position after the separator that ends the group of `menu`'s default entry.
+unsafe fn after_default_group(menu: HMENU) -> Option<u32> {
+    let default = Some(GetMenuDefaultItem(menu, 1, GET_MENU_DEFAULT_ITEM_FLAGS(0))).filter(|&p| p != u32::MAX)?;
+    let separator = |&p: &u32| {
+        let mut i = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_FTYPE, ..Default::default() };
+        GetMenuItemInfoW(menu, p, true, &mut i).is_ok() && i.fType.contains(MFT_SEPARATOR)
+    };
+    (default..GetMenuItemCount(Some(menu)).max(0) as u32).find(separator).map(|p| p + 1)
 }
 
 const HOME_RECENT: usize = 0x3001;
@@ -2036,8 +2065,93 @@ pub(crate) unsafe fn rename_several(app: *mut App) {
     }
 }
 
-/// Selected and hot rows (and icon tiles) as rounded pills: the pill is painted first, then the control draws the
-/// item as unselected over it with a transparent text background.
+/// The window went inactive or came back, or a popup menu took the keyboard or gave it back: the lists' and the
+/// sidebar's and Home's selection and focus look different.
+pub(crate) unsafe fn repaint_states(app: *mut App) {
+    for list in [Some((*app).list), crate::dual::other_list(app)].into_iter().flatten() {
+        let _ = InvalidateRect(Some(list), None, false);
+    }
+    HOT.set(HOT.get().filter(|_| !(*app).inactive));
+    crate::sidebar::set_inactive((*app).sidebar, (*app).inactive);
+    crate::home::set_inactive((*app).home, (*app).inactive);
+}
+
+/// What the item stage of the row being drawn found, for its cells and its post-paint stage.
+#[derive(Clone, Copy)]
+struct Row {
+    list: isize,
+    i: usize,
+    /// The item's one silhouette: its fill and its focus ring share this edge.
+    shape: RECT,
+    /// Where text may show, left and right.
+    safe: (i32, i32),
+    fill: u32,
+    ink: u32,
+    selected: bool,
+    ring: bool,
+    /// An icon view's label: drawn here, as the control's own reaches past the shape.
+    label: Option<RECT>,
+    /// The DC it is drawn on, and SaveDC's answer from before the clip on what the control draws.
+    dc: isize,
+    saved: i32,
+}
+
+/// The silhouette of an item whose native bounds are `rc`, in a list whose client area (scroll bar left out) is
+/// `client`: a Details or Content row spans the visible width whatever its columns add up to, any other item stays in
+/// its own cell. An icon view's ends under its label (`icon_label`).
+fn item_shape(view: views::View, rc: &RECT, client: &RECT, dpi: i32) -> RECT {
+    let px = |v: i32| theme::muldiv(v, dpi, 96);
+    let (left, right) = match view {
+        views::View::Details | views::View::Content => (client.left + px(3), client.right - px(3)),
+        _ => (rc.left + px(2), rc.right - px(2)),
+    };
+    RECT { left, right, top: rc.top + px(1), bottom: rc.bottom - px(1) }
+}
+
+/// comctl32's room above an icon view's image, and before a name in Details: the same at every scale.
+const NATIVE_PAD: i32 = 2;
+
+/// The label of an icon view's item: at most two lines, centered, an ellipsis where it is cut.
+const LABEL_FLAGS: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT = windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(
+    DT_CENTER.0 | DT_END_ELLIPSIS.0 | DT_NOPREFIX.0 | windows::Win32::Graphics::Gdi::DT_WORDBREAK.0 | windows::Win32::Graphics::Gdi::DT_EDITCONTROL.0,
+);
+
+/// What two lines of `width` px can show of `name`, and a little more, so that what is left out still ends in an
+/// ellipsis: wrapping a whole name from an archive (up to 1022 characters) takes GDI tens of ms an item.
+unsafe fn two_lines(dc: HDC, name: &str, width: i32) -> String {
+    let (mut fit, mut size) = (0, windows::Win32::Foundation::SIZE::default());
+    let w = HSTRING::from(name.chars().take(width.max(0) as usize * 3 / 4).collect::<String>()); // measuring costs too
+    let ok = windows::Win32::Graphics::Gdi::GetTextExtentExPointW(dc, &w, w.len() as i32, 2 * width, Some(&mut fit), None, &mut size).as_bool();
+    let mut s = String::from_utf16_lossy(&w[..if ok { w.len().min(fit as usize + 8) } else { w.len() }]);
+    if s.len() < name.len() {
+        s.push('\u{2026}'); // zero-width characters all fit: without this a cut name could end where its extension seems to
+    }
+    s
+}
+
+/// Where the label `name` of an icon view's item goes, one or two lines tall, in the item's `shape` (its sides and
+/// top).
+unsafe fn icon_label(dc: HDC, name: &str, shape: &RECT, rc: &RECT, size: i32, dpi: i32) -> RECT {
+    let px = |v: i32| theme::muldiv(v, dpi, 96);
+    let top = rc.top + NATIVE_PAD + px(views::ICON_DROP) + size + px(views::LABEL_GAP);
+    let line = theme::line(dpi as u32);
+    let mut r = RECT { left: shape.left + px(6), right: shape.right - px(6), top, bottom: top };
+    let mut measured = r;
+    theme::draw_text(dc, &two_lines(dc, name, r.right - r.left), &mut measured, LABEL_FLAGS | windows::Win32::Graphics::Gdi::DT_CALCRECT);
+    r.bottom = top + (measured.bottom - top).clamp(line, 2 * line);
+    r
+}
+
+/// The row being drawn on `dc` is done: its clip comes off. A tile's text is measured on another DC in the middle of its
+/// drawing, with the list's own stages around that: those leave the row alone.
+unsafe fn end_row(dc: HDC) -> Option<Row> {
+    let row = ROWS.with_borrow_mut(|v| v.iter().position(|r| r.dc == dc.0 as isize).map(|k| v.swap_remove(k)))?;
+    let _ = RestoreDC(dc, row.saved);
+    Some(row)
+}
+
+/// Rows, tiles and icon cells: one silhouette each. The item stage paints its fill, the control draws the item as
+/// unselected over it, clipped to the inside, and the post-paint stage puts the keyboard focus on the silhouette's edge.
 unsafe fn draw_item(app: *mut App, p: &mut dual::PaneRef, cd: &mut NMLVCUSTOMDRAW) -> u32 {
     // A group's stages carry its id in dwItemSpec, not a row.
     if cd.dwItemType == LVCDI_GROUP {
@@ -2053,76 +2167,90 @@ unsafe fn draw_item(app: *mut App, p: &mut dual::PaneRef, cd: &mut NMLVCUSTOMDRA
             if p.view.skeleton {
                 draw_skeleton(app, p.list, cd.nmcd.hdc);
             }
+            end_row(cd.nmcd.hdc);
             CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT
         }
         CDDS_POSTPAINT => {
             let list = p.list;
-            theme::paint_card_corners(list, list, cd.nmcd.hdc, (*app).theme.background);
+            end_row(cd.nmcd.hdc);
+            theme::paint_card_corners(list, list, cd.nmcd.hdc, (*app).theme.background, Some((*app).theme.surface));
             CDRF_DODEFAULT
         }
         CDDS_ITEMPREPAINT => {
-            let (list, t) = (p.list, &(*app).theme);
+            let (list, t, dc) = (p.list, &(*app).theme, cd.nmcd.hdc);
+            end_row(dc);
             let i = cd.nmcd.dwItemSpec;
             let state = SendMessageW(list, LVM_GETITEMSTATE, Some(WPARAM(i)), Some(LPARAM((LVIS_SELECTED.0 | LVIS_FOCUSED.0) as isize))).0 as u32;
             // The folder a drag would drop into looks selected, as in Explorer (the hover is too faint in dark themes).
-            let selected = state & LVIS_SELECTED.0 != 0 || p.view.drop_row == Some(i);
-            let hot = cd.nmcd.uItemState.0 & CDIS_HOT.0 != 0;
-            // The keyboard focus is drawn here, since CDIS_FOCUS is stripped below. Contrast: a rectangle. Other
-            // themes: the shared focus ring, on a selected row too (its stripe stays), once the keyboard is in use
-            // (the system's focus-cue state, as for every other control).
-            let focused = state & LVIS_FOCUSED.0 != 0 && GetFocus() == list;
-            let focus = t.contrast.is_some() && focused;
-            let ring = t.contrast.is_none() && focused && SendMessageW(list, WM_QUERYUISTATE, None, None).0 as u32 & UISF_HIDEFOCUS == 0;
+            let target = p.view.drop_row == Some(i);
+            let selected = state & LVIS_SELECTED.0 != 0 || target;
+            // The control marks an item it tracks itself (single-click mode, `hover_at`), and paints a highlight over it.
+            let tracked = cd.nmcd.uItemState.0 & CDIS_HOT.0 != 0;
+            let hot = tracked || HOT.get() == Some((list.0 as isize, i));
+            // The keyboard focus is drawn here, since CDIS_FOCUS is stripped below: always in a contrast theme, else
+            // once the keyboard is in use (the system's focus-cue state, as for every other control).
+            let focused = state & LVIS_FOCUSED.0 != 0 && GetFocus() == list && !(*app).in_menu && !(*app).inactive;
+            let ring = focused && (t.contrast.is_some() || SendMessageW(list, WM_QUERYUISTATE, None, None).0 as u32 & UISF_HIDEFOCUS == 0);
             // A folder compare's mark (none in contrast themes, where the Compare column's text says it).
             let tint = if selected || hot { None } else { crate::compare_view::tint(app, p, i) };
-            let fill = if selected { t.selection } else if hot { theme::hover(t) } else { tint.unwrap_or(t.surface) };
-            if selected || hot || focus || ring || tint.is_some() {
-                // nmcd.rc is the item's rect; asking the list for it here (LVM_GETITEMRECT) stops it drawing the item.
-                let r = cd.nmcd.rc;
-                let mut client = RECT::default();
-                let _ = GetClientRect(list, &mut client);
-                let dpi = GetDpiForWindow(list) as i32;
-                let (m, v) = (4 * dpi / 96, dpi / 96);
-                // A details row spans the visible width, whatever the columns add up to.
-                let details = p.views.view == views::View::Details;
-                let (left, right) = if details { (client.left, client.right) } else { (r.left, r.right) };
-                let pill = RECT { left: left + m, top: r.top + v, right: right - m, bottom: r.bottom - v };
-                if selected || hot || tint.is_some() {
-                    theme::fill_round(cd.nmcd.hdc, &pill, fill, 6 * dpi / 96);
-                }
-                if hot && !selected {
-                    theme::hot_outline(cd.nmcd.hdc, &pill, t, 6 * dpi / 96, dpi as u32);
-                }
-                // The selection's own mark, apart from its fill: an accent stripe in the leading gutter of a details
-                // row, inside the leading edge of an icon.
-                if selected {
-                    let x = if details { left + (m - 3 * dpi / 96).max(0) / 2 } else { pill.left + 2 * dpi / 96 };
-                    theme::selection_mark(cd.nmcd.hdc, x, pill.top, pill.bottom, t, dpi as u32);
-                }
-                if focus {
-                    let _ = windows::Win32::Graphics::Gdi::DrawFocusRect(cd.nmcd.hdc, &pill);
-                }
-                if ring {
-                    theme::focus_ring(cd.nmcd.hdc, &pill, t, fill, 6 * dpi / 96, dpi as u32);
-                }
+            let fill = match (selected, hot) {
+                (true, _) if (*app).inactive && !target => theme::selected_inactive(t),
+                (true, hot) => theme::selected(t, hot || target, false),
+                (false, true) => theme::hover(t),
+                _ => tint.unwrap_or(t.surface),
+            };
+            // nmcd.rc is the item's rect; asking the list for it here (LVM_GETITEMRECT) stops it drawing the item.
+            let rc = cd.nmcd.rc;
+            let mut client = RECT::default();
+            let _ = GetClientRect(list, &mut client);
+            let dpi = GetDpiForWindow(list) as i32;
+            let px = |v: i32| theme::muldiv(v, dpi, 96);
+            let view = p.views.view;
+            let mut shape = item_shape(view, &rc, &client, dpi);
+            let label = view.has_captions().then(|| icon_label(dc, &source::row_text_in(app, p, i, 0), &shape, &rc, p.views.image_px(), dpi));
+            if let Some(l) = label {
+                shape.bottom = l.bottom + px(views::LABEL_FOOT) + px(2);
+            }
+            if selected || hot || tint.is_some() {
+                theme::item_fill(dc, &shape, t, t.surface, fill, px(6));
+            }
+            if hot && !selected {
+                theme::hot_outline(dc, &RECT { right: shape.right - 1, bottom: shape.bottom - 1, ..shape }, t, px(6), dpi as u32);
             }
             cd.nmcd.uItemState.0 &= !(CDIS_SELECTED.0 | CDIS_HOT.0 | CDIS_FOCUS.0);
             let dim = is_cut(app, p.tab, i);
             p.view.dim_row = dim.then_some(i);
-            SEL_ROW.set(selected.then_some((list.0 as isize, i)));
             let ink = if dim { t.secondary_text } else { t.text };
-            cd.clrText = COLORREF(if selected { theme::on_selection(t, ink) } else { ink });
+            let ink = if selected { theme::on_selection(t, ink) } else { ink };
+            cd.clrText = COLORREF(ink);
             cd.clrTextBk = COLORREF(CLR_NONE as u32);
-            // A drive of This PC in Tiles gets its free-space bar once the item is drawn.
-            let names = (*app).profile.show_extensions && p.views.view == views::View::Details;
-            LABEL_COLORS.set(names.then_some((p.list.0 as isize, i, fill, cd.clrText.0)));
-            CDRF_NEWFONT | CDRF_NOTIFYSUBITEMDRAW | if names || crate::places::has_bar(app, p, i) { CDRF_NOTIFYPOSTPAINT } else { 0 }
+            let safe = (shape.left + px(4), shape.right - px(4));
+            let saved = SaveDC(dc);
+            // The control's highlight covers the whole shape, not a part of it.
+            let clip = if tracked { (shape.left, shape.right) } else { safe };
+            if label.is_some() {
+                // The image ICON_DROP under the control's own place, not halfway down its slot, and no native label.
+                let half = (px(views::ICON_ROOM) + 1) / 2;
+                let _ = windows::Win32::Graphics::Gdi::OffsetViewportOrgEx(dc, 0, px(views::ICON_DROP) - half, None);
+                IntersectClipRect(dc, clip.0, rc.top, clip.1, rc.top + NATIVE_PAD + p.views.image_px() + half);
+            } else {
+                IntersectClipRect(dc, clip.0, shape.top, clip.1, shape.bottom);
+            }
+            ROWS.with_borrow_mut(|v| v.push(Row { list: list.0 as isize, i, shape, safe, fill, ink, selected, ring, label, dc: dc.0 as isize, saved }));
+            CDRF_NEWFONT | CDRF_NOTIFYSUBITEMDRAW | CDRF_NOTIFYPOSTPAINT
         }
         CDDS_ITEMPOSTPAINT => {
-            if let Some((_, i, bg, fg)) = LABEL_COLORS.take().filter(|(list, row, ..)| *list == p.list.0 as isize && *row == cd.nmcd.dwItemSpec) {
-                draw_filename(app, p, cd.nmcd.hdc, i, bg, fg);
-            } else {
-                crate::places::draw_bar(app, p, cd);
+            let dc = cd.nmcd.hdc;
+            let Some(row) = end_row(dc).filter(|r| (r.list, r.i) == (p.list.0 as isize, cd.nmcd.dwItemSpec)) else { return CDRF_DODEFAULT };
+            match row.label {
+                Some(at) => draw_label(app, p, dc, &row, at),
+                None if p.views.view.px() == 0 => draw_filename(app, p, dc, &row),
+                None => crate::places::draw_bar(app, p, cd),
+            }
+            if row.ring {
+                let t = &(*app).theme;
+                let dpi = GetDpiForWindow(p.list);
+                theme::item_ring(dc, &row.shape, t, t.surface, row.fill, theme::muldiv(6, dpi as i32, 96), dpi);
             }
             CDRF_DODEFAULT
         }
@@ -2133,8 +2261,9 @@ unsafe fn draw_item(app: *mut App, p: &mut dual::PaneRef, cd: &mut NMLVCUSTOMDRA
             }
             cd.nmcd.uItemState.0 &= !(CDIS_SELECTED.0 | CDIS_HOT.0 | CDIS_FOCUS.0);
             let t = &(*app).theme;
-            // The row's selection, as its item stage found it (no query per cell).
-            let selected = SEL_ROW.get() == Some((p.list.0 as isize, cd.nmcd.dwItemSpec));
+            // The row as its item stage found it (no query per cell).
+            let row = ROWS.with_borrow(|v| v.iter().find(|r| (r.dc, r.list, r.i) == (cd.nmcd.hdc.0 as isize, p.list.0 as isize, cd.nmcd.dwItemSpec)).copied());
+            let selected = row.is_some_and(|r| r.selected);
             // Names in the text colour, other columns in the secondary one, a selected row's all in the text colour.
             let ink = if p.view.dim_row == Some(cd.nmcd.dwItemSpec) || (cd.iSubItem > 0 && !selected) { t.secondary_text } else { t.text };
             cd.clrText = COLORREF(if selected { theme::on_selection(t, ink) } else { ink });
@@ -2143,15 +2272,31 @@ unsafe fn draw_item(app: *mut App, p: &mut dual::PaneRef, cd: &mut NMLVCUSTOMDRA
                 let font = SendMessageW(p.list, WM_GETFONT, None, None).0;
                 windows::Win32::Graphics::Gdi::SelectObject(cd.nmcd.hdc, windows::Win32::Graphics::Gdi::HGDIOBJ(font as *mut c_void));
             }
-            // A search's Folder column keeps the end of the path that tells two folders apart.
-            if cd.iSubItem == 1 && p.views.view == views::View::Details && matches!(nav::source_of(app, p.tab), Some(Source::Search(_))) {
-                draw_folder_cell(p.list, cd);
-                return CDRF_SKIPDEFAULT;
+            if cd.iSubItem > 0 && p.views.view == views::View::Details {
+                let end = row.map_or(cd.nmcd.rc.right, |r| r.safe.1);
+                // A search's Folder column keeps the end of the path that tells two folders apart.
+                let path = cd.iSubItem == 1 && matches!(nav::source_of(app, p.tab), Some(Source::Search(_)));
+                // A column that runs out of the row ends in an ellipsis there, not in half a letter.
+                if path || cd.nmcd.rc.right > end {
+                    draw_cell(p.list, cd, end, path);
+                    return CDRF_SKIPDEFAULT;
+                }
             }
             CDRF_NEWFONT
         }
         _ => CDRF_DODEFAULT,
     }
+}
+
+/// The name under an icon view's image, in the font the control uses for it; not while it is being edited.
+unsafe fn draw_label(app: *mut App, p: &mut dual::PaneRef, dc: HDC, row: &Row, at: RECT) {
+    let editing = SendMessageW(p.list, LVM_GETEDITCONTROL, None, None).0 != 0;
+    if editing && SendMessageW(p.list, LVM_GETITEMSTATE, Some(WPARAM(row.i)), Some(LPARAM(LVIS_FOCUSED.0 as isize))).0 != 0 {
+        return;
+    }
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, COLORREF(row.ink));
+    theme::draw_text(dc, &two_lines(dc, &source::row_text_in(app, p, row.i, 0), at.right - at.left), &mut { at }, LABEL_FLAGS);
 }
 
 /// Shorten a displayed filename only. Leave dotfiles and extensionless names to the native renderer.
@@ -2172,68 +2317,89 @@ fn fit_filename(name: &str, fits: impl Fn(&str) -> bool) -> Option<String> {
     None
 }
 
-unsafe fn draw_filename(app: *mut App, p: &mut dual::PaneRef, dc: HDC, i: usize, bg: u32, fg: u32) {
-    let list = p.list;
+/// Redraws a name beside a small icon that does not fit: shortened before its extension when extensions show, else at
+/// its end where the row's inside ends before the control's label does.
+unsafe fn draw_filename(app: *mut App, p: &mut dual::PaneRef, dc: HDC, row: &Row) {
+    let (list, i) = (p.list, row.i);
     let mut r = RECT { left: LVIR_LABEL as i32, ..Default::default() };
     if SendMessageW(list, LVM_GETEDITCONTROL, None, None).0 != 0
-        || SendMessageW(list, LVM_GETSUBITEMRECT, Some(WPARAM(i)), Some(LPARAM(&mut r as *mut _ as isize))).0 == 0 {
+        || SendMessageW(list, LVM_GETITEMRECT, Some(WPARAM(i)), Some(LPARAM(&mut r as *mut _ as isize))).0 == 0 {
         return;
     }
     let name = source::row_text_in(app, p, i, 0);
     let inset = (GetDpiForWindow(list) as i32 * 3 / 96).max(2);
-    r.right -= inset;
+    let cut = r.right > row.safe.1;
+    r.right = if cut { row.safe.1 } else { r.right - inset };
     r.top += inset;
     r.bottom -= inset;
     let fits = |s: &str| {
         let mut size = windows::Win32::Foundation::SIZE::default();
         let _ = windows::Win32::Graphics::Gdi::GetTextExtentPoint32W(dc, &s.encode_utf16().collect::<Vec<_>>(), &mut size);
-        size.cx <= r.right - r.left - inset
+        size.cx <= r.right - r.left - NATIVE_PAD
     };
-    if let Some(short) = fit_filename(&name, fits) {
-        let brush = CreateSolidBrush(COLORREF(bg));
+    let short = (*app).profile.show_extensions.then(|| fit_filename(&name, fits)).flatten();
+    if short.is_some() || cut && !fits(&name) {
+        // Scrolled sideways, the name starts left of the row's inside.
+        let saved = SaveDC(dc);
+        IntersectClipRect(dc, row.safe.0, r.top, row.safe.1, r.bottom);
+        let brush = CreateSolidBrush(COLORREF(row.fill));
         FillRect(dc, &r, brush);
         let _ = DeleteObject(brush.into());
-        r.left += inset;
+        r.left += NATIVE_PAD;
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, COLORREF(fg));
-        theme::draw_text(dc, &short, &mut r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        SetTextColor(dc, COLORREF(row.ink));
+        let end = if short.is_some() { Default::default() } else { DT_END_ELLIPSIS };
+        theme::draw_text(dc, short.as_ref().unwrap_or(&name), &mut r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | end);
+        let _ = RestoreDC(dc, saved);
     }
 }
 
 /// Where a row's name starts in its first column, from the column's edge: the first row's label against its bounds,
-/// else 6 px plus a small icon and 4.
+/// else 4 px, a small icon in its slot (`views::tall_icon`) and the control's own room before a name.
 unsafe fn name_offset(list: HWND, dpi: i32) -> i32 {
     let (mut b, mut l) = (RECT { left: LVIR_BOUNDS as i32, ..Default::default() }, RECT { left: LVIR_LABEL as i32, ..Default::default() });
     let got = SendMessageW(list, LVM_GETITEMCOUNT, None, None).0 > 0
         && SendMessageW(list, LVM_GETSUBITEMRECT, Some(WPARAM(0)), Some(LPARAM(&mut b as *mut RECT as isize))).0 != 0
         && SendMessageW(list, LVM_GETSUBITEMRECT, Some(WPARAM(0)), Some(LPARAM(&mut l as *mut RECT as isize))).0 != 0;
-    if got && l.left > b.left { l.left - b.left } else { (6 + 16 + 4) * dpi / 96 }
+    if got && l.left > b.left { l.left - b.left + NATIVE_PAD } else { (4 + 8 + 16 + 4) * dpi / 96 + NATIVE_PAD }
 }
 
-/// A search row's Folder cell: the whole path when it fits, else its deepest whole folders after "…\\", the root in
-/// front when that fits too, else the end of the last folder. Only the drawing is shortened: the text, sort, tooltip
-/// and accessible value keep the path.
-unsafe fn draw_folder_cell(list: HWND, cd: &NMLVCUSTOMDRAW) {
+/// A Details cell the control would cut: its text ends in an ellipsis at `end` (the row's inside) at the latest,
+/// aligned as its column is. `path`: a search row's Folder, the whole path when it fits, else its deepest whole folders
+/// after "…\\", the root in front when that fits too, else the end of the last folder. Only the drawing is shortened: the
+/// text, sort, tooltip and accessible value stay whole.
+unsafe fn draw_cell(list: HWND, cd: &NMLVCUSTOMDRAW, end: i32, path: bool) {
     let mut buf = [0u16; 1024];
-    let mut item = LVITEMW { iSubItem: 1, pszText: PWSTR(buf.as_mut_ptr()), cchTextMax: buf.len() as i32, ..Default::default() };
+    let mut item = LVITEMW { iSubItem: cd.iSubItem, pszText: PWSTR(buf.as_mut_ptr()), cchTextMax: buf.len() as i32, ..Default::default() };
     let n = SendMessageW(list, LVM_GETITEMTEXTW, Some(WPARAM(cd.nmcd.dwItemSpec)), Some(LPARAM(&mut item as *mut _ as isize))).0 as usize;
-    let path = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
+    let text = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
     let dc = cd.nmcd.hdc;
     let inset = 6 * GetDpiForWindow(list) as i32 / 96;
-    let mut r = RECT { left: cd.nmcd.rc.left + inset, right: cd.nmcd.rc.right - inset, ..cd.nmcd.rc };
-    let room = r.right - r.left;
-    let fits = |s: &str| {
-        let w: Vec<u16> = s.encode_utf16().collect();
-        let mut size = windows::Win32::Foundation::SIZE::default();
-        let _ = windows::Win32::Graphics::Gdi::GetTextExtentPoint32W(dc, &w, &mut size);
-        size.cx <= room
-    };
+    let mut r = RECT { left: cd.nmcd.rc.left + inset, right: (cd.nmcd.rc.right - inset).min(end), ..cd.nmcd.rc };
+    if r.right <= r.left {
+        return;
+    }
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, cd.clrText);
-    theme::draw_text(dc, &fit_path(&path, fits), &mut r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    let line = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+    if path {
+        let room = r.right - r.left;
+        let fits = |s: &str| {
+            let w: Vec<u16> = s.encode_utf16().collect();
+            let mut size = windows::Win32::Foundation::SIZE::default();
+            let _ = windows::Win32::Graphics::Gdi::GetTextExtentPoint32W(dc, &w, &mut size);
+            size.cx <= room
+        };
+        theme::draw_text(dc, &fit_path(&text, fits), &mut r, line);
+    } else {
+        let mut col = LVCOLUMNW { mask: LVCF_FMT, ..Default::default() };
+        SendMessageW(list, LVM_GETCOLUMNW, Some(WPARAM(cd.iSubItem as usize)), Some(LPARAM(&mut col as *mut _ as isize)));
+        let align = if col.fmt.0 & LVCFMT_RIGHT.0 != 0 { DT_RIGHT } else { Default::default() };
+        theme::draw_text(dc, &text, &mut r, line | DT_END_ELLIPSIS | align);
+    }
 }
 
-/// `path` shortened from its start to what `fits` accepts (see `draw_folder_cell`).
+/// `path` shortened from its start to what `fits` accepts (see `draw_cell`).
 pub(crate) fn fit_path(path: &str, fits: impl Fn(&str) -> bool) -> String {
     if fits(path) {
         return path.to_string();
@@ -2654,11 +2820,12 @@ pub(crate) unsafe extern "system" fn header_subclass(hwnd: HWND, msg: u32, wpara
 }
 
 thread_local! {
-    /// The row (list, index) whose item stage just found it selected, for its cells' ink.
-    static LABEL_COLORS: Cell<Option<(isize, usize, u32, u32)>> = const { Cell::new(None) };
-    static SEL_ROW: Cell<Option<(isize, usize)>> = const { Cell::new(None) };
+    /// The rows being drawn, one per DC: a shell call inside one may pump messages, and the other pane paint meanwhile.
+    static ROWS: RefCell<Vec<Row>> = const { RefCell::new(Vec::new()) };
     /// The list font (handle) and its 600 weight copy, for the column headings.
     static HEADER_FONT: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
+    /// The item under the pointer (list, index), see `hover_at`.
+    static HOT: Cell<Option<(isize, usize)>> = const { Cell::new(None) };
 }
 
 /// The 600 weight copy of `font`, made once per font (the list's changes with the DPI, text size and theme).
@@ -2680,6 +2847,57 @@ unsafe fn semibold(font: HFONT) -> HFONT {
     made
 }
 
+/// Whether a hit test found an item, not the empty space the control reports with an item's index all the same.
+fn on_item(ht: &LVHITTESTINFO) -> bool {
+    ht.flags.0 & windows::Win32::UI::Controls::LVHT_NOWHERE.0 == 0
+}
+
+/// WM_MOUSEMOVE over `list`: the item under the pointer shows it. The control paints a highlight of its own over the item
+/// it tracks, whatever its custom draw says of CDIS_HOT, so it is told not to track (LVN_HOTTRACK) and this does. Not
+/// when a single click opens items: the control's underline, hand and click are for the item it tracks.
+unsafe fn hover_at(app: *mut App, list: HWND, pt: POINT) {
+    let mut ht = LVHITTESTINFO { pt, ..Default::default() };
+    let i = SendMessageW(list, LVM_HITTEST, None, Some(LPARAM(&mut ht as *mut _ as isize))).0;
+    // Not LVHT_NOWHERE: with a tip up, the control still names the tip's row for a point in the empty space below the rows.
+    let item = usize::try_from(i).ok().filter(|_| on_item(&ht) && !(*app).profile.single_click && !(*app).inactive);
+    if item.is_some() {
+        let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: list, dwHoverTime: 0 };
+        let _ = TrackMouseEvent(&mut tme);
+    }
+    set_hot(list, item);
+}
+
+/// Marks the item of `list` under the pointer and repaints what changed.
+unsafe fn set_hot(list: HWND, item: Option<usize>) {
+    let new = item.map(|i| (list.0 as isize, i));
+    let old = HOT.get();
+    if old == new || new.is_none() && old.is_some_and(|o| o.0 != list.0 as isize) {
+        return;
+    }
+    HOT.set(new);
+    for (l, i) in [old, new].into_iter().flatten() {
+        SendMessageW(HWND(l as *mut c_void), LVM_REDRAWITEMS, Some(WPARAM(i)), Some(LPARAM(i as isize)));
+    }
+}
+
+/// `list`'s rows are other items now: none is under the pointer until it moves.
+pub(crate) fn forget_hot(list: HWND) {
+    HOT.set(HOT.get().filter(|h| h.0 != list.0 as isize));
+}
+
+/// Before an icon view paints: the control asks for a changed item's own bounds, which end at its native label. The
+/// shape drawn here ends lower (`item_shape`), so the repaint reaches as far.
+unsafe fn grow_update(app: *mut App, list: HWND) {
+    if !dual::pane_of(app, list).is_some_and(|p| p.views.view.has_captions()) {
+        return;
+    }
+    let mut r = RECT::default();
+    if windows::Win32::Graphics::Gdi::GetUpdateRect(list, Some(&mut r), false).as_bool() {
+        let more = theme::muldiv(16, GetDpiForWindow(list) as i32, 96);
+        let _ = InvalidateRect(Some(list), Some(&RECT { top: r.top - more, bottom: r.bottom + more, ..r }), false);
+    }
+}
+
 thread_local! {
     /// The list is handling the user's own click or key (its modal drag-select loop included).
     static USER_INPUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -2699,6 +2917,14 @@ pub(crate) unsafe extern "system" fn subclass(hwnd: HWND, msg: u32, wparam: WPAR
     let _enter = dual::Enter::new(data as *mut App);
     let input = (WM_KEYFIRST..=WM_KEYLAST).contains(&msg) || ((WM_MOUSEFIRST..=WM_MOUSELAST).contains(&msg) && msg != WM_MOUSEMOVE);
     let _user = input.then(|| UserInput(USER_INPUT.replace(true)));
+    if msg == WM_PAINT {
+        grow_update(data as *mut App, hwnd);
+    }
+    if msg == WM_MOUSEMOVE {
+        hover_at(data as *mut App, hwnd, POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 });
+    } else if msg == WM_MOUSELEAVE {
+        set_hot(hwnd, None);
+    }
     // Only the header's custom draw; the label tooltip sends NM_CUSTOMDRAW too.
     if msg == WM_NOTIFY && (*(lparam.0 as *const NMHDR)).code == NM_CUSTOMDRAW
         && (*(lparam.0 as *const NMHDR)).hwndFrom.0 == SendMessageW(hwnd, LVM_GETHEADER, None, None).0 as *mut _
@@ -2731,11 +2957,12 @@ pub(crate) unsafe extern "system" fn subclass(hwnd: HWND, msg: u32, wparam: WPAR
     // The marked row moves away from the pointer; the next DragOver marks the one under it.
     if matches!(msg, WM_VSCROLL | WM_HSCROLL | WM_MOUSEWHEEL | WM_MOUSEHWHEEL | LVM_SCROLL) {
         set_drop_row(data as *mut App, None);
+        set_hot(hwnd, None);
     }
     if msg == WM_MBUTTONUP {
         let mut ht = LVHITTESTINFO { pt: POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 }, ..Default::default() };
         let i = SendMessageW(hwnd, LVM_HITTEST, None, Some(LPARAM(&mut ht as *mut _ as isize))).0;
-        if i >= 0 {
+        if i >= 0 && on_item(&ht) {
             open_in_background(data as *mut App, i as usize);
         }
         return LRESULT(0);
@@ -2847,7 +3074,14 @@ pub(crate) unsafe extern "system" fn subclass(hwnd: HWND, msg: u32, wparam: WPAR
         }
         crate::panes::stop_hover(app);
     }
+    // The item under a click, taken before the click: a click on empty space must not move the list under a double-click.
+    let mut ht = LVHITTESTINFO { pt: POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 }, ..Default::default() };
+    let clicked = if msg == WM_LBUTTONDOWN { SendMessageW(hwnd, LVM_HITTEST, None, Some(LPARAM(&mut ht as *mut _ as isize))).0 } else { -1 };
     let r = DefSubclassProc(hwnd, msg, wparam, lparam);
+    // A click is content with an item cut a little: its ring would stay cut.
+    if clicked >= 0 && on_item(&ht) && (*app).views.view.has_captions() {
+        SendMessageW(hwnd, LVM_ENSUREVISIBLE, Some(WPARAM(clicked as usize)), Some(LPARAM(0)));
+    }
     if msg == WM_SIZE && views::tile_follows_width(app) {
         views::set_tile_info(app); // the tile is as wide as the list, or at most as wide
     }
@@ -2863,8 +3097,12 @@ unsafe fn other_list_message(app: *mut App, hwnd: HWND, msg: u32, wparam: WPARAM
     }
     if matches!(msg, WM_VSCROLL | WM_HSCROLL | WM_MOUSEWHEEL | WM_MOUSEHWHEEL | LVM_SCROLL) {
         set_drop_row_of(app, hwnd, None);
+        set_hot(hwnd, None);
     }
     let r = DefSubclassProc(hwnd, msg, wparam, lparam);
+    if msg == WM_SIZE {
+        dual::lend(app, |app| if views::tile_follows_width(app) { views::set_tile_info(app) });
+    }
     theme::card_message(hwnd, msg, (*app).theme.background);
     r
 }
@@ -2890,10 +3128,9 @@ unsafe fn draw_header(app: *mut App, list: HWND, nm: &NMCUSTOMDRAW) -> u32 {
             fill(&r, t.surface);
             let hot = windows::Win32::UI::WindowsAndMessaging::GetPropW(header, HEADER_HOT).0 as usize == nm.dwItemSpec + 1 || nm.uItemState.0 & CDIS_HOT.0 != 0;
             if hot {
-                let m = 4 * dpi / 96;
-                let hr = RECT { left: r.left + m, top: r.top + m, right: r.right - m, bottom: r.bottom - m };
-                theme::fill_round(nm.hdc, &hr, theme::hover(t), 6 * dpi / 96);
-                theme::hot_outline(nm.hdc, &hr, t, 6 * dpi / 96, dpi as u32);
+                let (x, y) = (theme::muldiv(3, dpi, 96), theme::muldiv(2, dpi, 96));
+                let hr = RECT { left: r.left + x, top: r.top + y, right: r.right - x, bottom: r.bottom - y };
+                theme::item_hover(nm.hdc, &hr, t, t.surface, theme::muldiv(6, dpi, 96), dpi as u32);
             }
             let mut buf = [0u16; 260];
             let mut hi = HDITEMW { mask: HDI_TEXT | HDI_FORMAT, pszText: PWSTR(buf.as_mut_ptr()), cchTextMax: buf.len() as i32, ..Default::default() };
@@ -2912,12 +3149,17 @@ unsafe fn draw_header(app: *mut App, list: HWND, nm: &NMCUSTOMDRAW) -> u32 {
                 let own = l.columns.get(nm.dwItemSpec).is_some_and(|c| crate::own_cols::is_own(c.index));
                 if filtered { Some('\u{E71C}') } else { (hot && !own && filter_zone(r.left, r.right, dpi).is_some()).then_some('\u{E70D}') }
             });
-            let room = if filter_glyph.is_some() { 20 * dpi / 96 } else { 0 };
+            let room = if filter_glyph.is_some() { 22 * dpi / 96 } else { p };
             // The first heading starts where the names do, past the icon (and the check box).
             let lead = if nm.dwItemSpec == 0 { name_offset(list, dpi) } else { p };
             let right_aligned = hi.fmt.0 & HDF_RIGHT.0 != 0;
             let slot = if sorted { 14 * dpi / 96 } else { 0 };
-            let mut tr = RECT { left: r.left + lead, right: (r.right - p - room).max(r.left + lead), ..r };
+            // Where the rows' text ends, in the header's own coordinates (it moves as the list scrolls sideways).
+            let (mut client, mut at) = (RECT::default(), [POINT::default()]);
+            let _ = GetClientRect(list, &mut client);
+            windows::Win32::Graphics::Gdi::MapWindowPoints(Some(header), Some(list), &mut at);
+            let end = client.right - theme::muldiv(7, dpi, 96) - at[0].x;
+            let mut tr = RECT { left: r.left + lead, right: (r.right - room).min(end).max(r.left + lead), ..r };
             // The sort mark's slot is kept before the title is shortened: after a leading-aligned title, before a
             // trailing-aligned one.
             if right_aligned {
@@ -2929,7 +3171,10 @@ unsafe fn draw_header(app: *mut App, list: HWND, nm: &NMCUSTOMDRAW) -> u32 {
             let f = crate::rtl::text(nm.hdc, &buf[..len], DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | align);
             let mut measured = RECT { left: 0, top: 0, right: tr.right - tr.left, bottom: 0 };
             DrawTextW(nm.hdc, &mut buf[..len], &mut measured, f | windows::Win32::Graphics::Gdi::DT_CALCRECT);
+            let saved = SaveDC(nm.hdc);
+            IntersectClipRect(nm.hdc, theme::muldiv(7, dpi, 96) - at[0].x, r.top, r.right, r.bottom);
             DrawTextW(nm.hdc, &mut buf[..len], &mut tr, f);
+            let _ = RestoreDC(nm.hdc, saved);
             SelectObject(nm.hdc, old_font);
             if sorted {
                 let w = (measured.right - measured.left).min(tr.right - tr.left);
@@ -2946,8 +3191,8 @@ unsafe fn draw_header(app: *mut App, list: HWND, nm: &NMCUSTOMDRAW) -> u32 {
             if let Some(g) = filter_glyph {
                 let font = theme::icon_font(dpi as u32, 10);
                 let old = SelectObject(nm.hdc, font.into());
-                let zone = RECT { left: (r.right - 20 * dpi / 96).max(r.left), ..r };
-                DrawTextW(nm.hdc, &mut [g as u16], &mut RECT { right: zone.right - 2 * dpi / 96, ..zone }, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+                // Centred 12 px from the column's end, clear of the hover fill's curve.
+                DrawTextW(nm.hdc, &mut [g as u16], &mut RECT { left: r.right - 20 * dpi / 96, right: r.right - 4 * dpi / 96, ..r }, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
                 SelectObject(nm.hdc, old);
                 let _ = DeleteObject(font.into());
             }
@@ -2965,7 +3210,7 @@ unsafe fn draw_header(app: *mut App, list: HWND, nm: &NMCUSTOMDRAW) -> u32 {
             fill(&RECT { left: right, ..nm.rc }, t.surface);
             // The header covers the card's top corners.
             if let Ok(list) = GetParent(header) {
-                theme::paint_card_corners(list, header, nm.hdc, t.background);
+                theme::paint_card_corners(list, header, nm.hdc, t.background, None);
             }
             CDRF_DODEFAULT
         }
@@ -3032,6 +3277,20 @@ mod tests {
         assert_eq!(fit_filename("short.txt", fits), None);
         assert_eq!(fit_filename("abcd-1234.extension", fits).as_deref(), Some("\u{2026}4.extension"));
         assert!(fit_filename("مجلد-12345678.pdf", fits).is_some_and(|s| s.ends_with("5678.pdf")));
+    }
+
+    #[test]
+    fn an_items_shape_spans_the_row_or_stays_in_its_cell() {
+        let (rc, client) = (RECT { left: -40, top: 70, right: 900, bottom: 100 }, RECT { left: 0, top: 0, right: 500, bottom: 400 });
+        let want = |left, right| RECT { left, right, top: 71, bottom: 99 };
+        for view in [views::View::Details, views::View::Content] {
+            assert_eq!(item_shape(view, &rc, &client, 96), want(3, 497), "the visible width, however wide the columns are");
+        }
+        let cell = RECT { left: 100, right: 220, ..rc };
+        for view in [views::View::Small, views::View::List, views::View::Tiles, views::View::Medium] {
+            assert_eq!(item_shape(view, &cell, &client, 96), want(102, 218), "its own cell");
+        }
+        assert_eq!(item_shape(views::View::Details, &rc, &client, 192), RECT { left: 6, right: 494, top: 72, bottom: 98 });
     }
 
     #[test]
@@ -3552,5 +3811,17 @@ mod tests {
         assert!(!pastable("C:\\x.rar\\y\" & calc & \""));
         assert!(!pastable("C:\\x.rar\\y\ncalc"));
         assert!(!pastable("C:\\x.rar\\y\rcalc"));
+    }
+
+    #[test]
+    fn a_cut_label_always_ends_in_an_ellipsis() {
+        // Characters with no width all fit in two lines: the label must not end at "report.pdf" as if that were the name.
+        let hidden = format!("report.pdf{}.exe", "\u{200B}".repeat(60));
+        unsafe {
+            let dc = windows::Win32::Graphics::Gdi::CreateCompatibleDC(None);
+            assert!(two_lines(dc, &hidden, 88).ends_with('\u{2026}'));
+            assert_eq!(two_lines(dc, "report.pdf", 88), "report.pdf");
+            let _ = windows::Win32::Graphics::Gdi::DeleteDC(dc);
+        }
     }
 }
