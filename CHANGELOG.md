@@ -45,6 +45,8 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 - An install or update that is interrupted no longer leaves the install folder without `rexplorer.exe`, and two
   installs started at once wait for each other.
 - A release is published only from a tag on `master`, and only after the app's own verifier has accepted its exes.
+- With the Windows Search service off, Gallery lists the pictures of your Pictures library, newest first (the newest
+  5,000 at most). It was empty. rexplorer asks whether the service runs and does not start it.
 
 ## 1.4.1 - 2026-12-22
 

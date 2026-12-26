@@ -905,6 +905,61 @@ Run-Check 'search' {
   } finally { Remove-Fresh }
 }
 
+# The picture files below the Pictures library's folders, counted without the app: the folders its .library-ms names, else
+# the Pictures folder; no hidden item, no link, each file once; the extensions of `kind:picture` (core/query.rs PICTURE).
+function Get-PictureCount {
+  $dirs = @()
+  $lib = Join-Path $SavedEnv['APPDATA'] 'Microsoft\Windows\Libraries\Pictures.library-ms'
+  if (Test-Path -LiteralPath $lib) {
+    $known = @{ '33E28130-4E1E-4676-835A-98395C3BC3BB' = 'MyPictures'; 'B6EBFB86-6907-413C-9AF7-4FC2ABF07CC5' = 'CommonPictures' }
+    # A file that does not parse fails with these words only: the parser's own message quotes the file, the user's paths.
+    $urls = try { ([xml](Get-Content -LiteralPath $lib -Raw -Encoding UTF8)).GetElementsByTagName('url') } catch { throw 'the Pictures library file could not be read' }
+    foreach ($n in $urls) {
+      $u = $n.InnerText
+      if ($u -match '^knownfolder:\{(.+)\}$') { $u = if ($known[$Matches[1]]) { [Environment]::GetFolderPath($known[$Matches[1]]) } else { throw 'the library names a known folder this check does not know' } }
+      if ($u) { $dirs += $u }
+    }
+  }
+  if (-not $dirs) { $dirs = @([Environment]::GetFolderPath('MyPictures')) }
+  $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+  $todo = New-Object 'System.Collections.Generic.Queue[string]'; foreach ($d in $dirs) { $todo.Enqueue($d) }
+  while ($todo.Count) {
+    foreach ($e in Get-ChildItem -LiteralPath $todo.Dequeue() -ErrorAction SilentlyContinue) {
+      if (($e.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $e.LinkType -in 'SymbolicLink', 'Junction') { continue }
+      if ($e.PSIsContainer) { $todo.Enqueue($e.FullName) }
+      elseif ($e.Extension -match '^\.(png|jpe?g|gif|bmp|webp|ico|tiff?|hei[cf]|avif|jxl|svg|raw|dng|cr2|nef|arw)$') { $null = $seen.Add($e.FullName) }
+    }
+  }
+  $seen.Count
+}
+Run-Check 'gallery-without-index' {
+  # Gallery with the Windows Search service off lists the pictures of the Pictures library (the shell's own listing is
+  # empty then); with the service running it lists what the shell lists. Counts only: the files are the user's.
+  $id = '::{E88865EA-0E1C-4E20-9AA6-EDCD0212C87C}'
+  $gallery = (New-Object -ComObject Shell.Application).NameSpace("shell:$id")
+  # Not a SKIP, which the release run counts as a failure: there is no Gallery to list (Windows 10, some servers).
+  if (-not $gallery) { return @('PASS', 'this Windows has no Gallery, so neither has the sidebar') }
+  $svc = Get-Service WSearch -ErrorAction SilentlyContinue  # reads its state, starts nothing
+  $on = [bool]($svc -and $svc.Status -eq 'Running')
+  $pictures = Get-PictureCount; $shell = $gallery.Items().Count
+  # The walk shows the newest 5000 at most (source.rs USN_LIMIT). `walked` says whether this run saw the walk at all.
+  $walked = -not ($on -or $shell)
+  $want = if ($walked) { [Math]::Min($pictures, 5000) } else { $shell }
+  try {
+    if (-not (Launch-Fresh 'C:\Windows')) { return @('FAIL', 'no main window within 5 s') }
+    $sb = Get-Sidebar; $i = Find-Row $sb $id 10000
+    if ($i -lt 0) { return @('FAIL', 'no Gallery row in the sidebar') }
+    $null = Click-Row $sb $i
+    $name = $gallery.Self.Name
+    # Landed, and nothing left to come: an expected 0 must not pass on a list that has not filled yet. The count is
+    # waited for too: while the place still loads, the title is already its name over the rows of the folder before.
+    $done = Wait-Until { (Get-Title $script:main) -eq "$name - rexplorer" -and (Get-Status) -match '^\d' -and (Get-Status) -notmatch 'search' -and (Get-Count $script:main) -eq $want } 30000
+    $c = Get-Count $script:main
+    $d = "index running=$on, the shell lists $shell, picture files in the library $pictures; the app landed=$done and lists $c (want $want); the walk without the index was exercised=$($walked -and $pictures -gt 0)"
+    if ($done -and $c -eq $want) { @('PASS', $d) } else { @('FAIL', $d) }
+  } finally { Remove-Fresh }
+}
+
 Run-Check 'search-cli' {
   $bench = (Join-Path $env:TEMP 'rexplorer-bench')
   try {

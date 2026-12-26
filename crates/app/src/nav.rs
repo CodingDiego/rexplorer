@@ -255,7 +255,8 @@ impl Tab {
     pub(crate) fn leave(&mut self, old: Source) -> (Target, String) {
         let label = old.title();
         match old {
-            Source::Search(mut s) => {
+            // The Gallery is a place: Back lists it again.
+            Source::Search(mut s) if !s.gallery => {
                 s.stop();
                 let target = Target::Search(s.generation, s.root.clone());
                 self.kept.push(Kept { listing: s, top: self.top, selected: std::mem::take(&mut self.selected) });
@@ -563,6 +564,11 @@ fn load(target: Target, (show_hidden, show_protected): (bool, bool), sort: Optio
     let why = || ui::is_fs_path(&folder.parsing_name).then(|| std::fs::read_dir(&folder.parsing_name).err()).flatten().filter(|e| e.kind() == std::io::ErrorKind::PermissionDenied).map(|e| e.to_string());
     // Listing Network can block for half a minute: the collector does it, and what it has found so far is shown.
     let listed = if places::is_network(&folder.parsing_name) { Ok(places::devices(&folder)) } else { folder.enumerate() };
+    // Without the Windows index the shell's Gallery is empty: its pictures are walked instead (`fill_gallery`).
+    if source::walks_gallery(&folder.parsing_name, listed.as_ref().map_or(true, |i| i.is_empty()), rexplorer_core::wsearch::indexed) {
+        let gallery = source::SearchListing::gallery(&folder, &crumbs);
+        return Ok(Loaded { source: Source::Search(gallery), crumbs, icon, unsorted: false, parked: false });
+    }
     let (mut items, mut denied) = match listed {
         Ok(items) => (items, None),
         Err(e) => match why() {
@@ -940,7 +946,9 @@ pub(crate) unsafe fn on_enum_done(app: *mut App, done: Box<EnumDone>) {
             r.seen = icons;
         }
     }
-    let shell = matches!(src, Source::Shell(_));
+    // The Gallery walked: its rows find this tab by the load's number.
+    let gallery = if let Source::Search(s) = &mut src && s.gallery { s.generation = done.generation; true } else { false };
+    let shell = matches!(src, Source::Shell(_)) || gallery;
     tab.name = src.parsing_name();
     tab.crumbs = loaded.crumbs;
     tab.icon = loaded.icon;
@@ -992,6 +1000,9 @@ pub(crate) unsafe fn on_enum_done(app: *mut App, done: Box<EnumDone>) {
         && places::is_this_pc(&l.folder.parsing_name)
     {
         places::read_space(app, &l.items);
+    }
+    if gallery {
+        source::fill_gallery(app, t);
     }
     let pending_search = if shell { (&mut (*app).tabs)[t].search_after.take() } else { None };
     if let Some(q) = pending_search {
@@ -1807,7 +1818,7 @@ pub(crate) unsafe fn refresh(app: *mut App) {
     let target = match source(app) {
         Some(Source::Search(s)) if s.dups.is_some() => return crate::dups::start(app, (*app).active, false),
         Some(Source::Usage(_)) => return crate::usage::start(app, false),
-        Some(Source::Search(s)) => {
+        Some(Source::Search(s)) if !s.gallery => {
             let needle = s.needle.clone();
             source::start_search(app, (*app).active, &needle, false);
             return;

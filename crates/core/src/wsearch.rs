@@ -40,6 +40,29 @@ struct Row {
     value: [u16; PATH_MAX],
 }
 
+/// Whether the Windows Search service runs, asked of the service manager: asking the index (`Index::open`) starts a
+/// service that is stopped but not disabled.
+pub fn running() -> bool {
+    use windows::Win32::System::Services::{CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS};
+    use windows::core::PCWSTR;
+    unsafe {
+        let Ok(manager) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else { return false };
+        let service = OpenServiceW(manager, w!("WSearch"), SERVICE_QUERY_STATUS);
+        let mut status = SERVICE_STATUS::default();
+        let running = service.as_ref().is_ok_and(|s| QueryServiceStatus(*s, &mut status).is_ok() && status.dwCurrentState == SERVICE_RUNNING);
+        if let Ok(s) = service {
+            let _ = CloseServiceHandle(s);
+        }
+        let _ = CloseServiceHandle(manager);
+        running
+    }
+}
+
+/// Whether the index is there to be read, found out without starting its service.
+pub fn indexed() -> bool {
+    running() && Index::open().is_ok()
+}
+
 impl Index {
     pub fn open() -> Result<Index> {
         unsafe {
@@ -300,7 +323,7 @@ fn expand(pattern: &str, root: &str, subfolders: &dyn Fn(&str) -> Vec<String>) -
 }
 
 /// `dirs` without repeats and without folders inside another one, so no folder is walked twice.
-fn outermost(mut dirs: Vec<String>) -> Vec<String> {
+pub(crate) fn outermost(mut dirs: Vec<String>) -> Vec<String> {
     dirs.sort_by_key(|d| d.to_lowercase());
     let mut out: Vec<String> = Vec::new();
     for d in dirs {

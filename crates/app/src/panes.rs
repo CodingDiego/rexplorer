@@ -800,7 +800,7 @@ const NOT_DEVICES: [&str; 5] = [
 ];
 
 /// The Gallery place of Windows 11.
-const GALLERY: &str = "::{E88865EA-0E1C-4E20-9AA6-EDCD0212C87C}";
+pub(crate) const GALLERY: &str = "::{E88865EA-0E1C-4E20-9AA6-EDCD0212C87C}";
 
 /// `path` is `dir` or inside it (case-insensitive).
 fn is_under(path: &str, dir: &str) -> bool {

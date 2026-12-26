@@ -92,14 +92,40 @@ pub(crate) struct SearchListing {
     /// "Current folder only": the root folder alone is searched, not what is below it. Kept by every search this tab
     /// makes from these results.
     pub shallow: bool,
+    /// The Gallery's pictures, walked because the shell, which reads them from the Windows index, lists none without it
+    /// (no needle, `walks_gallery`): a place like a folder, not the results of a search.
+    pub gallery: bool,
     /// Set for the results of "Find duplicates" (no needle): files with the same contents, in sets.
     pub dups: Option<crate::dups::Dups>,
     pub(crate) cancel: Arc<AtomicBool>,
 }
 
 impl SearchListing {
-    /// The tab's title: the search's text, or "Duplicates".
+    /// The Gallery with its pictures still to come (`fill_gallery`).
+    pub fn gallery(f: &ShellFolder, crumbs: &[Crumb]) -> SearchListing {
+        SearchListing {
+            needle: String::new(),
+            root: f.pidl.clone(),
+            root_parsing: f.parsing_name.clone(),
+            root_editing: f.editing_name.clone(),
+            root_crumbs: crumbs.to_vec(),
+            rows: Vec::new(),
+            icons: Vec::new(),
+            sort: None,
+            generation: 0,
+            running: true,
+            shallow: false,
+            gallery: true,
+            dups: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// The tab's title: the search's text, "Duplicates", or the Gallery's name.
     pub fn title(&self) -> String {
+        if self.gallery {
+            return self.root_crumbs.last().map(|c| c.name.clone()).unwrap_or_default();
+        }
         if self.dups.is_some() { tr("tabs.dups").to_string() } else { trf("tabs.search", &[("needle", &self.needle)]) }
     }
 
@@ -344,6 +370,7 @@ impl Source {
             Source::Shell(l) => l.folder.parent_pidl().map(Target::Pidl),
             Source::Archive(a) => archive_parent(&a.listing.archive, &a.listing.dir).map(Target::Name),
             Source::Sftp(v) => v.parent(),
+            Source::Search(s) if s.gallery => parent_pidl(&s.root).map(Target::Pidl),
             Source::Search(s) => Some(Target::Pidl(s.root.clone())),
             Source::Browser(b) => parent_pidl(&b.pidl).map(Target::Pidl),
             // As from search results: the folder itself.
@@ -838,6 +865,7 @@ pub(crate) unsafe fn start_search(app: *mut App, t: usize, needle: &str, push: b
         generation,
         running: true,
         shallow,
+        gallery: false,
         dups: None,
         cancel: cancel.clone(),
     };
@@ -858,6 +886,11 @@ pub(crate) unsafe fn start_search(app: *mut App, t: usize, needle: &str, push: b
         let post = |rows: Vec<SearchRow>, done: bool| {
             let _ = SEARCH_BATCH.post(hwnd, WM_SEARCH_BATCH, Box::new(SearchBatch { generation, rows, done }));
         };
+        // A search of the Gallery without the index is of the pictures it shows then.
+        if walks_gallery(&root_path, true, wsearch::indexed) {
+            post_pictures(&query, scope, &cancel, &post);
+            return;
+        }
         // The walk has no result limit of its own; stop it where the USN path stops.
         let mut n = 0usize;
         let mut sink = |hits: Vec<Hit>| {
@@ -903,6 +936,43 @@ pub(crate) unsafe fn start_search(app: *mut App, t: usize, needle: &str, push: b
         }
         post(Vec::new(), true);
     });
+}
+
+/// Whether the place `parsing`, `empty` as the shell lists it, is the Gallery without the Windows index it is read
+/// from. `indexed` (is the index there) is asked last: nothing else, and no Gallery that lists something, needs it.
+pub(crate) fn walks_gallery(parsing: &str, empty: bool, indexed: impl FnOnce() -> bool) -> bool {
+    empty && parsing.eq_ignore_ascii_case(panes::GALLERY) && !indexed()
+}
+
+/// Walks the pictures of tab `t`'s Gallery, just landed (`SearchListing::gallery`), into it on a worker thread.
+pub(crate) unsafe fn fill_gallery(app: *mut App, t: usize) {
+    let Some(Source::Search(s)) = nav::source_of(app, t) else { return };
+    let (generation, cancel) = (s.generation, s.cancel.clone());
+    if t == (*app).active {
+        SetTimer(Some((*app).hwnd), TIMER_SKELETON, 120, None);
+    }
+    let hwnd = (*app).hwnd.0 as isize;
+    let p = &(*app).profile;
+    let scope = search::Scope { hidden: p.show_hidden, protected: p.show_protected, ..Default::default() };
+    std::thread::spawn(move || {
+        let _com = ComInit::mta();
+        post_pictures(&Query::default(), scope, &cancel, &|rows, done| {
+            let _ = SEARCH_BATCH.post(hwnd, WM_SEARCH_BATCH, Box::new(SearchBatch { generation, rows, done }));
+        });
+    });
+}
+
+/// Worker side: the Pictures library's pictures that answer `query` as rows, newest first, in batches until `cancel`;
+/// the newest `USN_LIMIT` at most, as a search stops there: each row costs a shell parse and an icon.
+fn post_pictures(query: &Query, scope: search::Scope, cancel: &AtomicBool, post: &dyn Fn(Vec<SearchRow>, bool)) {
+    let found = search::pictures(search::picture_folders(), query, scope, cancel);
+    for paths in found[..found.len().min(USN_LIMIT)].chunks(256) {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        post(rows_of(paths.iter().filter_map(|p| hit_for_path(p)).collect()), false);
+    }
+    post(Vec::new(), true);
 }
 
 /// Search options > "Current folder only" / "All subfolders" on the active tab's results: set, and searched again at once.
@@ -1311,9 +1381,9 @@ pub(crate) unsafe fn keep_shown_search(app: *mut App) {
     }
 }
 
-/// Whether `source` holds the results of a search typed in the box (not of "Find duplicates").
+/// Whether `source` holds the results of a search typed in the box (not of "Find duplicates", nor the Gallery).
 pub(crate) fn is_search(source: &Option<Source>) -> bool {
-    matches!(source, Some(Source::Search(s)) if s.dups.is_none())
+    matches!(source, Some(Source::Search(s)) if s.dups.is_none() && !s.gallery)
 }
 
 /// As-you-type searches start at this many characters; Enter searches any non-empty text. Below it a showing search
@@ -1495,6 +1565,16 @@ mod tests {
     }
 
     #[test]
+    fn the_gallery_is_walked_only_when_empty_and_without_the_index() {
+        let gallery = panes::GALLERY.to_lowercase();
+        assert!(walks_gallery(&gallery, true, || false));
+        assert!(!walks_gallery(&gallery, true, || true), "empty with the index there: it is empty");
+        let unasked = || -> bool { panic!("the index is not asked") };
+        assert!(!walks_gallery(&gallery, false, unasked), "the shell's own listing stays");
+        assert!(!walks_gallery(r"C:\Windows", true, unasked));
+    }
+
+    #[test]
     fn archive_up_goes_dir_root_folder() {
         let a = Path::new(r"C:\x\a.rar");
         assert_eq!(archive_parent(a, r"docs\sub").as_deref(), Some(r"C:\x\a.rar\docs"));
@@ -1667,6 +1747,7 @@ mod tests {
             generation,
             running: true,
             shallow: false,
+            gallery: false,
             dups: None,
             cancel: Arc::new(AtomicBool::new(false)),
         };
