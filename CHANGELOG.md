@@ -9,6 +9,10 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 - Delete no longer takes the window over: its confirmation and progress are windows of their own, as in Explorer, so
   you can go on using, minimize or restore rexplorer while files are deleted or the question waits. The same goes for
   Shift+Delete, Home, Disk usage and the desktop's icons.
+- Share in a file's right-click menu, on the desktop too, opens the Windows share sheet, as the command bar's Share
+  does. It did nothing before.
+- A program that adds the same command to the right-click menu in both the old and the Windows 11 way, as Acrobat does
+  with "Convert to Adobe PDF", is listed once.
 
 ## 1.4.1 - 2026-12-22
 
