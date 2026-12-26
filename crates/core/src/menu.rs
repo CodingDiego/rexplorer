@@ -45,6 +45,8 @@ pub enum Picked {
     New,
     /// Send to's zip entry, already run: the shell writes the zip after this returns, the view renames it when it appears.
     SentToZip,
+    /// Share, not run (the shell's own verb fails from a desktop app): the view opens the share sheet for these files.
+    Share(Vec<String>),
     Cancelled,
     /// One of the caller's own entries of a `show_in` menu: its id minus `OWN_FIRST`.
     Own(usize),
@@ -167,6 +169,7 @@ impl ContextMenu {
             self.drop_hidden(menu, at);
             self.insert_after_open(menu, at);
             let (selection, cmds) = self.add_packaged(menu, at);
+            self.drop_repeated(menu, at);
             let compress = self.add_compress(menu, at);
             Ok(Prepared { selection, cmds, compress })
         }
@@ -202,6 +205,10 @@ impl ContextMenu {
             }
             if verb.eq_ignore_ascii_case("delete") {
                 return Ok(Picked::Delete);
+            }
+            if verb.eq_ignore_ascii_case("Windows.ModernShare") {
+                let Built::Items(items) = &self.built else { return Ok(Picked::Share(Vec::new())) };
+                return Ok(Picked::Share(items.iter().map(|i| i.parsing_name()).filter(|p| Path::new(p).is_file()).collect()));
             }
             let new = self.in_new_menu(menu, picked);
             // Send to's entries have no verb: only then is the Send to folder read.
@@ -274,6 +281,31 @@ impl ContextMenu {
             if (ID_FIRST..=ID_LAST).contains(&id) && self.hidden.iter().any(|v| self.verb_of(id - ID_FIRST).eq_ignore_ascii_case(v)) {
                 let _ = unsafe { DeleteMenu(menu, pos, MF_BYPOSITION) };
             }
+        }
+    }
+
+    /// Deletes the top-level packaged commands (ours, or the shell's own, whose verb is the handler's `{CLSID}`) that a
+    /// classic entry repeats by title: a program that registers both ways, as Acrobat does, is listed once.
+    unsafe fn drop_repeated(&self, menu: HMENU, at: u32) {
+        let n = unsafe { GetMenuItemCount(Some(menu)) }.max(0) as u32;
+        let (mut packaged, mut classic) = (Vec::new(), Vec::new());
+        for pos in at..n {
+            let id = unsafe { GetMenuItemID(menu, pos as i32) };
+            let shell = (ID_FIRST..=ID_LAST).contains(&id);
+            if !shell && !(PACKAGED_FIRST..COMPRESS_FIRST).contains(&id) {
+                continue;
+            }
+            let mut buf = [0u16; 260];
+            let len = unsafe { GetMenuStringW(menu, pos, Some(&mut buf), MF_BYPOSITION) }.max(0) as usize;
+            let title = String::from_utf16_lossy(&buf[..len]);
+            if shell && !self.verb_of(id - ID_FIRST).starts_with('{') {
+                classic.push(title);
+            } else {
+                packaged.push((pos, title));
+            }
+        }
+        for (pos, _) in packaged.iter().rev().filter(|(_, t)| repeats(t, &classic)) {
+            let _ = unsafe { DeleteMenu(menu, *pos, MF_BYPOSITION) };
         }
     }
 
@@ -565,6 +597,12 @@ impl ContextMenu {
     }
 }
 
+/// Whether one of the menu texts `others` reads the same as `title`, access keys (&) and case aside.
+fn repeats(title: &str, others: &[String]) -> bool {
+    let plain = |s: &str| s.replace('&', "").to_lowercase();
+    !title.is_empty() && others.iter().any(|o| plain(o) == plain(title))
+}
+
 /// Whether command `id` of `menu` is Send to's zip entry. Its entries have no verb and localized words: the entry
 /// is the one shown by the display name of the zip target in the user's SendTo folder.
 unsafe fn is_send_to_zip(menu: HMENU, id: u32) -> bool {
@@ -648,6 +686,15 @@ mod tests {
         let pidl = unsafe { Pidl::from_raw(windows::Win32::UI::Shell::SHGetKnownFolderIDList(&windows::Win32::UI::Shell::FOLDERID_RecycleBinFolder, 0, None).unwrap()) };
         let bin = ShellFolder::from_pidl(&pidl).unwrap();
         assert_eq!(unsafe { bin.folder.cast::<IPersist>().unwrap().GetClassID().unwrap() }, RECYCLE_BIN);
+    }
+
+    #[test]
+    fn a_packaged_command_repeats_a_classic_entry_by_its_text() {
+        let classic = ["Convertir a Adobe P&DF".to_string(), String::new()];
+        assert!(repeats("Convertir a Adobe PDF", &classic));
+        assert!(repeats("&convertir a adobe pdf", &classic));
+        assert!(!repeats("Convertir", &classic));
+        assert!(!repeats("", &classic), "a separator is no title");
     }
 
     #[test]

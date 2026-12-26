@@ -1230,6 +1230,9 @@ pub(crate) unsafe fn track_menu(app: *mut App, menu: ContextMenu, own: &[Entry],
     for b in bitmaps {
         let _ = DeleteObject(b.into());
     }
+    if let Ok(Picked::Share(paths)) = &picked {
+        commands::share_files(hwnd, paths.clone());
+    }
     picked
 }
 
