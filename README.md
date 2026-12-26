@@ -541,7 +541,10 @@ The Explorer shell that is already running may keep the old registration until y
 copy is open (off by default). If rexplorer keeps crashing, the crash guard above opens Explorer, and
 `C:\Windows\explorer.exe` from Win+R always works.
 
-Nothing touches HKLM and nothing needs elevation: all of it is per-user under HKCU and `%LOCALAPPDATA%`.
+Nothing touches HKLM and nothing needs elevation: all of it is per-user under HKCU and `%LOCALAPPDATA%`. Started
+from an administrator's terminal on a PC with User Account Control on, these commands and the setup window run again
+without those rights, for the account signed in to Windows, and the exit code is still theirs; where that cannot be
+done they change nothing and exit with 1. SECURITY.md lists what this does not cover.
 
 ### The desktop menu
 

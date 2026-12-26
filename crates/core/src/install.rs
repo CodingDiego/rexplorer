@@ -1,5 +1,6 @@
 //! `--install` / `--uninstall` (rexplorer as a normal per-user program) and `--register` / `--unregister` (rexplorer
-//! in place of Explorer's folder windows; never the desktop shell). Everything lives under HKCU: no elevation.
+//! in place of Explorer's folder windows; never the desktop shell). Everything lives under HKCU: it needs no
+//! elevation, and never runs above the user it installs for (elevation.rs).
 //!
 //! `install` (standalone) copies the running exe to `<dir>\rexplorer.exe`, adds a Start menu shortcut and an Apps
 //! and Features entry (`HKCU\<base>\Microsoft\Windows\CurrentVersion\Uninstall\rexplorer`), and records every key,

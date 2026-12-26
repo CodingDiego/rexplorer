@@ -73,8 +73,36 @@ Out of scope:
 - Every file in `%APPDATA%\rexplorer` is replaced whole (written beside it, then renamed), so a crash or two windows
   writing at once never leave half a file.
 - Preview handlers run out of process (`prevhost.exe`) and are not used for files from the Internet zone.
-- An elevated start restarts unelevated unless `--elevated` is passed.
+- An elevated start restarts unelevated unless `--elevated` is passed. It needs the desktop shell's token and that
+  user's environment from Windows; when either cannot be had, the window stays elevated.
 - Everything rexplorer installs is per-user (HKCU, `%LOCALAPPDATA%`); nothing needs administrator rights.
+- Where the desktop runs with fewer rights, an install joins it instead of running above it, so it cannot be made
+  to follow a link that another of your programs put in your own folders with an administrator's rights. Started as
+  administrator on a PC with User Account Control on, `--install`, `--uninstall`, `--register`, `--unregister`,
+  `--import-explorer` and the setup window run again under the desktop's own token; the elevated process reads none
+  of your settings, themes or language files first, only waits, and passes on the exit code. For what it starts it
+  asks Windows for the signed-in user's environment (Windows reads that user's `HKCU\Environment` and `Volatile
+  Environment` for this, inside the elevated process; the values go into the new process's environment and nowhere
+  else), with the `REXPLORER_*` test overrides and, for the same account, `APPDATA` and `LOCALAPPDATA` of the elevated
+  one; nothing else set in an administrator's terminal reaches it.
+  With no such token to join (no desktop shell, one that is elevated too, one that cannot be opened) it changes
+  nothing and exits with 1; `--elevated` does not change this, and a window kept elevated refuses Install, Uninstall
+  and the default file manager entries of its Settings menu. It needs Windows' Secondary Logon service; where that is
+  disabled an elevated install exits with 1.
+  After an administrator's password typed for a standard user the hand-over is attempted and not verified. If the
+  signed-in user's desktop shell can be opened, the install runs with their token and lands in their profile.
+  Opening another account's process may need a privilege rexplorer does not turn on; then the result is the refusal
+  above (an administrator with User Account Control on) or an install in place (next).
+  Not covered: started with an elevated token that has no filtered half (User Account Control off, the built-in
+  Administrator, SYSTEM; a remote or service sign-in may be one, not checked) and with no desktop shell it can join,
+  it installs in place as it did before, whoever is signed in, and honours that process's own `REXPLORER_INSTALL_DIR`,
+  `REXPLORER_REG_BASE` and `LOCALAPPDATA`. With User Account Control off nothing of the account runs with fewer
+  rights. Programs with fewer rights can exist there when the same account runs them in another session, or when a
+  standard user is signed in and their shell was ended, is a custom one or cannot be opened. Outside these cases the
+  test overrides (CONTRIBUTING.md) are read by an install only with the rights of whoever set them.
+- A token rexplorer cannot read counts as elevated, and such a process starts no copy of itself.
+- A window kept elevated (`--elevated`) leaves the clean-up of old copies in the install folder to the next window
+  that is not.
 - Dependencies are checked with `cargo audit` in CI every week; failures are triaged within 7 days (see
   CONTRIBUTING.md, Dependencies).
 - Releases are built by GitHub Actions with every action pinned to a commit. The run stops at its first step for a
@@ -100,7 +128,9 @@ Out of scope:
   them asks (No by default), downloads anything, and only for a version newer than both the running and the installed copy:
   `SHA256SUMS.txt` (at most 64 KiB), this build's bare exe (at most 64 MiB) and `rexplorer-<version>.sigstore.json`
   (at most 256 KiB) from that release on `github.com`. One redirect is followed, over HTTPS on port 443, to
-  `github.com` or a host under `githubusercontent.com`, nowhere else. An elevated window offers only the release page.
+  `github.com` or a host under `githubusercontent.com`, nowhere else. An elevated window offers only the release page, and
+  where the desktop runs with fewer rights opens it in a browser started with those (or shows its address when it
+  cannot). With User Account Control off everything runs elevated, the browser too.
 - The exe is installed only if two checks both pass. It is listed once in `SHA256SUMS.txt` with a matching SHA-256
   and is an exe for this PC's architecture. And the Sigstore bundle proves, without any request and without trusting
   this PC's clock, that `.github/workflows/release.yml` of this repository (by its name and its numeric id) built

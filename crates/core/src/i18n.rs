@@ -172,6 +172,18 @@ pub fn init(dir: &Path, setting: &str, system: &str) -> String {
     code
 }
 
+/// The built-in table for the system language, read from no file.
+fn builtin(system: &str) -> Table {
+    let code = resolve("system", system, &BUILTIN.map(|(c, _)| c.to_string()));
+    Table::new(BUILTIN.iter().find(|(c, _)| *c == code).map(|(_, s)| *s))
+}
+
+/// `init` for a process that must read none of the user's files (an elevated start that refuses, main.rs): the
+/// system language, built-in tables only.
+pub fn init_builtin(system: &str) {
+    let _ = ACTIVE.set(builtin(system));
+}
+
 fn active() -> &'static Table {
     ACTIVE.get_or_init(|| Table::new(None))
 }
@@ -360,6 +372,9 @@ mod tests {
         assert_eq!(resolve("ES", "en-US", &a(&["en", "es"])), "es");
         assert_eq!(resolve("de", "es-ES", &a(&["en", "es"])), "en");
         assert_eq!(resolve("", "es-ES", &a(&["en", "es"])), "es");
+        // Without the user's files: the system language where it is built in, else English.
+        assert!(builtin("es-AR").get("err.elevated").contains("administrador") && builtin("ar-EG").rtl());
+        assert_eq!(builtin("fr-FR").get("err.elevated"), Table::new(None).get("err.elevated"));
     }
 
     #[test]

@@ -320,7 +320,10 @@ pub fn save(s: &mut Session) {
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = save_to(&p, s);
+    // In the log: a save that did not land is not made again until the next change.
+    if let Err(e) = save_to(&p, s) {
+        rexplorer_core::crash::log(&format!("session: not saved: {e}"));
+    }
     save_folders(s);
 }
 

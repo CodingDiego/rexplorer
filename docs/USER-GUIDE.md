@@ -41,6 +41,9 @@ gaps": https://github.com/CodingDiego/rexplorer/releases
 ## Install
 
 rexplorer changes only your own Windows account. It never asks for administrator rights and does not touch `HKLM`.
+If you start the setup file or an install command as administrator anyway, on a PC with User Account Control on it
+installs without those rights, for the account signed in to Windows; where it cannot do that it says so and changes
+nothing. SECURITY.md lists what this does not cover.
 
 ### The short way: the setup window
 

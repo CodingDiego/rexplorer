@@ -1514,8 +1514,19 @@ function Close-ShareSheet($before, $what) {
   $null = Wait-Until { $f = [W]::GetForegroundWindow(); if ($f -ne $script:main -and -not $before.ContainsKey([int64]$f) -and -not [W]::Cloaked($f)) { $script:sheet = $f }; $script:sheet -ne [IntPtr]::Zero } 4000
   $sheet = $script:sheet
   if ($sheet -eq [IntPtr]::Zero) {
-    if ($before.ContainsKey([int64][W]::GetForegroundWindow())) { return @('SKIP', 'focus moved to another window during the check') }
-    return @('FAIL', "$what`: no new window came to the foreground within 4 s")
+    # What is in front instead, and which copies of the app run (one left over by an earlier check takes the focus and
+    # writes the same scratch profile): the line has to say why nothing opened.
+    $f = [W]::GetForegroundWindow()
+    $c = New-Object System.Text.StringBuilder 128; $null = [W]::GetClassName($f, $c, 128)
+    [uint32]$fp = 0; $null = [W]::GetWindowThreadProcessId($f, [ref]$fp)
+    $ours = @(Get-CimInstance Win32_Process -Filter "Name='rexplorer.exe'" -ErrorAction SilentlyContinue | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }) -join ' | '
+    $log = Join-Path $script:fake 'rexplorer\rexplorer.log'
+    $tail = if (Test-Path -LiteralPath $log) { (Get-Content -LiteralPath $log -Tail 4) -join ' / ' } else { 'none' }
+    $front = "in front: class $c of $((Get-Process -Id $fp -ErrorAction SilentlyContinue).ProcessName) $fp (the app is $($script:cur.Id)); running: $ours; log: $tail"
+    # The app's own window still in front: the command opened nothing.
+    if ($f -eq $script:main) { return @('FAIL', "$what`: no new window came to the foreground within 4 s; $front") }
+    if ($before.ContainsKey([int64]$f)) { return @('SKIP', "focus moved to another window during the check; $front") }
+    return @('FAIL', "$what`: no new window came to the foreground within 4 s; $front")
   }
   $cls = New-Object System.Text.StringBuilder 128; $null = [W]::GetClassName($sheet, $cls, 128)
   [uint32]$spid = 0; $null = [W]::GetWindowThreadProcessId($sheet, [ref]$spid)
@@ -5063,6 +5074,12 @@ function Relaunch-Dual($scale, $folder) {
   } finally { $env:APPDATA = $appdata; Remove-Item Env:REXPLORER_TEXT_SCALE -ErrorAction SilentlyContinue }
   $script:main -ne [IntPtr]::Zero
 }
+# The end of the scratch profile's log, for a FAIL line: a session save that failed and a blocked UI thread are both
+# written there.
+function Get-FakeLog {
+  $p = Join-Path $script:fake 'rexplorer\rexplorer.log'
+  if (Test-Path -LiteralPath $p) { (Get-Content -LiteralPath $p -Tail 6) -join ' / ' } else { 'none' }
+}
 # The first and the second list by control id (ID_LIST 101, ID_LIST2 1101): the focused one moves between them.
 function Get-DualLists { , @([W]::GetDlgItem($script:main, 101), [W]::GetDlgItem($script:main, 1101)) }
 function Get-WinRect($h) { $r = New-Object W+RECT; $null = [W]::GetWindowRect($h, [ref]$r); $r }
@@ -5167,7 +5184,7 @@ Run-Check 'dual-pane' {
     $plain = (Relaunch-Dual -folder $b) -and (Wait-Until { $s = Get-ShownLists; $s.Count -eq 2 -and ((Get-AccRows $s[0]) -contains 'b.txt') -and ((Get-AccRows $s[1]) -contains 'b.txt') } 6000)
     Stop-App $script:cur
     $d = "F9 -> second list showing b=$two, apart=$apart ([$($ra.L),$($ra.T),$($ra.R),$($ra.B)] [$($rb.L),$($rb.T),$($rb.R),$($rb.B)]), names '$n1' / '$n2', unnamed: $($unnamed -join '; '); session split=1 saved=$saved; swap=$swapped; F9 off from the first=$off1, on again=$on2, to b=$toB, off from the second keeps b=$off2; focus second saved=$second, restart shows both with the focus back in a=$back (title '$bt', shown $bs, session [$bses]); plain start on a folder shows two lists=$plain"
-    if (-not ($two -and $apart -and $n1 -like 'First pane*' -and $n2 -like 'Second pane*' -and $unnamed.Count -eq 0 -and $saved -and $swapped -and $off1 -and $on2 -and $toB -and $off2 -and $second -and $back -and $plain)) { return @('FAIL', $d) }
+    if (-not ($two -and $apart -and $n1 -like 'First pane*' -and $n2 -like 'Second pane*' -and $unnamed.Count -eq 0 -and $saved -and $swapped -and $off1 -and $on2 -and $toB -and $off2 -and $second -and $back -and $plain)) { return @('FAIL', "$d; log: $(Get-FakeLog)") }
     # 225 % text, Arabic, a wide window: one pane first, to read where the list card starts, then F9.
     if (-not (Launch-Dual $a $b -lang 'ar' -scale '225')) { return @('FAIL', "$d; no main window at 225 % in Arabic") }
     $null = Wait-Until { (Get-Count $script:main) -eq 1 } 4000
@@ -5658,7 +5675,7 @@ Run-Check 'dual-divider' {
     $a0 = Get-WinRect $l[0]; $a1 = Get-WinRect $l[1]
     $restored = [Math]::Abs(($a0.R - $a0.L) - ($k0.R - $k0.L)) -le 3 -and [Math]::Abs(($a1.R - $a1.L) - ($k1.R - $k1.L)) -le 3
     $d = "lists [$($r0.L)-$($r0.R) | $($r1.L)-$($r1.R)]; dragged 120 px -> [$($d0.L)-$($d0.R) | $($d1.L)-$($d1.R)] changed=$dragged; Alt+F9 -> [$($k0.L)-$($k0.R) | $($k1.L)-$($k1.R)] changed=$keyed; split_ratio=$ratio saved=$saved; after a restart [$($a0.L)-$($a0.R) | $($a1.L)-$($a1.R)] same widths=$restored"
-    if ($dragged -and $keyed -and $saved -and $restored) { @('PASS', $d) } else { @('FAIL', $d) }
+    if ($dragged -and $keyed -and $saved -and $restored) { @('PASS', $d) } else { @('FAIL', "$d; log: $(Get-FakeLog)") }
   } finally { Remove-Fresh; Remove-Item $a, $b -Recurse -Force -ErrorAction SilentlyContinue }
 }
 

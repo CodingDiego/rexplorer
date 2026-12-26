@@ -999,6 +999,9 @@ pub(crate) unsafe fn settings_menu(app: *mut App) {
 /// Without `confirm` (the setup window has asked) there is no question and only a failure is reported.
 pub(crate) unsafe fn register_flow(owner: Option<HWND>, unregister: bool, confirm: bool, quiet: bool) -> InstallOutcome {
     use rexplorer_core::install;
+    if rexplorer_core::elevation::plan_here() != rexplorer_core::elevation::Plan::Here {
+        return refuse_elevated(owner, quiet);
+    }
     let (dir, base) = (install::default_dir(), install::reg_base());
     // Giving back needs no exe; taking over registers the installed copy only.
     let exe = match install::registered_exe(&dir) {
@@ -1063,6 +1066,17 @@ pub(crate) enum InstallOutcome {
     Failed,
 }
 
+/// An install or a take-over asked of a process that runs above the user's other programs and found no way down
+/// (`elevation::plan`): refused, and said unless `quiet`. main settles the command line before any flow; this is what
+/// is left, the Settings menu of a window kept elevated.
+pub(crate) unsafe fn refuse_elevated(owner: Option<HWND>, quiet: bool) -> InstallOutcome {
+    if !quiet {
+        let t = HSTRING::from(tr("err.elevated"));
+        MessageBoxW(owner, PCWSTR(t.as_ptr()), w!("rexplorer"), crate::rtl::message_box() | MB_OK | MB_ICONERROR);
+    }
+    InstallOutcome::Failed
+}
+
 /// --install / --uninstall and the settings menu: optionally confirm (listing what changes), run, report. A failed
 /// install offers to roll back what it changed. Without `confirm` (the setup window has asked) there is no question and
 /// only a failure is reported. `quiet` (a package manager's `--quiet`): no dialog at all, a failed
@@ -1070,6 +1084,9 @@ pub(crate) enum InstallOutcome {
 pub(crate) unsafe fn install_flow(owner: Option<HWND>, uninstall: bool, confirm: bool, quiet: bool, check_updates: Option<bool>) -> InstallOutcome {
     use rexplorer_core::install;
     use rexplorer_core::update::{Setup, setup};
+    if rexplorer_core::elevation::plan_here() != rexplorer_core::elevation::Plan::Here {
+        return refuse_elevated(owner, quiet);
+    }
     let dir = install::default_dir();
     let base = install::reg_base();
     let decided = setup(check_updates, quiet, install::is_installed(&dir));

@@ -39,6 +39,9 @@ flag. Every pull request only type-checks the targets (the `clippy` job). A cras
   `REXPLORER_INSTALL_DIR`, `REXPLORER_REG_BASE=Software\rexplorer-test\<tag>`, `REXPLORER_PROGRAMS_DIR`,
   `REXPLORER_STARTUP_DIR` and a scratch `APPDATA` / `LOCALAPPDATA` in the environment (the scripts take the same as
   `-InstallDir`, `-RegBase`, `-ProgramsDir`, `-StartupDir`). Never pass `-RestartShell` while testing.
+- Run `scripts\smoke.ps1` from a terminal that is not elevated. On a PC with User Account Control on, an elevated
+  `--install`, `--register` or setup runs in a child under the desktop's token, where the script does not look for
+  its windows, and under `headless.ps1` it refuses (exit code 1): the hidden desktop has no shell to take a token from.
 - Installing (`--install`, `install.rs` `install`) and taking over Explorer (`--register`, `take_over`) stay
   separate. A key rexplorer can write is added to `known_keys()` in `install.rs` and to `$KnownKeys` in
   `scripts\restore-explorer.ps1` together; `install::tests::restore_script_knows_every_key` checks it.

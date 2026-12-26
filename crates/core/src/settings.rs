@@ -532,9 +532,32 @@ pub fn write_atomic(path: &Path, text: impl AsRef<[u8]>) -> std::io::Result<()> 
     }
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".{}.tmp", std::process::id())); // per process: two windows never share a temp file
-    std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, path)).inspect_err(|_| {
+    std::fs::write(&tmp, text).and_then(|_| replace(&tmp, path, 0)).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
+}
+
+/// Whether a failed `rename` over `path` may succeed a moment later. Windows answers "access denied" (5) while another
+/// program holds `path` open; also for a read-only file and a folder in the way, which are refused for good. A
+/// sharing violation (32, a held temp file) never lasts.
+fn held(e: &std::io::Error, path: &Path) -> bool {
+    match e.raw_os_error() {
+        Some(32) => true,
+        Some(5) => path.metadata().is_ok_and(|m| m.is_file() && !m.permissions().readonly()),
+        _ => false,
+    }
+}
+
+/// `rename`, tried again for a tenth of a second while another program holds a file: a reader (a scanner, a backup,
+/// a script) holds one for a moment, and a save lost to it is not made again until the next change.
+fn replace(tmp: &std::ffi::OsStr, path: &Path, tried: u32) -> std::io::Result<()> {
+    match std::fs::rename(tmp, path) {
+        Err(e) if tried < 5 && held(&e, path) => {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            replace(tmp, path, tried + 1)
+        }
+        done => done,
+    }
 }
 
 fn theme_path(dir: &Path, name: &str) -> PathBuf {
@@ -1084,6 +1107,34 @@ dark=false").contrast, None);
         assert!(write_atomic(&d.join("dir"), "x").is_err());
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
         cleanup("atomic");
+    }
+
+    #[test]
+    fn a_profile_write_waits_out_a_reader_that_holds_the_file_for_a_moment() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = tmp("atomic-held");
+        let f = d.join("a.txt");
+        write_atomic(&f, "one").unwrap();
+        // As a script's or a scanner's read holds it: others may read and write it, not replace it (no FILE_SHARE_DELETE).
+        let hold = || std::fs::OpenOptions::new().read(true).share_mode(3).open(&f).unwrap();
+        let held = hold();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            drop(held)
+        });
+        write_atomic(&f, "two").unwrap();
+        t.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "two");
+        // Held for good: the write fails once it was tried again for its tenth of a second, what was there stays and
+        // no temp file is left.
+        let held = hold();
+        let began = std::time::Instant::now();
+        let e = write_atomic(&f, "three").unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(5), "{e:?}");
+        assert!(began.elapsed() >= std::time::Duration::from_millis(100), "the rename was tried again");
+        drop(held);
+        assert_eq!((std::fs::read_to_string(&f).unwrap().as_str(), std::fs::read_dir(&d).unwrap().count()), ("two", 1));
+        cleanup("atomic-held");
     }
 
     #[test]

@@ -253,6 +253,17 @@ pub fn is_setup_exe(exe: &std::path::Path) -> bool {
     exe.file_name().is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().starts_with("rexplorer-setup"))
 }
 
+/// Whether these arguments name an install command or the setup window, told without `parse`, whose errors need the
+/// language: an elevated start asks this before it reads any of the user's files (elevation.rs). It over-matches on
+/// purpose: the switch anywhere counts, also where `parse` reads it as a path or as another option's value
+/// (`C:\x --uninstall`, `--profile --install`, `--select --uninstall`, `/idlist,:1:2 --install`,
+/// `--elevated C:\x --install`). Started elevated, such a line is handed over like an install: the starter waits for
+/// as long as that window lives, `--elevated` is lost for it, and with no way down it gets the refusal box. An
+/// unelevated start goes on to `parse` either way.
+pub fn asks_install<I: IntoIterator<Item = String>>(args: I) -> bool {
+    args.into_iter().any(|a| matches!(a.as_str(), "--install" | "--uninstall" | "--register" | "--unregister" | "--import-explorer" | "--setup"))
+}
+
 /// Option column and the key of its description, in usage order. Only the description is translated.
 const OPTS: [(&str, &str); 21] = [
     ("--select <path>", "cli.opt.select"),
@@ -696,6 +707,14 @@ mod tests {
         assert!(is("rexplorer-setup-1.4.0-x64.exe") && is("Rexplorer-Setup-1.4.0-arm64 (1).exe"));
         assert!(!is("rexplorer.exe") && !is("rexplorer-1.4.0-x64.exe"), "neither the program nor Update now's exe, whatever the folder");
         assert!(p(&["--setup"]).unwrap().setup && !p(&[]).unwrap().setup);
+        // What main asks before it may read the language: never less than `parse` finds.
+        let asks = |a: &[&str]| asks_install(a.iter().map(|s| s.to_string()));
+        for o in ["--install", "--uninstall", "--register", "--unregister", "--import-explorer", "--setup"] {
+            let a = p(&[o, "--quiet"]).unwrap();
+            assert!(a.install || a.uninstall || a.register || a.unregister || a.import_explorer || a.setup, "{o}");
+            assert!(asks(&[o]) && asks(&["--quiet", o]) && asks(&[r"C:\x", o]), "{o}");
+        }
+        assert!(!asks(&[]) && !asks(&["--quiet"]) && !asks(&[r"C:\x", "--elevated"]) && !asks(&["--profile=--install"]) && !asks(&["--installer"]));
     }
 
     #[test]
