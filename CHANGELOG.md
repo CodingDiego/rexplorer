@@ -47,6 +47,9 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
   account signed in to Windows, and still return their exit code; where they cannot, they change nothing and exit
   with 1. A PC with User Account Control off installs as before, and SECURITY.md lists what this does not cover. A
   window kept elevated opens the release page in a browser with the desktop's rights.
+- A settings, theme or session save no longer gets lost when another program (a scanner, a backup, a script) has the
+  file open at that moment: the save is tried again for a tenth of a second. A session save that still fails is
+  written to `rexplorer.log`.
 - An install or update that is interrupted no longer leaves the install folder without `rexplorer.exe`, and two
   installs started at once wait for each other.
 - A release is published only from a tag on `master`, and only after the app's own verifier has accepted its exes.
