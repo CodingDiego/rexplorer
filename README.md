@@ -643,7 +643,7 @@ crash the recovered window offers to open that folder; to report a crash, attach
 issue or a private security advisory on GitHub (see `SECURITY.md`, "Sending a crash report").
 
 Update check:
-rexplorer makes update requests only when you turn on the daily check or click Check for updates, only to GitHub, and sends nothing but its name and version.
+rexplorer makes update requests only when you click Check for updates (or its Try again and Update now), or once a day at startup if you turned the daily check on; only to GitHub, and it sends nothing but its name and version.
 
 - **Check for updates...** (Settings button) asks once, there and then, and opens the Updates window with the answer: up
   to date, a newer release, this copy is newer than the latest release, GitHub could not be reached, GitHub is limiting
@@ -686,7 +686,7 @@ only Close, no link to the files and no other way to install them; a new check s
 reported an error or did not finish" (no end within 5 minutes; it may still finish) what it changed is not known, and
 Try again starts over. A release without one of these files counts as a failed verification. Every result is one line
 in `rexplorer.log`, with the reason a verification failed. No failure opens the release page: only a copy that cannot
-update itself (run from anywhere else, or elevated) has the window's **Open release page** button, and its notice
+update itself (run from anywhere else, elevated, or with an installed version it cannot read) has the window's **Open release page** button, and its notice
 opens that window.
 
 The exe carries a manifest (`crates/app/app.manifest` and the Common Controls 6 dependency, `crates/app/build.rs`):

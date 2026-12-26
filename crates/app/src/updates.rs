@@ -60,7 +60,8 @@ pub(crate) enum Notice {
     Install,
     Installing,
     Installed,
-    /// Only the release page, from the window: a copy run from elsewhere, or an elevated window.
+    /// Only the release page, from the window: a copy run from elsewhere, an elevated window, or an installed version that
+    /// cannot be read.
     Page,
     /// "Update now" failed; a click shows it in the window.
     Failed(Failure),
@@ -116,6 +117,12 @@ fn after_check(now: Option<(String, Notice)>, checked: &Checked, offer: Notice) 
         Checked::Current | Checked::Ahead(_) => None,
         Checked::Offline | Checked::RateLimited(_) | Checked::Malformed => now,
     }
+}
+
+/// Whether an answer counts. The daily one was asked before all that is known by now, so it replaces none of it: a failed
+/// verification stays failed until a check is asked for.
+fn counts(asked: bool, now: &Option<(String, Notice)>) -> bool {
+    asked || now.is_none()
 }
 
 fn after_install(result: Result<(), Failure>) -> Notice {
@@ -343,6 +350,9 @@ pub(crate) unsafe fn check(app: *mut App) {
 
 /// WM_UPDATE_FOUND.
 pub(crate) unsafe fn on_answer(app: *mut App, a: Answer) {
+    if !counts(a.asked, &found()) {
+        return;
+    }
     set_found(after_check(found(), &a.checked, a.offer));
     ui::update_status(app);
     if a.asked {
@@ -377,8 +387,9 @@ unsafe fn update_now(app: *mut App) {
     let go = offer != Notice::Install || MessageBoxW(Some((*app).hwnd), PCWSTR(q.as_ptr()), w!("rexplorer"), style) == IDYES;
     let _ = SetActiveWindow(back);
     ASKING.store(false, Ordering::SeqCst);
-    // The question's own message loop may have brought another answer.
+    // The question's own message loop may have brought another answer, or this copy uninstalled: looked up once more.
     if go && found().is_some_and(|(now, n)| now == v && can_start(n)) {
+        let offer = if offer == Notice::Install { offer_here(&v) } else { offer };
         let notice = begin((*app).hwnd, v.clone(), offer, install_release);
         set_notice(app, v, notice);
     }
@@ -858,6 +869,9 @@ mod tests {
             assert_eq!(after_check(one.clone(), &none, Notice::Page), one, "{none:?} says nothing about releases");
         }
         assert_eq!(after_check(one, &Checked::Current, Notice::Page), None, "the release was withdrawn");
+        let failed = Some(("9.0.0".to_string(), Notice::Failed(Failure::Verify)));
+        assert!(!counts(false, &failed), "a daily answer that comes late offers nothing again");
+        assert!(counts(true, &failed) && counts(false, &None));
     }
 
     #[test]
@@ -866,6 +880,7 @@ mod tests {
             (true, true, Some("1.0.0"), Notice::Page),
             (false, false, Some("1.0.0"), Notice::Page),
             (false, true, None, Notice::Page),
+            (true, true, None, Notice::Page),
             (true, false, Some("9.9.9"), Notice::Installed),
             (true, true, Some("9.9.9"), Notice::Installed),
         ] {

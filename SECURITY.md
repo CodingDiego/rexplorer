@@ -83,14 +83,14 @@ Out of scope:
   the repository; a second attests where the files came from (`gh attestation verify <zip> --repo
   CodingDiego/rexplorer`) and saves that attestation, `rexplorer-<version>.sigstore.json`; a third, which can write
   nothing, runs the verifier built from the same tag, which must accept both exes with it (for a pre-release tag: must
-  refuse them as built for another version, which shows the gate works); only then does a fourth
+  refuse the x64 exe at its identity, which shows a real run gets that far); only then does a fourth
   publish the files and that same attestation.
 - `rexplorer.exe` loads the Windows DLLs it imports from System32 only, so a DLL planted beside a downloaded
   `rexplorer-setup-*.exe` (in Downloads, say) is not loaded.
 - No telemetry: crash reports stay on your PC (next section).
 - The update check is off by default (the Settings button's menu, Folder options > General, or the question a new
   `--install` asks, unchecked). When on, each rexplorer window that starts makes one HTTPS GET to `api.github.com` for the latest release unless
-  one was made in the last day, follows no redirects,
+  one was made in the last day (two windows started in the same instant can each make one), follows no redirects,
   reads at most 1 MiB within 30 seconds and sends nothing beyond the request itself (`User-Agent:
   rexplorer/<version>`; no cookies, no credentials, no ids). With the setting off the daily check makes no request and
   writes no file. "Check for updates" in the Settings button's menu makes that same single request once, at the
