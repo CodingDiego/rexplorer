@@ -10,6 +10,7 @@
 mod acc_test;
 mod address_run;
 mod archive_view;
+mod bluetooth;
 #[allow(dead_code)] // parts of the API are for later steps
 mod breadcrumb;
 mod choose_details;

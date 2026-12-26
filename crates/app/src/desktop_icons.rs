@@ -276,7 +276,7 @@ fn load_saved() -> HashMap<String, Pos> {
 
 pub(crate) fn run() -> Result<()> {
     unsafe {
-        let _once = CreateMutexW(None, true, w!("Local\\rexplorer-desktop-icons"))?;
+        let once = CreateMutexW(None, true, w!("Local\\rexplorer-desktop-icons"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return Ok(());
         }
@@ -317,6 +317,9 @@ pub(crate) fn run() -> Result<()> {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        // A file may still be on its way over Bluetooth: the name is given up first, so the icons can be started again
+        // meanwhile.
+        let _ = windows::Win32::Foundation::CloseHandle(once);
     }
     crate::source::wait_for_jobs();
     Ok(())
@@ -880,6 +883,7 @@ unsafe fn menu_for(hwnd: HWND, list: HWND, lparam: LPARAM) {
             SetTimer(Some(hwnd), TIMER_RELOAD, 300, None);
         }
         Some(Ok(Picked::Share(paths))) => crate::commands::share_files(hwnd, paths),
+        Some(Ok(Picked::Bluetooth(paths))) => crate::bluetooth::send_files(paths),
         Some(Ok(Picked::Own(ARRANGE_NAME))) => arrange_by_name(list),
         Some(Ok(Picked::Own(CLOSE))) => {
             let _ = DestroyWindow(hwnd);

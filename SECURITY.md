@@ -70,6 +70,12 @@ Out of scope:
   prompt and any ProxyCommand it starts end with the session too; if it cannot join the job it is ended and nothing
   connects. Closing the window ends transfers and sessions within seconds. Downloaded copies, a folder's files
   included, carry Mark-of-the-Web.
+- Send via Bluetooth (`core/bluetooth.rs`, `core/obex.rs`) sends the selected files, their names without their folder
+  and their sizes to the one paired device picked, and nothing else. It connects only after that pick, never searches
+  for devices and never makes this PC visible. The link must be authenticated and encrypted with the pairing's key, or
+  nothing is sent: a device that only claims the paired one's address gets no file. The device's responses are bounded
+  (8 KiB each, checked before anything is allocated) and time out (120 s). Device names and addresses are shown in its
+  windows and written nowhere.
 - Every file in `%APPDATA%\rexplorer` is replaced whole (written beside it, then renamed), so a crash or two windows
   writing at once never leave half a file.
 - Preview handlers run out of process (`prevhost.exe`) and are not used for files from the Internet zone.

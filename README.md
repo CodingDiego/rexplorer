@@ -725,7 +725,7 @@ under `%LOCALAPPDATA%\rexplorer-smoke`, with an extension registered in HKCU for
 and Enter opens it; afterwards it is removed from Home, the Recent shortcut, the keys and the files are deleted),
 remove-bookmark (a scratch profile's bookmark row, removed through its popup, leaves the sidebar and settings.ini),
 share (Share is enabled with a file selected and its click brings the share sheet to the foreground; WM_CLOSE
-closes it), menu-share (the same sheet from Share in a file's menu), access-denied (`C:\System Volume Information` shows "Access denied: ..." within 3 s), fit (with the
+closes it), menu-share (the same sheet from Share in a file's menu), send-via-bluetooth (the entry in a file's menu only, its picker, Escape; nothing is sent), access-denied (`C:\System Volume Information` shows "Access denied: ..." within 3 s), fit (with the
 text size forced to 225 % through `REXPLORER_TEXT_SCALE`, read only for tests, Folder options, Connect and the
 palette lie inside the monitor's work area and each dialog's OK button comes into view by scrolling), crash-recovery
 (`REXPLORER_CRASH_AFTER_MS`, read only for this, raises an access violation; within 6 s a `--recover` process

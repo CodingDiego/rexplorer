@@ -24,7 +24,7 @@ use rexplorer_core::menu::{ContextMenu, Picked, Prepared};
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WAIT_TIMEOUT, WPARAM};
 use windows::Win32::Graphics::Gdi::DeleteObject;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId, WaitForSingleObject};
+use windows::Win32::System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId, ReleaseMutex, WaitForSingleObject};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -219,7 +219,14 @@ pub(crate) fn run() -> Result<()> {
         if let Some(r) = READY.with(|r| r.borrow_mut().take()) {
             let _ = DestroyMenu(r.hmenu);
         }
+        // A file may still be on its way over Bluetooth. Meanwhile the helper that replaces this one gets the desktop:
+        // the hooks are told to go and the name is given up. The hooks are gone within milliseconds; until then they
+        // post to a window that is gone, which nothing reads. Their thread is not waited for: a post that failed would
+        // hang this exit.
+        let _ = PostThreadMessageW(HOOK_THREAD.load(Ordering::SeqCst), WM_QUIT, WPARAM(0), LPARAM(0));
+        let _ = ReleaseMutex(once);
     }
+    crate::source::wait_for_jobs();
     Ok(())
 }
 
@@ -615,6 +622,10 @@ unsafe fn menu_for(hwnd: HWND, list: HWND, at: At) {
         Some(Ok(Picked::Own(PASTE))) => menu.map_or(Ok(()), |m| m.invoke_verb(hwnd, "paste", false)),
         Some(Ok(Picked::Share(paths))) => {
             commands::share_files(hwnd, paths);
+            Ok(())
+        }
+        Some(Ok(Picked::Bluetooth(paths))) => {
+            crate::bluetooth::send_files(paths);
             Ok(())
         }
         // In Explorer, so its Ctrl+Z on the desktop brings the icons back; here only when it cannot.

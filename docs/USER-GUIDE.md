@@ -335,6 +335,7 @@ that does not answer (asleep or slow), stays as it is.
 | Ctrl+Shift+C | Copy the selected paths as text |
 | Ctrl+Shift+T, or right-click, More, Ctrl+P "Tags" | **Tags and note...** on the selection. See [Tags and notes](#tags-and-notes) |
 | Right-click a file, More, or Ctrl+P "SHA-256" | **Copy SHA-256**: the selected files' SHA-256 digests on the clipboard; one file gives its 64 hex digits alone, several give one line each, `digest  name`, as `sha256sum` writes them. Folders are left out |
+| Right-click one or more files, **Send via Bluetooth** | Pick a device paired with this PC and accept on it. A window shows the progress and can cancel it, and a message says how it ended. **Open Bluetooth settings** in the same window is where Windows pairs a device. Android phones and Windows PCs with "Receive files" open take files this way; an iPhone does not. A file of 4 GiB or more cannot be sent, and the first file that fails stops the rest: the message says how many were sent. You can go on using rexplorer meanwhile |
 | Ctrl+` | Terminal in this folder |
 | Right-click, Shift+F10, Menu key | The full shell context menu (Shift adds extended verbs) |
 | Hold a drag near the top or bottom edge | The list, the Home page and the sidebar scroll: after a short wait one row at a time, twice as fast at the very edge. A list with a horizontal scroll bar does the same at its left and right edges |

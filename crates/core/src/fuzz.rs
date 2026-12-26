@@ -5,6 +5,7 @@ pub use crate::attest::fuzz_check as provenance_bundle;
 pub use crate::cli::fuzz_check as command_line;
 pub use crate::dragdrop::parse_dropfiles as drop_files;
 pub use crate::i18n::fuzz_check as language_file;
+pub use crate::obex::fuzz_check as obex_reply;
 pub use crate::query::fuzz_check as search_query;
 pub use crate::settings::fuzz_check as ini_file;
 pub use crate::sftp::fuzz_check as sftp_reply;
@@ -86,6 +87,7 @@ mod tests {
             language_file(&t);
             archive_member(&t);
             search_query(&t);
+            obex_reply(t.as_bytes());
             update_response(t.as_bytes());
             provenance_bundle(t.as_bytes());
             drop_files(t.as_bytes());

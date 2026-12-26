@@ -348,28 +348,29 @@ impl Quiet for std::io::Result<()> {
 /// The shell's progress window, run by this worker: Cancel there stops the transfer between chunks. It opens only
 /// once a transfer has taken a second, and stays at least a second: stopped just after it started, the shell's
 /// window can stay on screen (seen with a paste of 1.5 MB).
-struct Bar {
+pub(crate) struct Bar {
     d: IProgressDialog,
+    /// 0: none. The transfer then goes on when rexplorer's window closes.
     owner: isize,
     title: String,
     born: std::time::Instant,
     shown: std::cell::Cell<Option<std::time::Instant>>,
-    cancel: AtomicBool,
+    pub(crate) cancel: AtomicBool,
 }
 
 impl Bar {
-    fn new(owner: isize, title: &str) -> Option<Bar> {
+    pub(crate) fn new(owner: isize, title: &str) -> Option<Bar> {
         use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
         let d: IProgressDialog = unsafe { CoCreateInstance(&CLSID_ProgressDialog, None, CLSCTX_INPROC_SERVER) }.ok()?;
         let now = std::time::Instant::now();
         Some(Bar { d, owner, title: title.to_string(), born: now, shown: Default::default(), cancel: AtomicBool::new(false) })
     }
 
-    fn line(&self, text: &str) {
+    pub(crate) fn line(&self, text: &str) {
         let _ = unsafe { self.d.SetLine(1, &HSTRING::from(text), false, None) };
     }
 
-    fn set(&self, done: u64, total: u64) {
+    pub(crate) fn set(&self, done: u64, total: u64) {
         unsafe {
             if self.shown.get().is_none() && self.born.elapsed() >= std::time::Duration::from_secs(1) {
                 let _ = self.d.SetTitle(&HSTRING::from(self.title.as_str()));
@@ -377,7 +378,7 @@ impl Bar {
                 self.shown.set(started.is_ok().then(std::time::Instant::now));
             }
             let _ = self.d.SetProgress64(done, total.max(done).max(1));
-            if (self.shown.get().is_some() && self.d.HasUserCancelled().as_bool()) || CLOSING.load(Ordering::SeqCst) {
+            if (self.shown.get().is_some() && self.d.HasUserCancelled().as_bool()) || self.owner != 0 && CLOSING.load(Ordering::SeqCst) {
                 self.cancel.store(true, Ordering::Relaxed);
             }
         }

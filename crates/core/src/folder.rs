@@ -802,6 +802,7 @@ mod tests {
         // to Explorer is listed here, each with what it is given. A new one fails this test until it is judged.
         let known: &[(&str, &str, usize)] = &[
             ("app/src/address_run.rs", "shell_open(", 1),  // what the user typed, by classify's rules; one caller
+            ("app/src/bluetooth.rs", "ShellExecute", 1),   // the fixed page of Windows' Bluetooth settings
             ("app/src/instance.rs", "ShellExecute", 2),    // the terminal by its full path; a file extracted from an archive
             ("app/src/main.rs", "open_in_explorer(", 2),   // the tab shown (Ctrl+Shift+E); --recover after ShellFolder::parse
             ("app/src/main.rs", "run_explorer(", 1),       // --recover with no place: Explorer's own start

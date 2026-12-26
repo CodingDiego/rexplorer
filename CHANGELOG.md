@@ -6,6 +6,8 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 
 ## Unreleased
 
+- Send via Bluetooth in a file's right-click menu, on the desktop too, sends the selected files straight to a paired
+  phone or computer: pick the device, accept on it, and a window shows the progress with a Cancel button.
 - Delete no longer takes the window over: its confirmation and progress are windows of their own, as in Explorer, so
   you can go on using, minimize or restore rexplorer while files are deleted or the question waits. The same goes for
   Shift+Delete, Home, Disk usage and the desktop's icons.
