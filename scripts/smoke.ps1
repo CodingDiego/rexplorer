@@ -546,9 +546,9 @@ function Go-Address($path) {
   $null = Send-Command 7
 }
 
-# perf, preview and search list this folder of 100,000 empty files; made once if missing.
+# perf, preview and search list this folder of 100,000 empty files; made once, and again when a cleanup emptied it.
 $Bench = Join-Path $env:TEMP 'rexplorer-bench'
-if (-not (Test-Path $Bench)) {
+if (-not (Test-Path (Join-Path $Bench 'file099999.txt'))) {
   New-Item -ItemType Directory -Path $Bench -Force | Out-Null
   for ($i = 0; $i -lt 100000; $i++) { [IO.File]::WriteAllText((Join-Path $Bench ('file{0:D6}.txt' -f $i)), '') }
 }
