@@ -439,7 +439,15 @@ pub(crate) unsafe fn on_act(app: *mut App, act: usize) {
 
 /// Only the "Open release page" button comes here, which only a copy that cannot update itself has.
 unsafe fn open_release_page(hwnd: HWND) {
-    ShellExecuteW(Some(hwnd), w!("open"), &HSTRING::from(update::RELEASE_PAGE), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    // A browser started by an elevated window runs elevated. There the page goes to Explorer under the desktop shell's
+    // token (a link it is handed opens in the default browser); with no way down, the address is shown instead.
+    let explorer = rexplorer_core::fallback::explorer_exe();
+    let page = HSTRING::from(update::RELEASE_PAGE);
+    match elevation::below(Some((&explorer, &format!("\"{}\" \"{}\"", explorer.display(), update::RELEASE_PAGE))), false) {
+        Ok(None) => drop(ShellExecuteW(Some(hwnd), w!("open"), &page, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL)),
+        Ok(Some(_)) => {}
+        Err(_) => drop(MessageBoxW(Some(hwnd), &page, w!("rexplorer"), crate::rtl::message_box() | MB_OK | MB_ICONINFORMATION)),
+    }
 }
 
 // ---- the window --------------------------------------------------------------------------------

@@ -440,6 +440,24 @@ fn command_args() -> impl Iterator<Item = String> {
 }
 
 fn main() -> Result<()> {
+    // Installing never runs above the user it installs for (core::elevation says why and what each case does):
+    // started elevated, this command line runs under the desktop shell's token and its exit code, which quiet callers
+    // read, is handed on. `--elevated` keeps a folder window elevated, never one of these. Asked first and of the
+    // bare command line: settings.ini, the themes and a language file are the user's, whose other programs can
+    // write or hold them, so an elevated process reads none before it hands over, and a refusal speaks a built-in
+    // language. The release's setup file is this exe under another name: a double-click opens the setup window.
+    let setup_exe = command_args().next().is_none() && std::env::current_exe().is_ok_and(|e| cli::is_setup_exe(&e));
+    if setup_exe || cli::asks_install(command_args()) {
+        match rexplorer_core::elevation::below(None, true) {
+            Ok(None) => {}
+            Ok(Some(exit)) => std::process::exit(exit as i32),
+            Err(_) => {
+                rexplorer_core::i18n::init_builtin(&system_language());
+                unsafe { ui::refuse_elevated(None, command_args().any(|a| a == "--quiet")) };
+                std::process::exit(1);
+            }
+        }
+    }
     // Before any window, so the taskbar groups them and finds the jump list (no install needed).
     let _ = rexplorer_core::jumplist::set_process_app_id();
     theme::keep_menus_painted();
@@ -467,6 +485,9 @@ fn main() -> Result<()> {
         ui::InstallOutcome::Cancelled => 2,
         ui::InstallOutcome::Failed => 1,
     };
+    if args.setup || setup_exe {
+        std::process::exit(code(unsafe { setup::run() }));
+    }
     if args.register || args.unregister {
         std::process::exit(code(unsafe { ui::register_flow(None, args.unregister, true, args.quiet) }));
     }
@@ -477,15 +498,10 @@ fn main() -> Result<()> {
     if args.import_explorer {
         std::process::exit(if unsafe { ui::import_explorer_flow(args.profile.as_deref(), args.overwrite, args.quiet) } { 0 } else { 1 });
     }
-    // A folder window never runs elevated unless asked (see core::elevation); the registry flows above are HKCU-only.
+    // A folder window never runs elevated unless asked (see core::elevation).
     // The desktop icons view never stays elevated: its icons are files any program can replace.
     if (!args.elevated || args.desktop_icons) && rexplorer_core::elevation::is_elevated() && (rexplorer_core::elevation::relaunch_unelevated().is_ok() || args.desktop_icons) {
         return Ok(());
-    }
-    // The release's setup file is this exe under another name: a double-click opens the setup window. After the
-    // step above, so "Run as administrator" neither installs nor opens anything elevated.
-    if args.setup || (command_args().next().is_none() && std::env::current_exe().is_ok_and(|e| cli::is_setup_exe(&e))) {
-        std::process::exit(code(unsafe { setup::run() }));
     }
     // A lone link or an `/idlist` line (cli::forward_of judges the raw line), after the step above so a link opens unelevated.
     let args = if args.forward {
@@ -541,7 +557,10 @@ fn main() -> Result<()> {
     rexplorer_core::packaged::warm();
     std::thread::spawn(|| {
         ui::background_priority();
-        rexplorer_core::install::cleanup_old();
+        // Not from a window kept elevated: it deletes and renames in folders the user's other programs can write.
+        if rexplorer_core::elevation::plan_here() == rexplorer_core::elevation::Plan::Here {
+            rexplorer_core::install::cleanup_old();
+        }
     });
     // A crash in a separate window would otherwise reopen the first window's session.
     if !args.new_window {

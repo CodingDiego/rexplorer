@@ -351,8 +351,12 @@ row of its popup, so a popup with a row that holds a shell extension's own data 
   receiver answers 1 when it took the hand-off; any other outcome opens a window of the launch's own.
   `--new-window` takes no mutex, and `--recover` never hands off.
 - Elevation: `elevation.rs`. An elevated launch restarts itself under the desktop shell's token and exits, because
-  an elevated window would not receive `WM_COPYDATA` from normal launches (UIPI). `--elevated` keeps the token,
-  except for `--desktop-icons` (`main.rs:369`).
+  an elevated window would not receive `WM_COPYDATA` from normal launches (UIPI); without that token or the shell
+  user's environment block (`CreateEnvironmentBlock`) it stays elevated. `--elevated` keeps the token,
+  except for `--desktop-icons` (`main.rs:369`). The install commands and the setup window never run above the user
+  they install for: `elevation::plan` decides from this process's token and the shell's, and `elevation::below` runs
+  the command line under the shell's token, waits and hands on the exit code (the table, its reasons and what it does
+  not cover head the file).
 - Install and registration: `install.rs`, `register.rs`. Everything is under HKCU. The setup window (app `setup.rs`,
   `--setup` or an exe named `rexplorer-setup*`) only runs the flows below, in order, for the boxes checked. `--install` only installs the
   program (exe, Start menu shortcut, Apps and Features entry) and records it in `install.txt`; `--register`

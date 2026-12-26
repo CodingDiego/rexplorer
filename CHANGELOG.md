@@ -42,6 +42,11 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 - Update now never installs a version that is not newer than both the running and the installed copy, and the
   downloaded installer checks that again itself. Its downloads follow one redirect, to GitHub's own hosts only.
 - `rexplorer.exe` loads Windows' DLLs from System32 only: a DLL planted next to a downloaded setup exe is not loaded.
+- Started from an administrator's terminal on a PC with User Account Control on, `--install`, `--uninstall`,
+  `--register`, `--unregister`, `--import-explorer` and the setup window now run without those rights, for the
+  account signed in to Windows, and still return their exit code; where they cannot, they change nothing and exit
+  with 1. A PC with User Account Control off installs as before, and SECURITY.md lists what this does not cover. A
+  window kept elevated opens the release page in a browser with the desktop's rights.
 - An install or update that is interrupted no longer leaves the install folder without `rexplorer.exe`, and two
   installs started at once wait for each other.
 - A release is published only from a tag on `master`, and only after the app's own verifier has accepted its exes.
