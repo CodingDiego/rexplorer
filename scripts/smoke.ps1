@@ -1357,12 +1357,16 @@ Run-Check 'sidebar-scroll-bar' {
       $went = Wait-Until { (Get-Title $script:main) -like "*$($want.TrimEnd('\'))* - rexplorer" -or (Get-Status) -match 'item' } 5000
     }
     $null = [RexSmoke.Move]::MoveWindow($script:main, 20, 10, 900, 2000, $true); Start-Sleep -Milliseconds 600
-    $last = [int][W]::SendMessage($sb, 0x8040, [IntPtr]($targets.Count - 1), [IntPtr]::Zero)
+    # What the rows need, the space above the first (it has no heading) and below the last included, from their distances:
+    # the sidebar is still scrolled where the screen caps the window short of that, so a row's top alone does not tell.
+    $tops = @(for ($i = 0; $i -lt $targets.Count; $i++) { [int][W]::SendMessage($sb, 0x8040, [IntPtr]$i, [IntPtr]::Zero) })
+    $row = (1..($tops.Count - 1) | ForEach-Object { $tops[$_] - $tops[$_ - 1] } | Measure-Object -Minimum).Minimum
+    $need = $tops[-1] - $tops[0] + $row + 2 * $top0
     $null = [W]::GetClientRect($sb, [ref]$c)
-    $fits = $last + 40 -le $c.B
+    $fits = $need -le $c.B
     $tall = & $bar
-    $d = "rows=$($targets.Count); 330 px high: bar width=$small, page down moved row 0 from $top0 to $moved, click on row $pick '$(if ($pick -ge 0) { $targets[$pick] })' opened=$went title '$(Get-Title $script:main)'; tall: rows fit=$fits bar width=$tall"
-    if ($small -gt 0 -and $moved -lt $top0 -and $pick -ge 0 -and $went -and (-not $fits -or $tall -eq 0)) { @('PASS', $d) } else { @('FAIL', $d) }
+    $d = "rows=$($targets.Count); 330 px high: bar width=$small, page down moved row 0 from $top0 to $moved, click on row $pick '$(if ($pick -ge 0) { $targets[$pick] })' opened=$went title '$(Get-Title $script:main)'; tall: rows need $need px of $($c.B), fit=$fits bar width=$tall"
+    if ($small -gt 0 -and $moved -lt $top0 -and $pick -ge 0 -and $went -and $fits -eq ($tall -eq 0)) { @('PASS', $d) } else { @('FAIL', $d) }
   } finally { Remove-Fresh }
 }
 
