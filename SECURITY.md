@@ -77,36 +77,41 @@ Out of scope:
 - Everything rexplorer installs is per-user (HKCU, `%LOCALAPPDATA%`); nothing needs administrator rights.
 - Dependencies are checked with `cargo audit` in CI every week; failures are triaged within 7 days (see
   CONTRIBUTING.md, Dependencies).
-- Releases are built by GitHub Actions with every action pinned to a commit, only for a tag whose commit is on
-  `master`. No job that can sign or write runs anything the repository built: the job that builds cannot write to
+- Releases are built by GitHub Actions with every action pinned to a commit. The run stops at its first step for a
+  tag whose commit is not on `master`; that step is part of the tagged commit's own workflow file, so it guards
+  against a mistake, not against someone who can push tags. No job that can sign or write runs anything the repository built: the job that builds cannot write to
   the repository; a second attests where the files came from (`gh attestation verify <zip> --repo
   CodingDiego/rexplorer`) and saves that attestation, `rexplorer-<version>.sigstore.json`; a third, which can write
-  nothing, runs the verifier built from the same tag, which must accept both exes with it; only then does a fourth
+  nothing, runs the verifier built from the same tag, which must accept both exes with it (for a pre-release tag: must
+  refuse them as built for another version, which shows the gate works); only then does a fourth
   publish the files and that same attestation.
 - `rexplorer.exe` loads the Windows DLLs it imports from System32 only, so a DLL planted beside a downloaded
   `rexplorer-setup-*.exe` (in Downloads, say) is not loaded.
 - No telemetry: crash reports stay on your PC (next section).
-- The update check is off by default (Folder options > General, or the question a new `--install` asks, unchecked).
-  When on, it makes at most one HTTPS GET a day to `api.github.com` for the latest release, follows no redirects,
+- The update check is off by default (the Settings button's menu, Folder options > General, or the question a new
+  `--install` asks, unchecked). When on, each rexplorer window that starts makes one HTTPS GET to `api.github.com` for the latest release unless
+  one was made in the last day, follows no redirects,
   reads at most 1 MiB within 30 seconds and sends nothing beyond the request itself (`User-Agent:
-  rexplorer/<version>`; no cookies, no credentials, no ids). With the setting off the code makes no request and
-  writes no file.
-- Only a click on the update notice in the installed copy ("Update now"), answered Yes in the question it asks (No by
-  default), downloads anything, and only for a version newer than both the running and the installed copy:
+  rexplorer/<version>`; no cookies, no credentials, no ids). With the setting off the daily check makes no request and
+  writes no file. "Check for updates" in the Settings button's menu makes that same single request once, at the
+  click, whatever the setting says, notes the answer in `update-check.txt`, and does not turn the daily check on.
+- Only a click in the installed copy (the update notice's "Update now", the Settings menu's entry for a found
+  version, or "Download and install" and "Try again" in the Updates window), answered Yes in the question each of
+  them asks (No by default), downloads anything, and only for a version newer than both the running and the installed copy:
   `SHA256SUMS.txt` (at most 64 KiB), this build's bare exe (at most 64 MiB) and `rexplorer-<version>.sigstore.json`
   (at most 256 KiB) from that release on `github.com`. One redirect is followed, over HTTPS on port 443, to
   `github.com` or a host under `githubusercontent.com`, nowhere else. An elevated window offers only the release page.
 - The exe is installed only if two checks both pass. It is listed once in `SHA256SUMS.txt` with a matching SHA-256
   and is an exe for this PC's architecture. And the Sigstore bundle proves, without any request and without trusting
-  this PC's clock, that `.github/workflows/release.yml` of this repository (by its numeric id, not its name) built
+  this PC's clock, that `.github/workflows/release.yml` of this repository (by its name and its numeric id) built
   exactly these bytes under this file name at the tag `v<version>` on a GitHub-hosted runner, and that the signature
   was entered in Sigstore's public log (Rekor) while its ten-minute certificate was valid. The app pins Sigstore's
   intermediate CA certificate and Rekor's public key for this and verifies with Windows' own crypto. There is no
   override and no fallback to the hash alone: a release without the bundle, or with one that does not verify,
   installs nothing. The exe then runs as `--install --quiet` from a new folder inside the per-user install folder (not
-  `%TEMP%`, which can be shared), and refuses there unless it is itself newer than the installed copy (or is that
-  very copy, byte for byte, when another window's update got there first).
-- What this does not prove: who pushed the tag. Whoever can push a `v*` tag on a commit of `master` (the owner's
+  `%TEMP%`, which can be shared), and refuses there unless it is itself newer than the installed copy, is that
+  very copy byte for byte (another window's update got there first), or finds no installed copy recorded.
+- What this does not prove: who pushed the tag. Whoever can push a `v*` tag (the owner's
   GitHub login, or a stolen one) can publish a release that Update now installs; the build and its log entry are
   public, but nothing stops it. Replacing the files of a published release, or offering an older release as a newer
   one, no longer works. The files are still not code-signed.

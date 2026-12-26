@@ -57,6 +57,7 @@ mod theme;
 mod thumbs;
 mod toolbar;
 mod ui;
+mod updates;
 mod usage;
 mod verify;
 mod views;
@@ -87,7 +88,7 @@ use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetD
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{
     DefSubclassProc, SHFILEINFOW, SHGFI_PIDL, SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
-    SetWindowSubclass, ShellExecuteW,
+    SetWindowSubclass,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, HSTRING, PCWSTR, PWSTR, Result, w};
@@ -99,35 +100,8 @@ const WM_ENUM_DONE: u32 = WM_APP + 1;
 const WM_SHELL_CHANGE: u32 = WM_APP + 2;
 /// The folder a tab shows was removed or renamed (`ChangeWatch::watch_gone`).
 const WM_SHELL_GONE: u32 = WM_APP + 18;
-/// The update check found a newer release: its version, and whether this is the installed copy, wait in UPDATE_FOUND.
-const WM_UPDATE_FOUND: u32 = WM_APP + 11;
-static UPDATE_FOUND: mailbox::Mailbox<(String, bool)> = mailbox::Mailbox::new();
-/// "Update now" ended: its result waits in UPDATE_DONE.
-const WM_UPDATE_DONE: u32 = WM_APP + 20;
-static UPDATE_DONE: mailbox::Mailbox<std::result::Result<(), rexplorer_core::update::Failure>> = mailbox::Mailbox::new();
-/// What the update notice says and what a click on it does.
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Notice {
-    /// "Update now": this is the installed copy.
-    Install,
-    Installing,
-    Installed,
-    /// The release page: a copy run from elsewhere, or a release without a bare exe.
-    Page,
-    /// Update now failed for this reason (a text key); a click opens the release page.
-    Failed(&'static str),
-}
-static NOTICE: std::sync::Mutex<Notice> = std::sync::Mutex::new(Notice::Page);
-pub(crate) fn notice() -> Notice {
-    *NOTICE.lock().unwrap_or_else(|e| e.into_inner())
-}
-fn set_notice(n: Notice) {
-    *NOTICE.lock().unwrap_or_else(|e| e.into_inner()) = n;
-}
 /// A breadcrumb dropdown's folders are listed: they wait in ui::CRUMB_ITEMS.
 const WM_CRUMB_ITEMS: u32 = WM_APP + 13;
-/// That version, for the status bar and the More menu.
-static UPDATE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 const TIMER_REFRESH: usize = 1;
 const TIMER_STATUS: usize = 2;
 const TIMER_SESSION: usize = 3;
@@ -213,10 +187,10 @@ const CMD_SORT: u16 = 47;
 const CMD_VIEW_MENU: u16 = 48;
 /// The command bar's Share: the Windows share sheet for the selected files.
 const CMD_SHARE: u16 = 49;
-/// More > Install as default file manager... / Uninstall...
+/// The gear > Install rexplorer... / Uninstall rexplorer...
 const CMD_INSTALL: u16 = 50;
 const CMD_UNINSTALL: u16 = 51;
-/// More > Folder options...
+/// The gear > Folder options...
 const CMD_FOLDER_OPTIONS: u16 = 52;
 /// Ctrl+Shift+N, Ctrl+Enter, F11, Ctrl+I.
 const CMD_NEW_FOLDER: u16 = 53;
@@ -244,7 +218,7 @@ const CMD_TOGGLE_DETAILS: u16 = 68;
 /// Ctrl+Shift+C: the selected paths as text. Ctrl+Num+: size all columns to fit.
 const CMD_COPY_PATH: u16 = 69;
 const CMD_FIT_COLUMNS: u16 = 70;
-/// Opens the release page the update notice names.
+/// What a click on the update notice does: Update now, the release page, or why it failed.
 const CMD_UPDATE: u16 = 71;
 /// Paste shortcut: .lnk files to the clipboard's files, in the current folder.
 const CMD_PASTE_SHORTCUT: u16 = 72;
@@ -294,6 +268,10 @@ const CMD_DIFFERENCES_ONLY: u16 = 122;
 const CMD_COMPARE_CONTENT: u16 = 123;
 /// The focused pane takes a tenth more of the width (the divider's keyboard way; F6 then widens the other).
 const CMD_WIDEN_PANE: u16 = 124;
+/// The tools bar's settings button (Alt+S) and its menu's own entries.
+const CMD_GEAR: u16 = 125;
+const CMD_CHECK_UPDATES: u16 = 126;
+const CMD_AUTO_UPDATES: u16 = 127;
 const CMD_TAGS: u16 = 115;
 const CMD_REMOVE_TAGS: u16 = 116;
 /// Two crashes this close together (seconds) send the folder to Windows Explorer instead of a third start.
@@ -303,7 +281,7 @@ const fn accel(flags: u8, key: VIRTUAL_KEY, cmd: u16) -> ACCEL {
     ACCEL { fVirt: ACCEL_VIRT_FLAGS(FVIRTKEY.0 | flags), key: key.0, cmd }
 }
 
-const ACCELS: [ACCEL; 56] = [
+const ACCELS: [ACCEL; 57] = [
     accel(FALT.0, VK_LEFT, CMD_BACK),
     accel(FALT.0, VK_RIGHT, CMD_FORWARD),
     accel(FALT.0, VK_UP, CMD_UP),
@@ -360,6 +338,7 @@ const ACCELS: [ACCEL; 56] = [
     accel(FCONTROL.0, VK_F9, CMD_SYNC),
     accel(FCONTROL.0 | FSHIFT.0, VK_F9, CMD_DIFFERENCES_ONLY),
     accel(FALT.0, VK_F9, CMD_WIDEN_PANE),
+    accel(FALT.0, VK_S, CMD_GEAR),
 ];
 
 pub(crate) struct App {
@@ -725,9 +704,7 @@ fn main() -> Result<()> {
             message(hwnd, rexplorer_core::i18n::tr("err.settings_damaged"));
         }
         watchdog::spawn(hwnd);
-        if (*app).profile.check_updates {
-            check_updates(hwnd);
-        }
+        updates::check_daily(hwnd, (*app).profile.check_updates);
 
         let accel_table = CreateAcceleratorTableW(&accels(&settings.keys))?;
         let mut msg = MSG::default();
@@ -736,6 +713,9 @@ fn main() -> Result<()> {
             // search box's Enter / Escape keep their keys. Key messages go to the focus window, so their target
             // is the focus (and a key posted to one control is not taken for another).
             let focus = msg.hwnd;
+            if watchdog::timed(&msg, || updates::pre_translate(&msg)) {
+                continue;
+            }
             // An open suggestion list takes the box's arrows, Tab and the first Esc; it sets the text Enter then reads.
             if suggest_list::pre_translate(app, &msg) {
                 continue;
@@ -773,48 +753,6 @@ fn main() -> Result<()> {
     crash::finish();
     source::wait_for_jobs();
     Ok(())
-}
-
-/// The opt-in update check, on a worker: it posts WM_UPDATE_FOUND only when a newer release is out.
-fn check_updates(hwnd: HWND) {
-    let hwnd = hwnd.0 as isize;
-    std::thread::spawn(move || {
-        ui::background_priority();
-        // Both callers have the setting on (the start, and Folder options when it is turned on).
-        if let Some(v) = rexplorer_core::update::auto_check(true, &settings::dir(), env!("CARGO_PKG_VERSION"), rexplorer_core::update::fetch_latest) {
-            let installed = rexplorer_core::install::runs_installed(&rexplorer_core::install::default_dir());
-            let _ = UPDATE_FOUND.post(hwnd, WM_UPDATE_FOUND, (v, installed));
-        }
-    });
-}
-
-/// "Update now", on a worker: downloads, checks and installs the release found; WM_UPDATE_DONE brings the result.
-unsafe fn update_now(app: *mut App) {
-    use rexplorer_core::{install, update};
-    let Some(v) = UPDATE.get().cloned() else { return };
-    // Installed another way since the check (a window open for days): never an older version over a newer one.
-    if install::installed_version(&install::reg_base()).and_then(|have| update::is_newer(&v, &have)) == Some(false) {
-        set_notice(Notice::Installed);
-        ui::update_status(app);
-        return;
-    }
-    let q = HSTRING::from(rexplorer_core::i18n::trf("dlg.update.confirm", &[("version", &v)]));
-    let style = MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION | rtl::message_box();
-    if MessageBoxW(Some((*app).hwnd), PCWSTR(q.as_ptr()), w!("rexplorer"), style) != IDYES {
-        return;
-    }
-    set_notice(Notice::Installing);
-    ui::update_status(app);
-    let hwnd = (*app).hwnd.0 as isize;
-    std::thread::spawn(move || {
-        let r = rexplorer_core::update::install_release(&v, rexplorer_core::update::download);
-        let _ = UPDATE_DONE.post(hwnd, WM_UPDATE_DONE, r);
-    });
-}
-
-unsafe fn open_release_page(hwnd: HWND) {
-    let page = HSTRING::from(rexplorer_core::update::RELEASE_PAGE);
-    ShellExecuteW(Some(hwnd), w!("open"), &page, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
 }
 
 /// Rebuilds the taskbar jump list on a worker: Quick Access's frequent folders and `recent`. A call made while one
@@ -1045,9 +983,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
             } else if id == ID_STATUS {
                 // A click on the status bar's right text, where the update notice is.
-                if UPDATE.get().is_some() {
-                    on_command(app, CMD_UPDATE);
-                }
+                on_command(app, CMD_UPDATE);
+            } else if id == CMD_GEAR as usize && lparam.0 == 0 {
+                // Its shortcut: the keyboard goes to the button, which has it again once the menu closes.
+                toolbar::press((*app).tools, CMD_GEAR);
             } else if is_command(code, (lparam.0 != 0).then(|| GetDlgCtrlID(HWND(lparam.0 as *mut c_void)) as usize)) {
                 on_command(app, id as u16);
             }
@@ -1134,34 +1073,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 shellwin::on_show_item(app, p);
             }
         }
-        WM_UPDATE_FOUND => {
-            if let Some((v, installed)) = UPDATE_FOUND.take(hwnd) {
-                // Elevated (--elevated), the installer would run elevated from a folder this user can write unelevated.
-                if UPDATE.set(v).is_ok() && installed && !rexplorer_core::elevation::is_elevated() {
-                    set_notice(Notice::Install);
-                }
-                ui::update_status(app);
+        updates::WM_UPDATE_FOUND => {
+            if let Some(a) = updates::ANSWER.take(hwnd) {
+                updates::on_answer(app, a);
             }
         }
-        WM_UPDATE_DONE => {
-            if let Some(r) = UPDATE_DONE.take(hwnd) {
-                use rexplorer_core::update::Failure;
-                set_notice(match r {
-                    Ok(()) => Notice::Installed,
-                    // A release without a bare exe (up to 1.1.0): its page, as the notice did before Update now.
-                    Err(Failure::NotPublished) => {
-                        open_release_page(hwnd);
-                        Notice::Page
-                    }
-                    // Installed another way meanwhile: as `update_now` says before it asks.
-                    Err(Failure::NotNewer) => Notice::Installed,
-                    Err(Failure::Download) => Notice::Failed("status.update.fail_download"),
-                    Err(Failure::Verify | Failure::Provenance(_)) => Notice::Failed("status.update.fail_verify"),
-                    Err(Failure::Install) => Notice::Failed("status.update.fail_install"),
-                });
-                ui::update_status(app);
+        updates::WM_UPDATE_DONE => {
+            if let Some(r) = updates::DONE.take(hwnd) {
+                updates::on_done(app, r);
             }
         }
+        updates::WM_UPDATE_ACT => updates::on_act(app, wparam.0),
         source::WM_SEARCH_BATCH => {
             if let Some(b) = source::SEARCH_BATCH.take(hwnd) {
                 source::on_search_batch(app, b);
@@ -1373,7 +1295,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             rexplorer_core::archive::forget_passwords();
             (*app).panes.tree = None;
             // Workers that finish later fail to post and queue nothing.
-            UPDATE_FOUND.forget(hwnd);
+            updates::ANSWER.forget(hwnd);
+            updates::DONE.forget(hwnd);
             nav::ENUM_DONE.forget(hwnd);
             places::SPACE.forget(hwnd);
             ui::CRUMB_ITEMS.forget(hwnd);
@@ -1515,7 +1438,7 @@ pub(crate) unsafe fn enter_address(app: *mut App, text: &str, exact: bool) {
 
 unsafe fn on_command(app: *mut App, cmd: u16) {
     // Gate 3: a command acts on the pane the keyboard is in; none while a focus change waits on a pump.
-    if !dual::command_gate(app, matches!(cmd, CMD_PALETTE | CMD_DUAL_PANE | CMD_NEW_WINDOW | CMD_TOGGLE_SIDEBAR | CMD_FOLDER_TREE | CMD_TOGGLE_PREVIEW | CMD_TOGGLE_DETAILS | CMD_FULLSCREEN | CMD_ABOUT)) {
+    if !dual::command_gate(app, matches!(cmd, CMD_PALETTE | CMD_DUAL_PANE | CMD_NEW_WINDOW | CMD_TOGGLE_SIDEBAR | CMD_FOLDER_TREE | CMD_TOGGLE_PREVIEW | CMD_TOGGLE_DETAILS | CMD_FULLSCREEN | CMD_ABOUT | CMD_GEAR | CMD_CHECK_UPDATES | CMD_AUTO_UPDATES)) {
         let _ = MessageBeep(MB_OK);
         return;
     }
@@ -1657,25 +1580,26 @@ unsafe fn on_command(app: *mut App, cmd: u16) {
             SendMessageW((*app).search, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
         }
         CMD_MORE => ui::more_menu(app),
+        CMD_GEAR => ui::settings_menu(app),
+        CMD_CHECK_UPDATES => updates::check(app),
+        CMD_AUTO_UPDATES => {
+            folder_options::flip(app, |p| p.check_updates = !p.check_updates);
+            if (*app).profile.check_updates {
+                ui::inform(app, rexplorer_core::i18n::tr("fo.check_updates_hint"));
+            }
+        }
         CMD_REGISTER | CMD_UNREGISTER => {
             ui::register_flow(Some((*app).hwnd), cmd == CMD_UNREGISTER, true, false);
         }
         CMD_INSTALL | CMD_UNINSTALL => {
             ui::install_flow(Some((*app).hwnd), cmd == CMD_UNINSTALL, true, false, None);
-            // The install question may have saved check_updates: Folder options shows what is saved.
-            let saved = Settings::load();
-            if let Some(p) = saved.profiles.iter().find(|p| p.name == (*app).profile.name) {
-                (*app).profile.check_updates = p.check_updates;
-            }
+            // The install question may have saved it: Folder options shows what is saved.
+            reload_check_updates(app);
         }
         CMD_FOLDER_OPTIONS => folder_options::run(app),
         CMD_SETTINGS => nav::new_tab(app, nav::Target::Name(settings::dir().display().to_string()), true, None),
         CMD_ABOUT => ui::about(app),
-        CMD_UPDATE => match notice() {
-            Notice::Install => update_now(app),
-            Notice::Page | Notice::Failed(_) => open_release_page((*app).hwnd),
-            Notice::Installing | Notice::Installed => {}
-        },
+        CMD_UPDATE => updates::on_notice(app),
         CMD_PIN => list::pin_to_home(app),
         c if (CMD_TAB1..CMD_TAB1 + 9).contains(&c) => {
             // Ctrl+9 is the last tab, as in browsers.
@@ -1688,6 +1612,14 @@ unsafe fn on_command(app: *mut App, cmd: u16) {
                 views::set_view(app, v)
             }
         }
+    }
+}
+
+/// The profile's `check_updates` as saved now: the installer and another window write it too.
+pub(crate) unsafe fn reload_check_updates(app: *mut App) {
+    let saved = Settings::load();
+    if let Some(p) = saved.profiles.iter().find(|p| p.name == (*app).profile.name) {
+        (*app).profile.check_updates = p.check_updates;
     }
 }
 

@@ -1238,9 +1238,8 @@ const PKEY_DATE_MODIFIED: windows::Win32::Foundation::PROPERTYKEY =
 const PKEY_DATE_CREATED: windows::Win32::Foundation::PROPERTYKEY =
     windows::Win32::Foundation::PROPERTYKEY { fmtid: GUID::from_u128(0xB725F130_47EF_101A_A5F1_02608C9EEBAC), pid: 15 };
 
-/// A UTC FILETIME as the local short date and time.
-fn format_time(ft: &windows::Win32::Foundation::FILETIME) -> Option<String> {
-    let mut flags = FDTF_SHORTDATE | FDTF_SHORTTIME;
+/// A UTC FILETIME as local text: `flags` says the date, the time or both (FDTF_*).
+pub(crate) fn format_time(ft: &windows::Win32::Foundation::FILETIME, mut flags: u32) -> Option<String> {
     let mut buf = [0u16; 128];
     let n = unsafe { SHFormatDateTimeW(ft, Some(&mut flags as *mut u32), &mut buf) };
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
@@ -1270,7 +1269,7 @@ pub(crate) unsafe fn update_details(app: *mut App) {
     } else if let Some((item, sub, remote_folder)) = one {
         let remote = remote_folder || ui::is_remote(&item.parsing_name());
         let dims = !sub.is_folder && !remote && sub.path.as_ref().is_some_and(|p| rexplorer_core::preview::is_image(p.extension().and_then(|e| e.to_str()).unwrap_or("")));
-        let time = |key| item.property_time(key).and_then(|t| format_time(&t));
+        let time = |key| item.property_time(key).and_then(|t| format_time(&t, FDTF_SHORTDATE | FDTF_SHORTTIME));
         let info = Info::One {
             name: sub.name.clone(),
             type_text: sub.type_text.clone(),
@@ -1516,7 +1515,7 @@ mod tests {
         let st = SYSTEMTIME { wYear: 2024, wMonth: 6, wDay: 15, wHour: 12, ..Default::default() };
         let mut ft = FILETIME::default();
         unsafe { SystemTimeToFileTime(&st, &mut ft).unwrap() };
-        let text = format_time(&ft).expect("a date");
+        let text = format_time(&ft, FDTF_SHORTDATE | FDTF_SHORTTIME).expect("a date");
         assert!(text.contains("2024"), "{text}");
         assert!(!text.chars().any(|c| matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}')), "{text:?}");
     }

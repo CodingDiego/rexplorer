@@ -2,7 +2,7 @@
 # It copies rexplorer.exe to %LOCALAPPDATA%\Programs\rexplorer, adds a Start menu shortcut and an entry in
 # Settings > Apps, and changes NO folder, drive or Explorer key: Windows Explorer still opens folders and rexplorer is
 # a program you start yourself. To make rexplorer the default file manager use master-install.ps1 (or
-# rexplorer --register, or More > Make rexplorer the default file manager); restore-explorer.ps1 goes back.
+# rexplorer --register, or the Settings button > Make rexplorer the default file manager); restore-explorer.ps1 goes back.
 # Runs as you, unelevated: rexplorer needs no administrator rights (everything is HKCU and %LOCALAPPDATA%), and an
 # elevated window would only run user-writable files with rights they should not have.
 # After an install it offers to import your current Windows Explorer settings (rexplorer --import-explorer, which
@@ -92,7 +92,7 @@ try {
     $master = Join-Path $PSScriptRoot 'master-install.ps1'
     Write-Host "`nrexplorer is installed in $dir as a normal program. Windows Explorer still opens folders."
     Write-Host '  Start it:        the Start menu shortcut "rexplorer", or run it from the folder above.'
-    Write-Host "  Make it default: powershell -ExecutionPolicy Bypass -File `"$master`"    (or `"$app`" --register, or More > Make rexplorer the default file manager)"
+    Write-Host "  Make it default: powershell -ExecutionPolicy Bypass -File `"$master`"    (or `"$app`" --register, or the Settings button > Make rexplorer the default file manager)"
     Write-Host "  Uninstall:       Settings > Apps, powershell -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Uninstall, or `"$app`" --uninstall"
     Write-Host "  Import later:    & `"$app`" --import-explorer [--overwrite]    (keeps a settings.ini.bak-<date> backup)"
   }

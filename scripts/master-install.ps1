@@ -3,7 +3,7 @@
 # start explorer.exe by name, and the desktop's context menu). Windows PowerShell 5.1, run as you, unelevated.
 # Before the take-over it saves every HKCU key it is about to change to a dated .reg file under
 # %LOCALAPPDATA%\rexplorer\backup and prints how to go back:
-#   - rexplorer --unregister, or More > Give folders back to Windows Explorer (rexplorer keeps working as a program);
+#   - rexplorer --unregister, or the Settings button > Give folders back to Windows Explorer (rexplorer keeps working as a program);
 #   - restore-explorer.ps1 (next to this script), which needs no working rexplorer.exe;
 #   - reg import <backup>.reg, which puts those keys back exactly as they were.
 # -Exe, -ImportExplorer, -NoImport, -CheckUpdates, -NoCheckUpdates, -Quiet, -InstallDir, -RegBase, -ProgramsDir and
@@ -89,7 +89,7 @@ try {
   if ($WhatIfPreference) { exit 0 }
   Write-Host "`nrexplorer is installed in $InstallDir and is now the default file manager (folders, drives, Win+E)."
   Write-Host 'To go back to Windows Explorer:'
-  Write-Host "  - in rexplorer: More > Give folders back to Windows Explorer, or `"$app`" --unregister"
+  Write-Host "  - in rexplorer: the Settings button > Give folders back to Windows Explorer, or `"$app`" --unregister"
   Write-Host "  - if rexplorer will not start: powershell -ExecutionPolicy Bypass -File `"$restore`""
   Write-Host "  - or put the saved keys back: reg import `"$backup`""
   Write-Host '  Then sign out and back in, so the running Explorer shell drops the old setting.'

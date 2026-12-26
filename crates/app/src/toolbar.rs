@@ -490,6 +490,22 @@ unsafe fn command(hwnd: HWND, cmd: u16) {
     }
 }
 
+/// Puts the keyboard on the button that sends `cmd` and presses it, as its shortcut does.
+pub fn press(hwnd: HWND, cmd: u16) {
+    unsafe {
+        let _ = SetFocus(Some(hwnd));
+        if let Some(s) = state(hwnd)
+            && let Some(i) = s.buttons.iter().position(|b| b.cmd == cmd && b.is_item() && b.enabled)
+            && s.focus != i
+        {
+            s.focus = i;
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            access::event(EVENT_OBJECT_FOCUS, hwnd, Some(item_of(&s.buttons, i)));
+        }
+        by_key(|| command(hwnd, cmd));
+    }
+}
+
 /// Screen rectangle of the button that sends `cmd` (to anchor a popup menu under it).
 pub fn button_rect(hwnd: HWND, cmd: u16) -> Option<RECT> {
     unsafe {

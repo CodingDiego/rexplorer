@@ -81,7 +81,8 @@ Every thread the program starts (production code; test threads are left out):
 | Packaged menu lookup | `packaged.rs:172` | none | Warms the packaged context-menu registrations once |
 | Packaged menu handlers | `packaged.rs:313` | MTA, `packaged.rs:314` | Asks each packaged handler for its menu items; answers return over a channel |
 | Hang watchdog | `watchdog.rs:104` (`watchdog::spawn`, called from `main.rs:542`) | none | Posts `WM_HEARTBEAT` to the window every second and logs a hang to `rexplorer.log` when the UI thread stops answering; ends when the window is gone |
-| Update check | `main.rs:577` (`check_updates`) | none | Only with `check_updates=true`; background priority; queues the version in `UPDATE_FOUND` and posts `WM_UPDATE_FOUND` when a newer release exists |
+| Update check | `updates.rs` (`daily`, `check`) | none | The daily one only with `check_updates=true` and only posts when a newer release exists; "Check for updates..." posts every answer. The daily one runs at background priority. The answer goes in `updates::ANSWER` with `WM_UPDATE_FOUND` |
+| Update now | `updates.rs` (`begin`) | none | After the Yes of its question: downloads, verifies and installs the release, then queues the result in `updates::DONE` and posts `WM_UPDATE_DONE` |
 | Mouse and keyboard hook | `desktop.rs:157` (`hook_thread`, `desktop.rs:168`) | none | `--desktop` mode only; low-level hooks with their own message loop |
 | Jump list | `main.rs:597` (`refresh_jump_list`) | STA, `main.rs:599` | Rewrites the taskbar jump list after a navigation, one at a time |
 | Crash test | `main.rs:415` | none | Only when `REXPLORER_CRASH_AFTER_MS` is set |
@@ -225,10 +226,11 @@ Custom messages are `WM_APP + n`. The main window's:
 | `WM_SIDEBAR_ROWS` | `WM_APP+8` (`panes.rs:23`) | Sidebar worker | `Box<SidebarRows>` in `panes::SIDEBAR_ROWS` |
 | `WM_QUICK_ACCESS_DONE` | `WM_APP+9` (`panes.rs:26`) | Quick access worker | `wParam` is success; no payload |
 | `WM_ICONS_EXPORTED` | `WM_APP+10` (`views.rs:20`) | Icon export worker | none |
-| `WM_UPDATE_FOUND` | `WM_APP+11` (`main.rs:81`) | Update check worker | `String`, the newer version, in `UPDATE_FOUND` |
+| `WM_UPDATE_FOUND` | `WM_APP+11` (`updates.rs`) | Update check worker | `Answer` (what GitHub said, what this copy can do about it, whether you asked) in `updates::ANSWER` |
 | `WM_ARCHIVE_PASSWORD` | `WM_APP+12` (`source.rs:482`) | Archive job worker | `Box<(PathBuf, bool, ArchiveJob)>` in `source::ARCHIVE_PASSWORD`; the UI thread asks and runs the job again |
 | `WM_CRUMB_ITEMS` | `WM_APP+13` (`main.rs:84`) | Breadcrumb dropdown worker | `CrumbItems` in `ui::CRUMB_ITEMS` |
 | `WM_TAB_RETURN` | `WM_APP+14` (`nav.rs:1588`) | Tab hand-off worker | none; the places of refused tabs wait in a queue (`nav.rs` `take_returned`), and the UI thread drains it and reopens them |
+| `WM_UPDATE_DONE` | `WM_APP+20` (`updates.rs`) | Update now worker | `Result<(), Failure>` in `updates::DONE` |
 | `WM_REMOTE_COPY` | `WM_APP+23` (`panes.rs`) | FTP preview copy worker | `(String, u64, PathBuf, File)` in `panes::REMOTE_COPY`: the remote file, its listing, the local copy and the handle that keeps it; kept only while the preview still waits for it (`panes::on_remote_copy`) |
 | `WM_SYNC_DONE` | `WM_APP+24` (`dual.rs`) | Copy or move to the other pane, or a sync (job thread) | `Box<SyncDone>` (the undo entry and a report) in `dual::SYNC_DONE`; `WM_APP+24..27` are dual pane's |
 | `WM_COMPARE_DONE` | `WM_APP+25` (`compare_view.rs`) | The folder compare's worker | `Box<Done>` (the outcome, name maps and sync plans) in `compare_view::DONE` |
@@ -237,7 +239,8 @@ Custom messages are `WM_APP + n`. The main window's:
 | `WM_VERIFY` | `WM_APP+29` (`verify.rs`) | Verify copies worker | `verify::Report` in `verify::VERIFY` |
 | `WM_HEARTBEAT` | `WM_APP+31` (`watchdog.rs:18`) | Hang watchdog | none; the UI thread answers with `watchdog::beat` |
 | `WM_SFTP_COPIED` | `WM_APP+32` (`sftp_view.rs`) | SFTP Copy worker | `Vec<String>`, the fetched files, in `sftp_view::COPIED`; the window thread puts them on the clipboard |
-| `WM_SFTP_CHANGED` | `WM_APP+33` (`sftp_view.rs`) | SFTP upload, rename, delete or new folder worker, when done | `String`, the folder's address, in `sftp_view::CHANGED`; the tabs showing it are marked changed and `TIMER_CHANGE` reloads the one in each pane (`WM_APP+32..35` are SFTP's) |
+| `WM_SFTP_CHANGED` | `WM_APP+33` (`sftp_view.rs`) | SFTP upload, rename, delete or new folder worker, when done | `String`, the folder's address, in `sftp_view::CHANGED`; the tabs showing it are marked changed and `TIMER_CHANGE` reloads the one in each pane (`WM_APP+32` and `+33` are SFTP's) |
+| `WM_UPDATE_ACT` | `WM_APP+35` (`updates.rs`) | The Updates window's buttons | none; `wParam` is the `Act` |
 
 Others, owned by one control: `PV_READY` `WM_APP+0x51` and `PV_DIMS` `WM_APP+0x52` (preview pane, payloads in its
 `READY` and `DIMS` mailboxes, `preview_pane.rs:31-36`); `HM_ICON` `WM_APP+0x50` (Home control, payloads in `ICONS`,
@@ -304,7 +307,7 @@ accessibility server through `access.rs` (`WM_ACC_ITEMS`), and so does the sugge
 (`preview_pane.rs`), `RexPalette` (`palette.rs`, the command palette), `RexSuggest` (`suggest_list.rs`, the
 suggestions under the address bar and the search box: a popup that never takes the keyboard; `main.rs`'s message
 loop hands it the boxes' keys before the accelerators), `RexConnect` (`connect.rs`, the connect
-dialog), `RexRenameSeveral` (`rename_dialog.rs`, Rename several) and `RexOptList` inside `RexFolderOptions` (`folder_options.rs`). The file list is a system list-view
+dialog), `RexRenameSeveral` (`rename_dialog.rs`, Rename several), `RexUpdates` (`updates.rs`, the modeless Updates window; `main.rs`'s loop hands it its keys) and `RexOptList` inside `RexFolderOptions` (`folder_options.rs`). The file list is a system list-view
 (`ICC_LISTVIEW_CLASSES`, `main.rs:424`) that `list.rs` draws and subclasses. The main window's popup menus are Windows'
 own with rows drawn by `menu_draw.rs`, a whole popup at a time: one owner-drawn row takes the visual style off every
 row of its popup, so a popup with a row that holds a shell extension's own data stays as Windows draws it. Colors and metrics come from

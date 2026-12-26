@@ -803,10 +803,10 @@ mod tests {
         let known: &[(&str, &str, usize)] = &[
             ("app/src/address_run.rs", "shell_open(", 1),  // what the user typed, by classify's rules; one caller
             ("app/src/instance.rs", "ShellExecute", 2),    // the terminal by its full path; a file extracted from an archive
-            ("app/src/main.rs", "ShellExecute", 1),        // the fixed release page
             ("app/src/main.rs", "open_in_explorer(", 2),   // the tab shown (Ctrl+Shift+E); --recover after ShellFolder::parse
             ("app/src/main.rs", "run_explorer(", 1),       // --recover with no place: Explorer's own start
             ("app/src/source.rs", "open_in_explorer(", 1), // a loaded place the embedded view could not show
+            ("app/src/updates.rs", "ShellExecute", 1),     // the fixed release page
             ("core/src/browser.rs", "BrowseToIDList(", 1), // a loaded place (Source::Browser)
             ("core/src/fallback.rs", "ShellExecute", 2),   // open_in_explorer and shell_open themselves
             ("core/src/fallback.rs", "run_explorer(", 1),  // an `/idlist` command line, rebuilt by cli::forward_of
