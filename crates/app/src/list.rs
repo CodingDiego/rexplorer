@@ -2847,13 +2847,19 @@ unsafe fn semibold(font: HFONT) -> HFONT {
     made
 }
 
+/// Whether a hit test found an item, not the empty space the control reports with an item's index all the same.
+fn on_item(ht: &LVHITTESTINFO) -> bool {
+    ht.flags.0 & windows::Win32::UI::Controls::LVHT_NOWHERE.0 == 0
+}
+
 /// WM_MOUSEMOVE over `list`: the item under the pointer shows it. The control paints a highlight of its own over the item
 /// it tracks, whatever its custom draw says of CDIS_HOT, so it is told not to track (LVN_HOTTRACK) and this does. Not
 /// when a single click opens items: the control's underline, hand and click are for the item it tracks.
 unsafe fn hover_at(app: *mut App, list: HWND, pt: POINT) {
     let mut ht = LVHITTESTINFO { pt, ..Default::default() };
     let i = SendMessageW(list, LVM_HITTEST, None, Some(LPARAM(&mut ht as *mut _ as isize))).0;
-    let item = usize::try_from(i).ok().filter(|_| !(*app).profile.single_click && !(*app).inactive);
+    // Not LVHT_NOWHERE: with a tip up, the control still names the tip's row for a point in the empty space below the rows.
+    let item = usize::try_from(i).ok().filter(|_| on_item(&ht) && !(*app).profile.single_click && !(*app).inactive);
     if item.is_some() {
         let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: list, dwHoverTime: 0 };
         let _ = TrackMouseEvent(&mut tme);
@@ -2956,7 +2962,7 @@ pub(crate) unsafe extern "system" fn subclass(hwnd: HWND, msg: u32, wparam: WPAR
     if msg == WM_MBUTTONUP {
         let mut ht = LVHITTESTINFO { pt: POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 }, ..Default::default() };
         let i = SendMessageW(hwnd, LVM_HITTEST, None, Some(LPARAM(&mut ht as *mut _ as isize))).0;
-        if i >= 0 {
+        if i >= 0 && on_item(&ht) {
             open_in_background(data as *mut App, i as usize);
         }
         return LRESULT(0);
@@ -3073,7 +3079,7 @@ pub(crate) unsafe extern "system" fn subclass(hwnd: HWND, msg: u32, wparam: WPAR
     let clicked = if msg == WM_LBUTTONDOWN { SendMessageW(hwnd, LVM_HITTEST, None, Some(LPARAM(&mut ht as *mut _ as isize))).0 } else { -1 };
     let r = DefSubclassProc(hwnd, msg, wparam, lparam);
     // A click is content with an item cut a little: its ring would stay cut.
-    if clicked >= 0 && (*app).views.view.has_captions() {
+    if clicked >= 0 && on_item(&ht) && (*app).views.view.has_captions() {
         SendMessageW(hwnd, LVM_ENSUREVISIBLE, Some(WPARAM(clicked as usize)), Some(LPARAM(0)));
     }
     if msg == WM_SIZE && views::tile_follows_width(app) {
