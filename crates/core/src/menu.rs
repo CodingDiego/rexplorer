@@ -3,6 +3,7 @@ use std::path::Path;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::DeleteObject;
 use windows::Win32::System::Com::{IDataObject, IPersist};
+use windows::Win32::System::SystemServices::{SFGAO_FILESYSTEM, SFGAO_FOLDER, SFGAO_STREAM};
 use windows::Win32::UI::Shell::{
     CMF_CANRENAME, CMF_DEFAULTONLY, CMF_EXPLORE, CMF_EXTENDEDVERBS, CMF_NORMAL,
     CMF_OPTIMIZEFORINVOKE,
@@ -29,6 +30,8 @@ const PACKAGED_FIRST: u32 = 0x7000;
 /// The "Compress to" submenu's subcommands take ids from here (at most `COMPRESS_MAX`), above the packaged commands'.
 const COMPRESS_FIRST: u32 = 0x7F00;
 const COMPRESS_MAX: usize = 16;
+/// Our "Send via Bluetooth", right above the "Compress to" subcommands' ids.
+const BLUETOOTH_ID: u32 = COMPRESS_FIRST + COMPRESS_MAX as u32;
 /// The caller's own entries (`show_in`) take ids from here, above the shell's range.
 pub const OWN_FIRST: u32 = 0x8000;
 
@@ -47,6 +50,9 @@ pub enum Picked {
     SentToZip,
     /// Share, not run (the shell's own verb fails from a desktop app): the view opens the share sheet for these files.
     Share(Vec<String>),
+    /// "Send via Bluetooth", our entry in every menu over files: the view sends these, the whole selection (one may be
+    /// gone by now).
+    Bluetooth(Vec<String>),
     Cancelled,
     /// One of the caller's own entries of a `show_in` menu: its id minus `OWN_FIRST`.
     Own(usize),
@@ -171,6 +177,7 @@ impl ContextMenu {
             let (selection, cmds) = self.add_packaged(menu, at);
             self.drop_repeated(menu, at);
             let compress = self.add_compress(menu, at);
+            self.add_bluetooth(menu, at);
             Ok(Prepared { selection, cmds, compress })
         }
     }
@@ -185,6 +192,10 @@ impl ContextMenu {
             let picked = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NOANIMATION).0 | rtl, x, y, hwnd, None).0 as u32;
             if picked >= OWN_FIRST {
                 return Ok(Picked::Own((picked - OWN_FIRST) as usize));
+            }
+            if picked == BLUETOOTH_ID {
+                let Built::Items(items) = &self.built else { return Ok(Picked::Cancelled) };
+                return Ok(Picked::Bluetooth(items.iter().map(|i| i.parsing_name()).collect()));
             }
             if (COMPRESS_FIRST..OWN_FIRST).contains(&picked) {
                 packaged::compress_invoke_on(compress, &self.item_array()?, (picked - COMPRESS_FIRST) as usize)?;
@@ -368,11 +379,7 @@ impl ContextMenu {
             .collect();
         let mut cmds = packaged::query(&packaged::to_query(regs, &verbs), &selection.0, &selection.1);
         cmds.truncate((COMPRESS_FIRST - PACKAGED_FIRST) as usize);
-        let is_sep = |i: u32| {
-            let mut mii = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_FTYPE, ..Default::default() };
-            unsafe { GetMenuItemInfoW(menu, i, true, &mut mii) }.is_ok() && mii.fType.0 & MFT_SEPARATOR.0 != 0
-        };
-        let mut pos = (at..count).find(|&i| is_sep(i)).map_or(count, |i| i + 1);
+        let mut pos = after_first_separator(menu, at);
         for (n, c) in cmds.iter().enumerate() {
             let text = HSTRING::from(c.title.as_str());
             let mii = MENUITEMINFOW {
@@ -419,12 +426,7 @@ impl ContextMenu {
             let t = HSTRING::from(text.as_str());
             let _ = unsafe { InsertMenuW(sub, n as u32, MF_BYPOSITION | MF_STRING, (COMPRESS_FIRST as usize) + n, PCWSTR(t.as_ptr())) };
         }
-        let count = unsafe { GetMenuItemCount(Some(menu)) }.max(0) as u32;
-        let is_sep = |i: u32| {
-            let mut mii = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_FTYPE, ..Default::default() };
-            unsafe { GetMenuItemInfoW(menu, i, true, &mut mii) }.is_ok() && mii.fType.0 & MFT_SEPARATOR.0 != 0
-        };
-        let pos = (at..count).find(|&i| is_sep(i)).map_or(count, |i| i + 1);
+        let pos = after_first_separator(menu, at);
         let t = HSTRING::from(title.as_str());
         // The popup now belongs to `menu`, which destroys it with itself.
         if unsafe { InsertMenuW(menu, pos, MF_BYPOSITION | MF_STRING | MF_POPUP, sub.0 as usize, PCWSTR(t.as_ptr())) }.is_err() {
@@ -432,6 +434,28 @@ impl ContextMenu {
             return Vec::new();
         }
         paths
+    }
+
+    /// Inserts "Send via Bluetooth" after the shell's Share (where the packaged commands go when it has none) when only
+    /// files are selected. Told by the shell's attributes: this runs as a menu opens, and reads no disk.
+    unsafe fn add_bluetooth(&self, menu: HMENU, at: u32) {
+        let Built::Items(items) = &self.built else { return };
+        // A .zip is a folder with a stream; an item inside one, or of a device, is no file system item.
+        let file = |i: &ShellItem| {
+            let a = i.attributes(SFGAO_FILESYSTEM.0 | SFGAO_FOLDER.0 | SFGAO_STREAM.0);
+            a & SFGAO_FILESYSTEM.0 != 0 && (a & SFGAO_FOLDER.0 == 0 || a & SFGAO_STREAM.0 != 0) && !item_in_recycle_bin(i, &i.parsing_name())
+        };
+        if items.is_empty() || !items.iter().all(file) {
+            return;
+        }
+        let count = unsafe { GetMenuItemCount(Some(menu)) }.max(0) as u32;
+        let share = (at..count).find(|&i| {
+            let id = unsafe { GetMenuItemID(menu, i as i32) };
+            (ID_FIRST..=ID_LAST).contains(&id) && self.verb_of(id - ID_FIRST).eq_ignore_ascii_case("Windows.ModernShare")
+        });
+        let pos = share.map_or_else(|| after_first_separator(menu, at), |i| i + 1);
+        let t = HSTRING::from(crate::i18n::tr("menu.list.bluetooth"));
+        let _ = unsafe { InsertMenuW(menu, pos, MF_BYPOSITION | MF_STRING, BLUETOOTH_ID as usize, PCWSTR(t.as_ptr())) };
     }
 
     /// The selected items as a shell item array, from the PIDLs the menu holds: parsing 1,000 paths again takes 2 s.
@@ -628,6 +652,16 @@ pub fn in_recycle_bin(path: &str) -> bool {
     path.split(['\\', '/']).any(|dir| dir.eq_ignore_ascii_case("$Recycle.Bin"))
 }
 
+/// The position after `menu`'s first separator at or past `at`, else its end.
+fn after_first_separator(menu: HMENU, at: u32) -> u32 {
+    let count = unsafe { GetMenuItemCount(Some(menu)) }.max(0) as u32;
+    let is_sep = |i: &u32| {
+        let mut mii = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_FTYPE, ..Default::default() };
+        unsafe { GetMenuItemInfoW(menu, *i, true, &mut mii) }.is_ok() && mii.fType.0 & MFT_SEPARATOR.0 != 0
+    };
+    (at..count).find(is_sep).map_or(count, |i| i + 1)
+}
+
 /// The Recycle Bin folder's class (CLSID_RecycleBin).
 const RECYCLE_BIN: windows::core::GUID = windows::core::GUID::from_u128(0x645FF040_5081_101B_9F08_00AA002F954E);
 
@@ -686,6 +720,36 @@ mod tests {
         let pidl = unsafe { Pidl::from_raw(windows::Win32::UI::Shell::SHGetKnownFolderIDList(&windows::Win32::UI::Shell::FOLDERID_RecycleBinFolder, 0, None).unwrap()) };
         let bin = ShellFolder::from_pidl(&pidl).unwrap();
         assert_eq!(unsafe { bin.folder.cast::<IPersist>().unwrap().GetClassID().unwrap() }, RECYCLE_BIN);
+    }
+
+    #[test]
+    fn bluetooth_is_offered_for_files_only() {
+        let _l = crate::com::SHELL_UI.lock();
+        let _c = ComInit::sta();
+        let dir = std::env::temp_dir().join(format!("rexplorer-menu-bluetooth-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        std::fs::create_dir_all(dir.join("$Recycle.Bin")).unwrap();
+        for n in ["a.txt", "b.zip", "$Recycle.Bin/c.txt"] {
+            std::fs::write(dir.join(n), "x").unwrap();
+        }
+        let offered = |at: &std::path::Path, names: &[&str]| {
+            let (f, items) = list(&at.to_string_lossy()).unwrap();
+            let some: Vec<&ShellItem> = items.iter().filter(|i| names.contains(&i.file_name().as_str())).collect();
+            assert_eq!(some.len(), names.len());
+            let m = ContextMenu::for_items(&f, &some, HWND::default()).unwrap();
+            unsafe { m.add_bluetooth(m.hmenu, 0) };
+            unsafe { GetMenuItemID(m.hmenu, 0) == BLUETOOTH_ID }
+        };
+        // A .zip is a folder to the shell, and a file here.
+        assert!(offered(&dir, &["a.txt"]));
+        assert!(offered(&dir, &["a.txt", "b.zip"]));
+        assert!(!offered(&dir, &["folder"]));
+        assert!(!offered(&dir, &["a.txt", "folder"]));
+        assert!(!offered(&dir.join("$Recycle.Bin"), &["c.txt"]));
+        let background = ContextMenu::for_background(&ShellFolder::parse(dir.to_str().unwrap()).unwrap(), HWND::default()).unwrap();
+        unsafe { background.add_bluetooth(background.hmenu, 0) };
+        assert_eq!(unsafe { GetMenuItemCount(Some(background.hmenu)) }, 0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -4,6 +4,7 @@
 pub mod access;
 pub mod archive;
 pub mod attest;
+pub mod bluetooth;
 pub mod browser;
 pub mod cli;
 pub mod com;
@@ -30,6 +31,7 @@ pub mod item;
 pub mod jumplist;
 pub mod menu;
 pub mod notify;
+pub mod obex;
 pub mod packaged;
 pub mod preview;
 pub mod process_ref;

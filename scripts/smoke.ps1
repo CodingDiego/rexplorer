@@ -3849,6 +3849,71 @@ Run-Check 'menu-share' {
   } finally { Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
+Run-Check 'send-via-bluetooth' {
+  # The entry is in a file's menu, right after the shell's Share where there is one, and in neither a folder's nor the
+  # background's. It opens the picker (without a radio: the message with the link to Settings), which Escape closes,
+  # and so does Enter: Cancel is the default, or Enter twice on the entry would send to the first device. Enter is pressed
+  # only once Cancel is seen to have the focus. With one of two files gone, a message says so and there is no picker. No link is ever clicked, so nothing is connected or sent. Only counts are printed: the names are the user's devices.
+  $dir = Join-Path $env:TEMP "rexplorer-smoke-bluetooth-$PID"
+  New-Item -ItemType Directory -Path (Join-Path $dir 'subfolder') -Force | Out-Null
+  foreach ($n in 'afile.txt', 'bfile.txt') { Set-Content -Path (Join-Path $dir $n) -Value 'x' }
+  try {
+    if (-not (Launch-Fresh $dir)) { return @('FAIL', 'no main window within 5 s') }
+    $list = Get-List $script:main
+    if (-not (Wait-Until { (Get-Count $script:main) -eq 3 } 4000)) { return @('FAIL', "count=$(Get-Count $script:main)") }
+    $names = Get-RowNames $list
+    $folder = [Array]::IndexOf($names, 'subfolder'); if ($folder -lt 0) { return @('FAIL', 'no row for the folder') }
+    $open = { param($rows)
+      [W]::SetItemState($list, -1, 0, 3); foreach ($row in $rows) { if ($row -ge 0) { [W]::SetItemState($list, $row, 3, 3) } }
+      $null = [W]::PostMessage($list, 0x7B, [IntPtr]0, [IntPtr](-1))
+      if ((Wait-Menu 8000) -eq [IntPtr]::Zero) { return , @() }
+      , @([W]::MenuEntries($script:menu) | ForEach-Object { $_ -replace '^\*', '' })
+    }
+    $entry = 'Send via Bluetooth'
+    foreach ($row in $folder, -1) {
+      $e = & $open $row
+      if (-not $e.Count) { return @('FAIL', "no context menu on row $row") }
+      Close-Menu
+      if ($e -contains $entry) { return @('FAIL', "the entry is in the menu of row $row (a folder, or -1 the background)") }
+    }
+    $e = & $open ([Array]::IndexOf($names, 'afile.txt'))
+    $at = [Array]::IndexOf($e, $entry); $share = [Array]::IndexOf($e, 'Share'); if ($share -lt 0) { $share = [Array]::IndexOf($e, 'Compartir') }
+    if ($at -lt 0 -or ($share -ge 0 -and $at -ne $share + 1)) { Close-Menu; return @('FAIL', "entry at $at, Share at $share of $($e.Count) in the file's menu") }
+    $box = { [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32770') }
+    $pick = { (Menu-Pick $entry) -and (Wait-Until { $script:dlg = & $box; $script:dlg -ne [IntPtr]::Zero } 15000) }
+    if (-not (& $pick)) { Close-Menu; return @('FAIL', 'the entry opened no picker within 15 s') }
+    $free = [W]::IsWindowEnabled($script:main)
+    # The links and Cancel: each a real button with a name, so the keyboard and a screen reader reach it.
+    $script:buttons = @(); $script:nameless = 0
+    $null = [W]::EnumChildWindows($script:dlg, { param($h, $l)
+      $c = New-Object Text.StringBuilder 64; $null = [W]::GetClassName($h, $c, 64)
+      if ($c.ToString() -eq 'Button' -and [W]::IsWindowVisible($h)) { $script:buttons += $h; if ([W]::GetWindowTextLength($h) -eq 0) { $script:nameless++ } }
+      $true }, [IntPtr]::Zero)
+    if ($script:buttons.Count -lt 2) { return @('FAIL', "the picker has $($script:buttons.Count) buttons") }
+    $null = [W]::PostMessage($script:buttons[0], 0x100, [IntPtr]0x1B, [IntPtr]::Zero)
+    $closed = Wait-Until { (& $box) -eq [IntPtr]::Zero } 5000
+    # Nothing follows: neither a progress window (after a second) nor a message.
+    Start-Sleep -Milliseconds 1500
+    $quiet = (& $box) -eq [IntPtr]::Zero -and -not $script:cur.HasExited
+    $null = & $open ([Array]::IndexOf($names, 'afile.txt'))
+    if (-not (& $pick)) { Close-Menu; return @('FAIL', 'the entry opened no second picker within 15 s') }
+    $cancel = Wait-Until { $script:focus = [SuggestAcc]::Focus($script:dlg); $script:focus -ne [IntPtr]::Zero -and [SuggestAcc]::Text($script:focus) -in 'Cancel', 'Cancelar' } 3000
+    if (-not $cancel) { return @('FAIL', "Cancel does not have the picker's focus (something has it=$($script:focus -ne [IntPtr]::Zero)); Enter not pressed") }
+    $null = [W]::PostMessage($script:focus, 0x100, [IntPtr]0x0D, [IntPtr]::Zero)
+    $entered = Wait-Until { (& $box) -eq [IntPtr]::Zero } 5000
+    Start-Sleep -Milliseconds 1500
+    $quiet = $quiet -and (& $box) -eq [IntPtr]::Zero -and -not $script:cur.HasExited
+    $null = & $open @([Array]::IndexOf($names, 'afile.txt'), [Array]::IndexOf($names, 'bfile.txt'))
+    Remove-Item (Join-Path $dir 'bfile.txt')
+    if (-not (& $pick)) { Close-Menu; return @('FAIL', 'no message within 15 s with one of two files gone') }
+    $gone = (Box-Text $script:dlg) -match 'bfile\.txt could not be read' -and (Box-Text $script:dlg) -match '0 of 2 files were sent'
+    $null = [W]::PostMessage($script:dlg, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
+    $quiet = $quiet -and (Wait-Until { (& $box) -eq [IntPtr]::Zero } 5000)
+    $d = "entry $at after Share $share of $($e.Count) entries, in no folder's or background's menu; picker: $($script:buttons.Count) buttons, $($script:nameless) without a name, main window usable=$free, closed by Escape=$closed, by Enter=$entered, nothing after either=$quiet; one of two files gone is told, no picker=$gone"
+    if ($free -and $script:nameless -eq 0 -and $closed -and $entered -and $quiet -and $gone) { @('PASS', $d) } else { @('FAIL', $d) }
+  } finally { Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
 # Picks `entry` in whichever submenu of the open menu `root` lists it; false, with the menu closed, when none does.
 function SubMenu-Pick($root, $entry) {
   $e = @([W]::MenuEntries($root) | ForEach-Object { $_ -replace '^\*', '' })

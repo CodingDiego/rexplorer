@@ -1252,6 +1252,9 @@ unsafe fn track_menu_with(app: *mut App, menu: ContextMenu, own: &[Entry], defau
     if let Ok(Picked::Share(paths)) = &picked {
         commands::share_files(hwnd, paths.clone());
     }
+    if let Ok(Picked::Bluetooth(paths)) = &picked {
+        crate::bluetooth::send_files(paths.clone());
+    }
     picked
 }
 

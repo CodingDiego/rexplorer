@@ -75,6 +75,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "obex_reply"
+path = "fuzz_targets/obex_reply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "sftp_reply"
 path = "fuzz_targets/sftp_reply.rs"
 test = false

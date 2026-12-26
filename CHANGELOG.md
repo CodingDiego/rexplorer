@@ -6,6 +6,9 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 
 ## Unreleased
 
+- Send via Bluetooth in a file's right-click menu, on the desktop too, sends the selected files straight to a paired
+  phone or computer: pick the device, accept on it, and a window shows the progress with a Cancel button. Not yet
+  tried with a real device: only the menu entry, the device list and the protocol against a test receiver were run.
 - Delete no longer takes the window over: its confirmation and progress are windows of their own, as in Explorer, so
   you can go on using, minimize or restore rexplorer while files are deleted or the question waits. The same goes for
   Shift+Delete, Home, Disk usage and the desktop's icons.
@@ -46,7 +49,8 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
   `--register`, `--unregister`, `--import-explorer` and the setup window now run without those rights, for the
   account signed in to Windows, and still return their exit code; where they cannot, they change nothing and exit
   with 1. A PC with User Account Control off installs as before, and SECURITY.md lists what this does not cover. A
-  window kept elevated opens the release page in a browser with the desktop's rights.
+  window kept elevated opens the release page in a browser with the desktop's rights. Not yet run from an
+  administrator's terminal: the hand-over itself is covered by unit tests only.
 - A settings, theme or session save no longer gets lost when another program (a scanner, a backup, a script) has the
   file open at that moment: the save is tried again for a tenth of a second. A session save that still fails is
   written to `rexplorer.log`.
