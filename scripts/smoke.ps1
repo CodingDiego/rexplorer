@@ -1514,8 +1514,19 @@ function Close-ShareSheet($before, $what) {
   $null = Wait-Until { $f = [W]::GetForegroundWindow(); if ($f -ne $script:main -and -not $before.ContainsKey([int64]$f) -and -not [W]::Cloaked($f)) { $script:sheet = $f }; $script:sheet -ne [IntPtr]::Zero } 4000
   $sheet = $script:sheet
   if ($sheet -eq [IntPtr]::Zero) {
-    if ($before.ContainsKey([int64][W]::GetForegroundWindow())) { return @('SKIP', 'focus moved to another window during the check') }
-    return @('FAIL', "$what`: no new window came to the foreground within 4 s")
+    # What is in front instead, and which copies of the app run (one left over by an earlier check takes the focus and
+    # writes the same scratch profile): the line has to say why nothing opened.
+    $f = [W]::GetForegroundWindow()
+    $c = New-Object System.Text.StringBuilder 128; $null = [W]::GetClassName($f, $c, 128)
+    [uint32]$fp = 0; $null = [W]::GetWindowThreadProcessId($f, [ref]$fp)
+    $ours = @(Get-CimInstance Win32_Process -Filter "Name='rexplorer.exe'" -ErrorAction SilentlyContinue | ForEach-Object { "$($_.ProcessId) $($_.CommandLine)" }) -join ' | '
+    $log = Join-Path $script:fake 'rexplorer\rexplorer.log'
+    $tail = if (Test-Path -LiteralPath $log) { (Get-Content -LiteralPath $log -Tail 4) -join ' / ' } else { 'none' }
+    $front = "in front: class $c of $((Get-Process -Id $fp -ErrorAction SilentlyContinue).ProcessName) $fp (the app is $($script:cur.Id)); running: $ours; log: $tail"
+    # The app's own window still in front: the command opened nothing.
+    if ($f -eq $script:main) { return @('FAIL', "$what`: no new window came to the foreground within 4 s; $front") }
+    if ($before.ContainsKey([int64]$f)) { return @('SKIP', "focus moved to another window during the check; $front") }
+    return @('FAIL', "$what`: no new window came to the foreground within 4 s; $front")
   }
   $cls = New-Object System.Text.StringBuilder 128; $null = [W]::GetClassName($sheet, $cls, 128)
   [uint32]$spid = 0; $null = [W]::GetWindowThreadProcessId($sheet, [ref]$spid)
