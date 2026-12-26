@@ -951,8 +951,9 @@ Run-Check 'gallery-without-index' {
     if ($i -lt 0) { return @('FAIL', 'no Gallery row in the sidebar') }
     $null = Click-Row $sb $i
     $name = $gallery.Self.Name
-    # Landed, and nothing left to come: an expected 0 must not pass on a list that has not filled yet.
-    $done = Wait-Until { (Get-Title $script:main) -eq "$name - rexplorer" -and (Get-Status) -match '^\d' -and (Get-Status) -notmatch 'search' } 30000
+    # Landed, and nothing left to come: an expected 0 must not pass on a list that has not filled yet. The count is
+    # waited for too: while the place still loads, the title is already its name over the rows of the folder before.
+    $done = Wait-Until { (Get-Title $script:main) -eq "$name - rexplorer" -and (Get-Status) -match '^\d' -and (Get-Status) -notmatch 'search' -and (Get-Count $script:main) -eq $want } 30000
     $c = Get-Count $script:main
     $d = "index running=$on, the shell lists $shell, picture files in the library $pictures; the app landed=$done and lists $c (want $want); the walk without the index was exercised=$($walked -and $pictures -gt 0)"
     if ($done -and $c -eq $want) { @('PASS', $d) } else { @('FAIL', $d) }
