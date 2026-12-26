@@ -10,6 +10,11 @@ repository = "https://github.com/CodingDiego/rexplorer"
 # cargo-fuzz builds with --cfg fuzzing: the fuzz/ targets reach the parsers' checks through it.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
+[features]
+# `update::install_release_unproven`, for crates/app's test that installs a local build. Never on in a shipped build:
+# only crates/app's dev-dependencies name it.
+test-seams = []
+
 [dependencies]
 # RAR has no shell namespace handler; this bundles libunrar 7.21 beta 1 (past CVE-2025-6218 and CVE-2025-8088) and builds it with cc.
 # Built from vendor/unrar-ng through the workspace's [patch.crates-io]: 0.7.7 with one out-of-bounds read fixed.
@@ -18,6 +23,7 @@ unrar-ng = "0.7.7"
 regex-lite = "0.1.9"
 windows-core = { workspace = true }
 windows = { workspace = true, features = [
+    "Data_Json",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Gdi",

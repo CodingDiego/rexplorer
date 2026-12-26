@@ -780,7 +780,8 @@ fn check_updates(hwnd: HWND) {
     let hwnd = hwnd.0 as isize;
     std::thread::spawn(move || {
         ui::background_priority();
-        if let Some(v) = rexplorer_core::update::check(&settings::dir(), env!("CARGO_PKG_VERSION")) {
+        // Both callers have the setting on (the start, and Folder options when it is turned on).
+        if let Some(v) = rexplorer_core::update::auto_check(true, &settings::dir(), env!("CARGO_PKG_VERSION"), rexplorer_core::update::fetch_latest) {
             let installed = rexplorer_core::install::runs_installed(&rexplorer_core::install::default_dir());
             let _ = UPDATE_FOUND.post(hwnd, WM_UPDATE_FOUND, (v, installed));
         }
@@ -1152,8 +1153,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         open_release_page(hwnd);
                         Notice::Page
                     }
+                    // Installed another way meanwhile: as `update_now` says before it asks.
+                    Err(Failure::NotNewer) => Notice::Installed,
                     Err(Failure::Download) => Notice::Failed("status.update.fail_download"),
-                    Err(Failure::Verify) => Notice::Failed("status.update.fail_verify"),
+                    Err(Failure::Verify | Failure::Provenance(_)) => Notice::Failed("status.update.fail_verify"),
                     Err(Failure::Install) => Notice::Failed("status.update.fail_install"),
                 });
                 ui::update_status(app);

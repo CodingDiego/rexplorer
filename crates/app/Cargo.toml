@@ -40,3 +40,8 @@ windows = { workspace = true, features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+# tests/update_now.rs installs this build, which no release workflow built: the feature gives it the one function
+# that leaves the provenance check to the caller. Dev-only, so no `cargo build` of the exe has it (resolver 2).
+rexplorer-core = { path = "../core", features = ["test-seams"] }

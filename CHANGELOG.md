@@ -25,6 +25,17 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 - Menus and submenus no longer flicker, or flash light in the dark theme, for a moment as they open.
 - A file's right-click menu starts with Open and its group, as in Explorer; Copy SHA-256 and Tags and note come right
   after.
+- Update now installs a release only when it can also prove where the exe was built: releases now carry
+  `rexplorer-<version>.sigstore.json`, the build's Sigstore attestation, and the app checks with it that this
+  repository's release workflow built exactly the downloaded exe at that version's tag. A release without it, or
+  one that does not verify, installs nothing; the SHA-256 list alone no longer does. Replaced release files and an
+  older release offered as a newer one are refused. SECURITY.md says what it proves and what it does not.
+- Update now never installs a version that is not newer than both the running and the installed copy, and the
+  downloaded installer checks that again itself. Its downloads follow one redirect, to GitHub's own hosts only.
+- `rexplorer.exe` loads Windows' DLLs from System32 only: a DLL planted next to a downloaded setup exe is not loaded.
+- An install or update that is interrupted no longer leaves the install folder without `rexplorer.exe`, and two
+  installs started at once wait for each other.
+- A release is published only from a tag on `master`, and only after the app's own verifier has accepted its exes.
 
 ## 1.4.1 - 2026-12-22
 
