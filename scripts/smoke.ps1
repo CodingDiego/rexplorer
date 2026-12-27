@@ -936,7 +936,8 @@ Run-Check 'gallery-without-index' {
   # Gallery with the Windows Search service off lists the pictures of the Pictures library (the shell's own listing is
   # empty then); with the service running it lists what the shell lists. Counts only: the files are the user's.
   $id = '::{E88865EA-0E1C-4E20-9AA6-EDCD0212C87C}'
-  $gallery = (New-Object -ComObject Shell.Application).NameSpace("shell:$id")
+  # A shell without the place answers with nothing or throws "Element not found" (Windows Server 2022).
+  $gallery = try { (New-Object -ComObject Shell.Application).NameSpace("shell:$id") } catch { $null }
   # Not a SKIP, which the release run counts as a failure: there is no Gallery to list (Windows 10, some servers).
   if (-not $gallery) { return @('PASS', 'this Windows has no Gallery, so neither has the sidebar') }
   $svc = Get-Service WSearch -ErrorAction SilentlyContinue  # reads its state, starts nothing
