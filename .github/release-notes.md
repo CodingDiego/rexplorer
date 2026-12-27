@@ -1,4 +1,4 @@
-rexplorer 1.4.1 follows 1.3.0 in the 1.x line (1.4.0 was tagged but never published). It adds a setup window, dual pane with compare and sync, SFTP, tags, Rename several, Find duplicates, Disk usage and a new look, and fixes menus that opened blank white. It replaces Windows Explorer's folder windows; the desktop, the taskbar and Start stay Explorer's. The changes are listed in full in `CHANGELOG.md` under 1.4.1.
+rexplorer 1.5.0 follows 1.4.1 in the 1.x line. It adds a Settings button with update checks on demand, updates that install only a release proven to come from this repository's release workflow, Send via Bluetooth, a redesigned selection and menus, and a Gallery that works without Windows Search, and it fixes Share in the right-click menu. It replaces Windows Explorer's folder windows; the desktop, the taskbar and Start stay Explorer's. The changes are listed in full in `CHANGELOG.md` under 1.5.0.
 
 **If an earlier version did not start, use this one.** Every release up to 1.2.1 needed the Visual C++ Redistributable.
 Without it Windows showed "MSVCP140.dll was not found" and rexplorer never opened. The runtime is now inside the exe,
@@ -13,7 +13,7 @@ in the rename box sends the window Back, and Enter then renames whatever item si
 folder now shown. This is fixed since 1.0.0-rc.1: typing no longer navigates, and a rename always applies to the
 item it was opened on (22 of 22 live renames after the fix).
 
-**The easy way.** Download `rexplorer-setup-1.4.1-x64.exe` (`-arm64` for ARM PCs), double-click it, check the options you
+**The easy way.** Download `rexplorer-setup-1.5.0-x64.exe` (`-arm64` for ARM PCs), double-click it, check the options you
 want and choose Install. To open folders with rexplorer, check "Make rexplorer the default file manager". The file is
 not signed, so Windows SmartScreen may warn first.
 
@@ -23,8 +23,9 @@ the zips. The arm64 build is cross-compiled. Before it publishes, the release jo
 Server 2025 and Windows Server 2022 (x64; 2022 has the Windows 10 generation of the shell) and on Windows 11 on arm64
 hardware; on 2022 and arm64 it runs the hosted subset, without the checks that need real input or a known machine.
 `SHA256SUMS.txt` lists the zips, the exes inside them with their folder (`rexplorer-<version>-x64/rexplorer.exe`) and
-the bare exes and setup files, which are the same bytes; check a download with `Get-FileHash` against it. The published files also carry a build provenance
-attestation. None is code-signed.
+the bare exes and setup files, which are the same bytes; check a download with `Get-FileHash` against it.
+`rexplorer-<version>.sigstore.json` is new: the build's Sigstore attestation, which Update now checks from this
+version on (Security, below). None of the files is code-signed.
 
 **Install.** `rexplorer.exe --install` installs the program for your user (Explorer still opens folders),
 `--register` makes it the default file manager, `--unregister` gives folders back, `--uninstall` removes it and asks
@@ -38,8 +39,41 @@ first. The zip's `install.ps1`, `master-install.ps1` and `restore-explorer.ps1` 
 - From 1.2.0 on, the notice in the installed copy can install a newer release itself (Update now, below). That works
   only toward a release that also publishes the bare exe, which 1.2.0 was the first to do, so 1.2.1 is the first
   release that 1.2.0's Update now can install.
+- The Update now of 1.2.0 to 1.4.1 reads this release as it read the earlier ones: its files and
+  `SHA256SUMS.txt` have the same form. From 1.5.0 on, Update now also needs the release's attestation.
 
-**New since 1.3.0.**
+**New since 1.4.1.**
+- A Settings button (the gear at the right end of the top bar, Alt+S) holds what is about rexplorer itself: updates,
+  Folder options, the settings folder, Make rexplorer the default file manager, Install or Uninstall, and About.
+  These moved there from More.
+- Check for updates... in that menu asks GitHub when you choose it and says what it answered; a newer version can be
+  installed from the same window. The daily check stays off until you turn it on, and rexplorer makes no update
+  request otherwise.
+- Update now installs only a release it can prove was built by this repository's release workflow at that version's
+  tag (Security, below). When it fails, a window says why.
+- Send via Bluetooth in a file's right-click menu, on the desktop too: pick a paired phone or computer, accept on
+  it, and a window shows the progress with a Cancel button. Not yet tried with a real device (Known gaps).
+- With the Windows Search service off, Gallery lists the pictures of your Pictures library, newest first. It was
+  empty.
+- Selected files, folders and tabs are one clean shape in every view, the sidebar, Home and the bars, with a single
+  ring where the keyboard is. Menus show the current entry filled and give rows more room.
+- A file's right-click menu starts with Open and its group, as in Explorer.
+
+**Fixes since 1.4.1.**
+- Share in a file's right-click menu, on the desktop too, opens the Windows share sheet. It did nothing before.
+- Delete no longer takes the window over: its confirmation and progress are windows of their own, as in Explorer.
+- Menus and submenus no longer flicker, or flash light in the dark theme, as they open.
+- A command a program adds to the right-click menu in both the old and the Windows 11 way is listed once.
+- Pressing Back or Forward and letting go away from the button no longer navigates.
+- In the icon views a long name's second line is no longer cut at the bottom of the window.
+- `--install`, `--uninstall`, `--register`, `--unregister`, `--import-explorer` and the setup window, started from
+  an administrator's terminal, run without those rights for the account signed in to Windows; where they cannot,
+  they change nothing and exit with 1. Not yet run from an administrator's terminal (Known gaps).
+- A settings, theme or session save is tried again when another program holds the file for a moment.
+- An install or update that is interrupted no longer leaves the install folder without `rexplorer.exe`.
+- `rexplorer.exe` loads Windows' DLLs from System32 only: a DLL planted next to a downloaded setup exe is not loaded.
+
+**New in 1.4.1, since 1.3.0.**
 - A setup window (the setup file, or `rexplorer --setup`): check boxes for making rexplorer the default file manager,
   copying Windows Explorer's settings, looking for new versions and opening rexplorer at the end.
 - Dual pane (F9): two lists side by side, copy and move between them, Compare folders (Shift+F9) and Sync (Ctrl+F9).
@@ -49,7 +83,7 @@ first. The zip's `install.ps1`, `master-install.ps1` and `restore-explorer.ps1` 
 - A new look measured from the text, visible keyboard focus everywhere, an All tabs button, rexplorer's own
   suggestion lists, and a new icon.
 
-**Fixes since 1.3.0.**
+**Fixes in 1.4.1.**
 - Menus and submenus no longer open blank white until the pointer passes over them. Windows sometimes left a menu
   unpainted after its fade-in; seen on Windows build 26300.
 - The desktop's right-click menu opens in 15 to 33 ms, measured on one PC, instead of about 180 ms, and no longer takes
@@ -108,16 +142,26 @@ first. The zip's `install.ps1`, `master-install.ps1` and `restore-explorer.ps1` 
   echoing typed letters after an arrow key; after switching to Home the first arrow key moves.
 - The command palette names Quick access on Windows Server 2022 (it showed a raw shell path).
 
-**Security.** Update now (since 1.2.0) is the one place where rexplorer downloads and runs a program. It does so only after your click
-and a Yes, only in the installed copy and never in a window running as administrator. The exe must be listed once in
-the release's own `SHA256SUMS.txt` with a matching SHA-256 and be an exe for this PC; it runs from a new folder inside
-your per-user install folder, not from a shared temp folder. The files are not code-signed and the app does not check
-the build provenance attestation, so the checksum catches a damaged download, not a bad release: whoever can publish a
-release of the repository can publish what Update now installs. `SECURITY.md` and the README's "Update check" say
-exactly what is requested and how.
+**Security.** Update now is the one place where rexplorer downloads and runs a program. It does so only after your click
+and a Yes, only in the installed copy and never in a window running as administrator, and only for a version newer
+than both the running and the installed copy. From 1.5.0 on the exe must pass two checks. It is listed once in the
+release's `SHA256SUMS.txt` with a matching SHA-256 and is an exe for this PC. And the release's
+`rexplorer-<version>.sigstore.json` proves that this repository's release workflow built exactly those bytes at the
+tag of that version, and that the signature is in Sigstore's public log. There is no override: a release without the
+bundle, or with one that does not verify, installs nothing. Replaced release files and an older release offered as a
+newer one are refused. It does not prove who pushed the tag: whoever can push a `v*` tag to the repository can publish
+a release that Update now installs. The files are not code-signed, and releases 1.2.0 to 1.4.1 check the SHA-256 list
+only. `SECURITY.md` and the README's "Update check" say exactly what is requested and how.
 
-**Known gaps.** The full checklist is `docs/EXPLORER-PARITY.md`: 177 behaviours, 158 proven on the exe (WORKS) and 3
-more on a scratch install base, 6 built but not proven (UNVERIFIED), 10 PARTIAL.
+**Known gaps.** The full checklist is `docs/EXPLORER-PARITY.md`: 178 behaviours, 158 proven on the exe (WORKS) and 3
+more on a scratch install base, 6 built but not proven (UNVERIFIED), 11 PARTIAL.
+- Send via Bluetooth was never tried with a real device: the menu entry, the device list and the protocol against
+  a test receiver were run, the radio path was not. A file of 4 GiB or more is refused, and iPhones do not accept
+  files this way.
+- Install commands started from an administrator's terminal: the hand-over to the signed-in account is covered by
+  unit tests only and was never run from an elevated prompt. `SECURITY.md` lists the cases it does not cover.
+- Gallery without Windows Search is ordered by date modified, not by the date a photo was taken, leaves videos
+  out and shows new pictures on F5. It was not tried on a PC where the search index runs, where nothing changes.
 - Ctrl+Z after a cancelled folder copy leaves the partial folder (undo never deletes what it cannot prove it made).
 - Undo does not restore a file overwritten by Replace, does not undo a merged folder, and gives no undo for New,
   rename or shortcuts on a share that reports no file ids.
@@ -133,13 +177,14 @@ more on a scratch install base, 6 built but not proven (UNVERIFIED), 10 PARTIAL.
   up every icon in one go: about 1 s at its start and 0.2 s after each change for the 36 items of the one desktop
   measured. Run as
   administrator and Empty Recycle Bin were never invoked in testing.
-- Update now was tested end to end without the network, never against a real release; 1.2.1 is the first release
-  it can install.
+- Update now was tested end to end without the network, never against a real release. The release job checks this
+  release's files with the app's own verifier before it publishes; no installed copy has yet updated itself
+  through the new check.
 - Still not fully proven from 1.1.0: the reopen after a restart for an update was not run through a real update;
   Continue in the "You don't currently have permission" question and a share's sign-in box need a person; Restore all
   items was not run on a real Recycle Bin; the sidebar's touch panning was not run on a touch screen.
-- The setup window was not tried with a screen reader, nor with "Run as administrator" under another account. More >
-  Install rexplorer still shows the older question instead of it.
+- The setup window was not tried with a screen reader, nor with "Run as administrator" under another account. Install
+  rexplorer in the Settings menu still shows the older question instead of it.
 - The desktop's menu is built ahead, so an entry of a program installed since shows from the second right-click on.
 - Display scale and Text size: 200 % and 250 %, drags between monitors of different scales and Text size 225 %
   applied by Windows' Settings were shown on hosted runners with a virtual 4K display (#121), not seen by a person
@@ -170,3 +215,4 @@ if you are comfortable sharing them (`SECURITY.md` says what they contain). Repo
 **Roadmap.** `VERSION-1-X.md` lists what the 1.x line still needs; each item has an issue (#71).
 
 The binary is built by GitHub Actions from the tagged commit, twice, and the job fails if the two builds differ.
+A release is published only from a tag on `master`, after the app's own verifier has accepted its exes.
