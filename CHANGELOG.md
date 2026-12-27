@@ -6,7 +6,7 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 
 ## Unreleased
 
-## 1.5.0 - 2026-12-26
+## 1.5.0 - 2026-12-27
 
 Changes since 1.4.1.
 
