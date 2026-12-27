@@ -729,6 +729,10 @@ The whole project was reviewed on 2026-10-10 and every finding was fixed. These 
   needed the Visual C++ runtime, which their clean machine does not have ("MSVCP140.dll was not found"). 1.3.0 holds
   the runtime in the exe (#140), and the pull request moves to it once it is published. SmartScreen did not stop the
   exe on that x64 machine.
+  *Status 2026-12-27:* Microsoft's validation of 1.3.0 passed on 2026-12-22, and the pull request waited for a
+  moderator. It now carries 1.5.0 (`manifests/c/CodingDiego/rexplorer/1.5.0/`, the release's zips and their SHA-256,
+  `winget validate` passes), so Microsoft's validation runs again. Left: that validation, a moderator's approval,
+  and the checks after the merge.
 - [ ] **[blocker] Upgrade path.** ([#64](https://github.com/CodingDiego/rexplorer/issues/64)) *Done when:* installing a new version over a running one is tested: the old copy is
   moved aside, the next launch runs the new one, settings carry over, and nothing is left elevated.
   *Status 2026-11-10:* `install.rs:630` installs, updates over a mapped exe and uninstalls under a scratch base
