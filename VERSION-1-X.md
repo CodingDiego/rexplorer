@@ -1,6 +1,6 @@
 # rexplorer 1.x: requirements for a stable release
 
-rexplorer's newest release is 1.5.0 (2026-12-27). 1.0.0 (2026-11-14) was the first stable release of the 1.x line;
+rexplorer's newest release is 1.6.0 (2026-12-28). 1.0.0 (2026-11-14) was the first stable release of the 1.x line;
 the owner cut it with blockers of this file still open: the table below names them, the release notes list each as
 a known gap, and they stay open for the 1.x line. It is fast, and in daily use as the default file manager, but
 tested on one Windows 11 machine.
@@ -733,6 +733,9 @@ The whole project was reviewed on 2026-10-10 and every finding was fixed. These 
   moderator. It now carries 1.5.0 (`manifests/c/CodingDiego/rexplorer/1.5.0/`, the release's zips and their SHA-256,
   `winget validate` passes), so Microsoft's validation runs again. Left: that validation, a moderator's approval,
   and the checks after the merge.
+  *Status 2026-12-28:* Microsoft's validation of 1.5.0 passed on 2026-12-27. The pull request stays on 1.5.0, because
+  a new version would start the validation over. Left: a moderator's approval, the checks after the merge, then the
+  newest release.
 - [ ] **[blocker] Upgrade path.** ([#64](https://github.com/CodingDiego/rexplorer/issues/64)) *Done when:* installing a new version over a running one is tested: the old copy is
   moved aside, the next launch runs the new one, settings carry over, and nothing is left elevated.
   *Status 2026-11-10:* `install.rs:630` installs, updates over a mapped exe and uninstalls under a scratch base

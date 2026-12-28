@@ -13,7 +13,7 @@ in the rename box sends the window Back, and Enter then renames whatever item si
 folder now shown. This is fixed since 1.0.0-rc.1: typing no longer navigates, and a rename always applies to the
 item it was opened on (22 of 22 live renames after the fix).
 
-**The easy way.** Download `rexplorer-setup-1.5.0-x64.exe` (`-arm64` for ARM PCs), double-click it, check the options you
+**The easy way.** Download `rexplorer-setup-1.6.0-x64.exe` (`-arm64` for ARM PCs), double-click it, check the options you
 want and choose Install. To open folders with rexplorer, check "Make rexplorer the default file manager". The file is
 not signed, so Windows SmartScreen may warn first.
 
@@ -24,8 +24,8 @@ Server 2025 and Windows Server 2022 (x64; 2022 has the Windows 10 generation of 
 hardware; on 2022 and arm64 it runs the hosted subset, without the checks that need real input or a known machine.
 `SHA256SUMS.txt` lists the zips, the exes inside them with their folder (`rexplorer-<version>-x64/rexplorer.exe`) and
 the bare exes and setup files, which are the same bytes; check a download with `Get-FileHash` against it.
-`rexplorer-<version>.sigstore.json` is new: the build's Sigstore attestation, which Update now checks from this
-version on (Security, below). None of the files is code-signed.
+`rexplorer-<version>.sigstore.json` is the build's Sigstore attestation, which Update now checks from 1.5.0 on
+(Security, below). None of the files is code-signed.
 
 **Install.** `rexplorer.exe --install` installs the program for your user (Explorer still opens folders),
 `--register` makes it the default file manager, `--unregister` gives folders back, `--uninstall` removes it and asks
@@ -40,9 +40,25 @@ first. The zip's `install.ps1`, `master-install.ps1` and `restore-explorer.ps1` 
   only toward a release that also publishes the bare exe, which 1.2.0 was the first to do, so 1.2.1 is the first
   release that 1.2.0's Update now can install.
 - The Update now of 1.2.0 to 1.4.1 reads this release as it read the earlier ones: its files and
-  `SHA256SUMS.txt` have the same form. From 1.5.0 on, Update now also needs the release's attestation.
+  `SHA256SUMS.txt` have the same form. From 1.5.0 on, Update now also needs the release's attestation; this is the
+  first release that 1.5.0's Update now can install.
 
-**New since 1.4.1.**
+**New since 1.5.0.**
+- The details pane (Alt+Shift+P) edits what a file keeps about itself: title, subject, tags, authors, comments and
+  rating. Click a value, or press Enter or F2 on it; Enter writes it into the file, Esc leaves the file as it was.
+- Screen readers and other assistive tools can act on the tabs, sidebar, address bar, Home, toolbars, status bar and
+  command palette directly, through UI Automation: select a tab, open a place, open a button's menu.
+- Opening a drive locked by BitLocker brings up Windows' unlock prompt, and the status bar says the drive is locked.
+  It showed an empty folder before, while Explorer opened error windows.
+
+**Fixes since 1.5.0.**
+- The desktop icons view (`--desktop-icons`): a file made just as it starts now shows, its icon list has a name for
+  screen readers, and Rename always opens the name for editing.
+- Making rexplorer the default no longer claims programs that start `explorer.exe` by name; that never worked, and
+  they still open Explorer. The key older versions wrote is removed when folders are given back.
+- The column headings in Rename several and Sync folders are readable in the dark theme.
+
+**New in 1.5.0, since 1.4.1.**
 - A Settings button (the gear at the right end of the top bar, Alt+S) holds what is about rexplorer itself: updates,
   Folder options, the settings folder, Make rexplorer the default file manager, Install or Uninstall, and About.
   These moved there from More.
@@ -59,7 +75,7 @@ first. The zip's `install.ps1`, `master-install.ps1` and `restore-explorer.ps1` 
   ring where the keyboard is. Menus show the current entry filled and give rows more room.
 - A file's right-click menu starts with Open and its group, as in Explorer.
 
-**Fixes since 1.4.1.**
+**Fixes in 1.5.0.**
 - Share in a file's right-click menu, on the desktop too, opens the Windows share sheet. It did nothing before.
 - Delete no longer takes the window over: its confirmation and progress are windows of their own, as in Explorer.
 - Menus and submenus no longer flicker, or flash light in the dark theme, as they open.
@@ -153,8 +169,14 @@ newer one are refused. It does not prove who pushed the tag: whoever can push a 
 a release that Update now installs. The files are not code-signed, and releases 1.2.0 to 1.4.1 check the SHA-256 list
 only. `SECURITY.md` and the README's "Update check" say exactly what is requested and how.
 
-**Known gaps.** The full checklist is `docs/EXPLORER-PARITY.md`: 178 behaviours, 158 proven on the exe (WORKS) and 3
-more on a scratch install base, 6 built but not proven (UNVERIFIED), 11 PARTIAL.
+**Known gaps.** The full checklist is `docs/EXPLORER-PARITY.md`: 179 behaviours, 159 proven on the exe (WORKS) and 3
+more on a scratch install base, 5 built but not proven (UNVERIFIED), 12 PARTIAL.
+- Editing properties was proven on .jpg files only. Office and audio files, the right-to-left layout and a real screen
+  reader were not tried, and Windows' own .mp3 handler dropped an edit of Comments without an error on a small test
+  file. Dates, folders, several selected files, network drives and files only in the cloud stay read-only.
+- A drive locked by BitLocker was tried on hosted runners with a fixed drive: the prompt came up, and the drive
+  listed once unlocked. Going to the drive again while its prompt is open leaves that tab saying "locked" after the
+  unlock, until F5. BitLocker To Go was not tried.
 - Send via Bluetooth was never tried with a real device: the menu entry, the device list and the protocol against
   a test receiver were run, the radio path was not. A file of 4 GiB or more is refused, and iPhones do not accept
   files this way.
@@ -168,18 +190,19 @@ more on a scratch install base, 6 built but not proven (UNVERIFIED), 11 PARTIAL.
 - A drag out to another program once went undelivered (1 of 4 tries), and a torn-out Home tab once landed in the
   other rexplorer window instead of a new one (1 of 2); neither was reproduced. A drag that does nothing leaves a
   line in `rexplorer.log`.
-- With rexplorer as the file manager, Win+E through the desktop helper was proven on a test profile, not yet on a
-  registered install.
+- With rexplorer as the file manager, folders and Win+E were proven on a hosted Windows Server 2025 and folders on
+  Windows 11 on arm64; on Windows 11 build 26300, Win+E was proven on a test profile only, not on a registered install.
 - Delete on Home, now that it can hide a row, was not run on a local file nor on a mix of cloud and local files.
 - `ftp://` is for browsing: copying to or from an FTP folder in rexplorer's window was not proven.
-- The desktop icons view (`--desktop-icons`, opt-in) shows the desktop and follows it; of its menu only Send to >
-  Compressed (zipped) folder was run, on a hosted runner, and its rename, delete and drops were never run. It looks
-  up every icon in one go: about 1 s at its start and 0.2 s after each change for the 36 items of the one desktop
-  measured. Run as
-  administrator and Empty Recycle Bin were never invoked in testing.
+- The desktop icons view (`--desktop-icons`, opt-in): rename, delete, undo, its menu and kept icon places were run by
+  window messages on a test folder. A drag with a real mouse, drops from other programs, paste, most of its menu's
+  commands, a second monitor, and delete and rename on the real desktop were not. New > Folder in its menu does not open
+  the new name for editing. It looks up every icon in one go: about 1 s at its start and 0.2 s after each change for
+  the 36 items of the one desktop measured.
+- Run as administrator and Empty Recycle Bin were never invoked in testing.
 - Update now was tested end to end without the network, never against a real release. The release job checks this
   release's files with the app's own verifier before it publishes; no installed copy has yet updated itself
-  through the new check.
+  through the attestation check.
 - Still not fully proven from 1.1.0: the reopen after a restart for an update was not run through a real update;
   Continue in the "You don't currently have permission" question and a share's sign-in box need a person; Restore all
   items was not run on a real Recycle Bin; the sidebar's touch panning was not run on a touch screen.
@@ -191,18 +214,18 @@ more on a scratch install base, 6 built but not proven (UNVERIFIED), 11 PARTIAL.
   on a physical display. At Text size 225 % the wider sidebar takes width from the list, and the arrow of the "Open
   rexplorer to" box in Folder options stays small. Fixed or user-set widths do not grow with the text.
 - Screen readers: NVDA was heard only through its speech log on a hosted runner; nobody has listened, and Narrator
-  was never run. In that log the first row of the file list is queued twice, 5 ms apart, each time the focus enters
-  the list. The preview pane's caption is not spoken on its own: selecting a file reads the same name, type and size
-  in the list. A screen reader that does not
-  bring its own IAccessible2 support into rexplorer's process gets no position from it.
+  was never run. NVDA now reads rexplorer's own controls through UI Automation, so some wording changed: the command
+  bar's menu buttons read "button, collapsed" where they read "menu button, collapsed, submenu", and address crumbs add
+  "collapsed". The suggestion list and Disk usage still answer the older interface only. The preview pane's caption is
+  not spoken on its own: selecting a file reads the same name, type and size in the list.
 - Arabic: no person who reads Arabic has checked it; its layout was seen only on screenshots from a hosted runner.
 - Not yet tried by a person: Windows 10 (22H2 was never run; Windows Server 2022 stands in for it, #114), OneDrive
-  placeholders, an MTP phone, a BitLocker-locked drive, removable media, `\\wsl$` and a Samba share (#117).
+  placeholders, an MTP phone, removable media and a Samba share (#117).
   Install, register and uninstall on a clean machine ran on hosted VMs only. An upgrade was run over a real
   1.0.0-rc.2 install, not from one published release to the next and not while rexplorer was the default file
   manager. ARM64 hardware ran only the smoke test's hosted checks, on a GitHub runner.
 - The exe is not code-signed, so SmartScreen may warn (#59). The winget package is submitted and not published
-  (#63): Microsoft's validation of 1.3.0 passed on 2026-12-22 and it waits for a moderator.
+  (#63): Microsoft's validation of 1.5.0 passed on 2026-12-27 and it waits for a moderator.
   On a hosted runner SmartScreen also stopped a `winget install` of the unsigned exe with "Windows protected your
   PC", and an unattended install waits for that answer.
 
