@@ -26,7 +26,7 @@ param([string]$InstallDir, [string]$RegBase, [string]$ProgramsDir, [string]$Star
 $ErrorActionPreference = 'Stop'
 $script:Cmdlet = $PSCmdlet
 
-# The keys rexplorer can write, relative to HKCU\<RegBase>. Keep in step with known_keys() in install.rs (the test
+# The keys rexplorer writes, or once wrote (App Paths, up to 1.5.0), relative to HKCU\<RegBase>. Keep in step with known_keys() in install.rs (the test
 # install::tests::restore_script_knows_every_key checks that every one of them is here).
 $KnownKeys = @(
   'Classes\Folder\shell\open\command',
@@ -227,7 +227,7 @@ try {
       } elseif ($script:Cmdlet.ShouldProcess('explorer.exe', 'Restart the Windows shell')) {
         Get-Process -Name explorer -ErrorAction SilentlyContinue | Stop-Process -Force
         Start-Sleep -Seconds 3
-        # By full path: a bare name goes through App Paths (which may still name rexplorer) and the PATH.
+        # By full path: a bare name is looked up in the current folder first.
         if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue)) { Start-Process (Join-Path $env:WINDIR 'explorer.exe') }
         Say 'explorer.exe restarted.'
       }

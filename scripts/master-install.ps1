@@ -1,6 +1,6 @@
 # Master installer: installs rexplorer (install.ps1, the standalone install) and then makes it the default file manager
-# in place of Windows Explorer (rexplorer --register: folders, drives, Win+E, the taskbar's File Explorer, programs that
-# start explorer.exe by name, and the desktop's context menu). Windows PowerShell 5.1, run as you, unelevated.
+# in place of Windows Explorer (rexplorer --register: folders, drives, Win+E, the taskbar's File Explorer
+# and the desktop's context menu). Windows PowerShell 5.1, run as you, unelevated.
 # Before the take-over it saves every HKCU key it is about to change to a dated .reg file under
 # %LOCALAPPDATA%\rexplorer\backup and prints how to go back:
 #   - rexplorer --unregister, or the Settings button > Give folders back to Windows Explorer (rexplorer keeps working as a program);
@@ -16,14 +16,14 @@ param([string]$Exe, [string]$InstallDir, [string]$RegBase, [string]$ProgramsDir,
 $ErrorActionPreference = 'Stop'
 
 # The keys `rexplorer --register` writes, relative to HKCU\<RegBase>: the take-over half of $KnownKeys in
-# restore-explorer.ps1 (known_keys() in crates/core/src/install.rs, without the Apps and Features entry).
+# restore-explorer.ps1 (known_keys() in crates/core/src/install.rs, without the Apps and Features entry and the
+# App Paths key of versions up to 1.5.0).
 $TakeoverKeys = @(
   'Classes\Folder\shell\open\command',
   'Classes\Directory\shell\open\command',
   'Classes\Drive\shell\open\command',
   'Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\open\command',
-  'Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command',
-  'Microsoft\Windows\CurrentVersion\App Paths\explorer.exe'
+  'Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command'
 )
 
 $code = 0

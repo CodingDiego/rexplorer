@@ -1,7 +1,7 @@
 //! Command-line parsing for the app, and the payload sent to an already running instance
 //! (WM_COPYDATA). Pure Rust, no shell or Win32 calls (it only asks the filesystem whether a path is a file).
 //!
-//! Once it is the default file manager (`--register`), rexplorer is launched as `explorer.exe` too, so it takes Explorer's arguments: `/select,<path>`
+//! It takes `explorer.exe`'s arguments, for callers that put rexplorer in its place: `/select,<path>`
 //! (or `/select,` then the path), `/e,<path>`, `/root,<path>`, `/n`, `/separate` (switches may be chained with
 //! commas), a file path (its folder opens with it selected), and paths with a trailing backslash or with the
 //! trailing quote some callers leave (`"C:\"` arrives as `C:"`). A link of `LINKS` such as `ms-settings:` or
@@ -97,7 +97,7 @@ fn explorer_switches(a: &str, it: &mut impl Iterator<Item = String>, out: &mut A
 }
 
 /// The link schemes whose own program may open them: typed in the address box (app address_run.rs) and, as
-/// `explorer.exe` may stand for rexplorer, on the command line. Every other scheme is refused (`folder::is_place_name`).
+/// rexplorer may stand in for `explorer.exe`, on the command line. Every other scheme is refused (`folder::is_place_name`).
 pub const LINKS: [&str; 4] = ["http", "https", "mailto", "ms-settings"];
 
 /// A link the command line may open by itself: one of `LINKS` judged as the address box does (something after the

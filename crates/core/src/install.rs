@@ -8,10 +8,12 @@
 //! Explorer still opens folders.
 //!
 //! `take_over` (`--register`) is the separate step that makes rexplorer the file manager: register.rs's Folder,
-//! Directory, Drive and File Explorer CLSID verbs, `App Paths\explorer.exe` (ShellExecute callers of `explorer.exe`
-//! by bare name; CreateProcess callers still get Explorer) and a Startup shortcut to `rexplorer --desktop` (the
-//! desktop's context menu). It records them in `<dir>\takeover.txt`; `give_back` (`--unregister`) reverts them, and
-//! `uninstall` always gives back first. Shortcuts go to the real Start menu and Startup folders, or under a test base
+//! Directory, Drive and File Explorer CLSID verbs, and a Startup shortcut to `rexplorer --desktop` (the desktop's
+//! context menu). Programs that start `explorer.exe` itself still get Explorer, however they name it. It records the
+//! changes in `<dir>\takeover.txt`; `give_back` (`--unregister`) reverts them, and `uninstall` always gives back first.
+//! Up to 1.5.0 it also wrote `App Paths\explorer.exe`, which redirected nothing (hosted probe on two Windows
+//! versions, 2026-12-28; Microsoft lists the Windows directory before App Paths among the places ShellExecute looks
+//! in). It is not written any more, only cleaned up. Shortcuts go to the real Start menu and Startup folders, or under a test base
 //! to the folders `REXPLORER_PROGRAMS_DIR` and `REXPLORER_STARTUP_DIR` name (none without both).
 //!
 //! Both journal each change before making it (a value's prior data of any type, the keys and folders they create, a
@@ -31,7 +33,7 @@ use windows::core::{Error, HSTRING, Interface, PCWSTR, Result};
 use crate::com::{ComInit, take_cotaskmem_string};
 use crate::i18n::{tr, trf};
 use crate::register::{
-    self, delete_empty, delete_value, dword, is_foreign, key_exists, read_raw, remove_if_ours, set_raw, show_raw, sz,
+    self, delete_empty, delete_value, dword, key_exists, read_raw, remove_if_ours, set_raw, show_raw, sz,
 };
 
 /// The real registry base, relative to HKCU.
@@ -68,6 +70,7 @@ pub fn classes(reg_base: &str) -> String {
     format!(r"{reg_base}\Classes")
 }
 
+/// Written by versions up to 1.5.0; only removed now.
 fn app_paths(reg_base: &str) -> String {
     format!(r"{reg_base}\Microsoft\Windows\CurrentVersion\App Paths\explorer.exe")
 }
@@ -77,7 +80,7 @@ fn arp(reg_base: &str) -> String {
     format!(r"{reg_base}\Microsoft\Windows\CurrentVersion\Uninstall\rexplorer")
 }
 
-/// Every key rexplorer can write under `HKCU\<reg_base>`. scripts/restore-explorer.ps1 keeps the same list for a
+/// Every key rexplorer writes, or once wrote, under `HKCU\<reg_base>`. scripts/restore-explorer.ps1 keeps the same list for a
 /// lost journal; `restore_script_knows_every_key` ties the two.
 pub fn known_keys(reg_base: &str) -> Vec<String> {
     let mut v: Vec<String> = register::command_keys(&classes(reg_base)).into_iter().map(|(k, _)| k.to_string()).collect();
@@ -100,7 +103,7 @@ pub fn installed_version(reg_base: &str) -> Option<String> {
     register::read_sz(&HSTRING::from(arp(reg_base)), windows::core::w!("DisplayVersion"))
 }
 
-/// The exe `--register` points folders, App Paths and the Startup shortcut at: the copy installed in `dir`, never
+/// The exe `--register` points folders and the Startup shortcut at: the copy installed in `dir`, never
 /// the exe it runs from (run from a folder other accounts can write to, one of them could swap the exe that then
 /// runs as this user at every sign-in). Err, with the message to show, when `dir` holds no install.
 pub fn registered_exe(dir: &Path) -> Result<PathBuf> {
@@ -129,17 +132,14 @@ pub fn plan(dir: &Path, reg_base: &str) -> String {
 /// What `take_over` changes, for its confirmation dialog.
 pub fn takeover_plan(reg_base: &str, exe: &Path) -> String {
     let c = classes(reg_base);
-    let ex = "explorer.exe";
     let mut s = format!(
         "{}\n\
          HKCU\\{c}\\{{Folder, Directory, Drive}}\\shell\\open\\command\n\
          HKCU\\{c}\\CLSID\\{}\\shell\\{{open, opennewwindow}}\\command\n\
-         = \"{}\"\n\n{}\nHKCU\\{}\n",
+         = \"{}\"\n",
         tr("inst.plan.open"),
         register::EXPLORER_CLSID,
-        exe.display(),
-        trf("inst.plan.app_paths", &[("explorer", &ex)]),
-        app_paths(reg_base)
+        exe.display()
     );
     if reg_base == REAL_REG_BASE {
         s.push_str(&format!("\n{}\n", tr("inst.plan.desktop")));
@@ -558,8 +558,8 @@ fn apply_program(dir: &Path, reg_base: &str, programs: Option<&Path>, journal: &
     Ok(summary.join("\n"))
 }
 
-/// Makes `exe` the file manager under `HKCU\<reg_base>` (folders, drives, File Explorer's verbs, App Paths, the
-/// desktop helper at sign-in), journaled in `<dir>\takeover.txt`. Refuses, changing nothing, when another program
+/// Makes `exe` the file manager under `HKCU\<reg_base>` (folders, drives, File Explorer's verbs, the desktop
+/// helper at sign-in), journaled in `<dir>\takeover.txt`. Refuses, changing nothing, when another program
 /// already overrides one of the entry points. On failure the `Failed` carries the rollback.
 pub fn take_over(dir: &Path, reg_base: &str, exe: &Path) -> std::result::Result<String, Failed> {
     let links = env_shortcut_dirs(reg_base).map_err(|error| Failed { error, rollback: Rollback(vec![]) })?;
@@ -576,13 +576,15 @@ fn apply_takeover(dir: &Path, reg_base: &str, exe: &Path, startup: Option<&Path>
     if let Some(k) = register::foreign_override(&classes) {
         return Err(fail(trf("inst.err.overrides", &[("key", &format!("HKCU\\{k}"))])));
     }
-    if is_foreign(&HSTRING::from(&ap)) {
-        return Err(fail(trf("inst.err.answers", &[("key", &format!("HKCU\\{ap}"))])));
-    }
     let commands: Vec<String> = register::command_keys(&classes).into_iter().map(|(k, _)| k.to_string()).collect();
     let mut rec = read_record(dir, TAKEOVER);
-    for leaf in commands.iter().chain(Some(&ap)) {
+    for leaf in &commands {
         record_missing_keys(&mut rec, leaf);
+    }
+    // An older version's, listed only in its own record or in none: this take-over's record has it too, so that
+    // giving back removes it.
+    if register::read_default(&HSTRING::from(&ap)).is_some_and(|v| register::is_ours(&v)) {
+        push(&mut rec, format!("value {ap}"));
     }
     let mut summary = vec![];
     let result = (|| -> Result<()> {
@@ -595,10 +597,6 @@ fn apply_takeover(dir: &Path, reg_base: &str, exe: &Path, startup: Option<&Path>
         }
         register::notify();
         summary.push(tr("inst.sum.open").to_string());
-        push(&mut rec, format!("value {ap}"));
-        journal.set(&ap, "", sz(&exe.display().to_string()))?;
-        journal.set(&ap, "Path", sz(&exe.parent().unwrap_or(dir).display().to_string()))?;
-        summary.push(trf("inst.sum.app_paths", &[("explorer", &"explorer.exe")]));
         if let Some(startup) = startup {
             let lnk = startup.join(DESKTOP_LNK);
             push(&mut rec, format!("file {}", lnk.display()));
@@ -705,7 +703,7 @@ pub fn give_back(dir: &Path, reg_base: &str) -> Result<String> {
 /// `give_back` with the (Programs, Startup) folders the shortcuts went to.
 fn give_back_in(dir: &Path, reg_base: &str, links: Option<&(PathBuf, PathBuf)>) -> Result<String> {
     let rec = read_record(dir, TAKEOVER);
-    let mut summary = vec![trf("inst.un.restored", &[("explorer", &"explorer.exe")])];
+    let mut summary = vec![tr("inst.un.restored").to_string()];
     if rec.is_empty() {
         register::unregister(&classes(reg_base))?;
         let ap = app_paths(reg_base);
@@ -1122,7 +1120,7 @@ mod tests {
         register::register(&classes(&s.base), Path::new(r"C:\elsewhere\rexplorer.exe")).unwrap();
         let before = s.registry();
         assert_eq!(before.len(), 10);
-        let failed = s.failing("Path", true);
+        let failed = s.failing(TAKEOVER, true);
         assert!(s.registry().iter().any(|v| v.contains(&s.dir.display().to_string())), "the take-over rewrote values");
         failed.rollback.run().unwrap();
         assert_eq!(s.registry(), before);
@@ -1141,14 +1139,15 @@ mod tests {
         }
         assert!(!plan(dir, r"Software\rexplorer-test").contains("Start menu"), "a test base leaves the Start menu alone");
         let tp = takeover_plan(REAL_REG_BASE, &dir.join(EXE));
-        for want in [r"HKCU\Software\Classes\{Folder, Directory, Drive}\shell\open\command", register::EXPLORER_CLSID, r"HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths\explorer.exe", r#""C:\x\app\rexplorer.exe""#, "rexplorer --unregister", r"scripts\restore-explorer.ps1", "desktop"] {
+        for want in [r"HKCU\Software\Classes\{Folder, Directory, Drive}\shell\open\command", register::EXPLORER_CLSID, r#""C:\x\app\rexplorer.exe""#, "rexplorer --unregister", r"scripts\restore-explorer.ps1", "desktop"] {
             assert!(tp.contains(want), "{want}\n{tp}");
         }
+        assert!(!tp.contains("App Paths"), "{tp}");
         let s = Scratch::new("summary");
         let sum = install(&s.dir, &s.base).unwrap();
         assert!(sum.starts_with("Copied to ") && sum.contains("Windows Explorer still opens folders"), "{sum}");
         let sum = take_over(&s.dir, &s.base, &s.exe()).unwrap();
-        assert!(sum.contains("Programs that start explorer.exe by name get rexplorer"), "{sum}");
+        assert!(sum.contains("Folders, drives and Win+E open rexplorer") && !sum.contains("explorer.exe"), "{sum}");
         let un = uninstall(&s.dir, &s.base).unwrap();
         assert!(un.contains("open Windows Explorer again") && un.contains("Removed "), "{un}");
         let err = uninstall(&s.dir, &s.base).unwrap_err().message();
@@ -1338,7 +1337,7 @@ mod tests {
         for (k, _) in register::command_keys(&classes(&s.base)) {
             assert!(read_default(&k).is_some_and(|v| v.contains(&exe)), "{k}");
         }
-        assert!(read_default(&HSTRING::from(app_paths(&s.base))).is_some());
+        assert!(!key_exists(&app_paths(&s.base)), "programs that start explorer.exe are not promised rexplorer");
         // A second take-over (after an update) keeps the record of what the first one created.
         take_over(&s.dir, &s.base, &s.exe()).unwrap();
         // Another program takes the Drive verb meanwhile: giving back leaves it.
@@ -1347,12 +1346,11 @@ mod tests {
         let g = give_back(&s.dir, &s.base).unwrap();
         assert!(g.contains("another program"), "{g}");
         assert_eq!(read_default(&drive).as_deref(), Some(r"C:\other.exe %1"));
-        assert!(!key_exists(&app_paths(&s.base)) && !key_exists(&format!(r"{}\CLSID", classes(&s.base))));
+        assert!(!key_exists(&format!(r"{}\CLSID", classes(&s.base))));
         assert!(s.exe().is_file() && key_exists(&arp(&s.base)) && !s.dir.join(TAKEOVER).exists(), "the program stays");
         // Refused while another program overrides a verb, changing nothing.
         let refused = take_over(&s.dir, &s.base, &s.exe()).unwrap_err();
         assert!(refused.rollback.is_empty() && refused.error.message().contains("Another program"), "{}", refused.error.message());
-        assert!(!key_exists(&app_paths(&s.base)));
         register::delete_value(&drive, PCWSTR::null()).unwrap();
         uninstall(&s.dir, &s.base).unwrap();
         assert!(!key_exists(&arp(&s.base)) && !s.dir.parent().unwrap().exists());
@@ -1386,6 +1384,41 @@ mod tests {
         assert!(!ours.exists(), "the install folder, empty, is removed");
         assert!(foreign.is_dir(), "a folder that is not ours stays, however the record names it");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Up to 1.5.0 the take-over wrote App Paths\explorer.exe. Its record, or a take-over by this version over it with
+    /// that record or without, still ends with the key gone; another program's stays.
+    #[test]
+    fn an_app_paths_key_of_an_older_version_is_given_back() {
+        for (tag, record, again) in [("ap-record", true, false), ("ap-again", true, true), ("ap-lost", false, true)] {
+            let s = Scratch::new(tag);
+            let ap = app_paths(&s.base);
+            let leaves: Vec<String> = register::command_keys(&classes(&s.base)).into_iter().map(|(k, _)| k.to_string()).chain(Some(ap.clone())).collect();
+            let mut rec = vec![format!("dir {}", s.dir.display())];
+            for leaf in &leaves {
+                record_missing_keys(&mut rec, leaf);
+            }
+            rec.extend(leaves.iter().map(|k| format!("value {k}")));
+            std::fs::create_dir_all(&s.dir).unwrap();
+            register::register(&classes(&s.base), &s.exe()).unwrap();
+            register::set_sz(&HSTRING::from(&ap), PCWSTR::null(), &s.exe().display().to_string()).unwrap();
+            register::set_sz(&HSTRING::from(&ap), w!("Path"), &s.dir.display().to_string()).unwrap();
+            if record {
+                std::fs::write(s.dir.join(TAKEOVER), rec.join("\n") + "\n").unwrap();
+            }
+            if again {
+                take_over(&s.dir, &s.base, &s.exe()).unwrap();
+            }
+            give_back(&s.dir, &s.base).unwrap();
+            assert_eq!(s.registry(), Vec::<String>::new(), "{tag}");
+            assert!(!key_exists(&ap), "{tag}");
+        }
+        let s = Scratch::new("ap-foreign");
+        let ap = HSTRING::from(app_paths(&s.base));
+        register::set_sz(&ap, PCWSTR::null(), r"C:\other.exe").unwrap();
+        take_over(&s.dir, &s.base, &s.exe()).unwrap();
+        give_back(&s.dir, &s.base).unwrap();
+        assert_eq!(read_default(&ap).as_deref(), Some(r"C:\other.exe"), "another program's is neither in the way nor touched");
     }
 
     #[test]

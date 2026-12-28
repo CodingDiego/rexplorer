@@ -342,13 +342,13 @@ rexplorer [options] [folder...]
 ```
 
 Folders may be paths, `shell:` names, `::{CLSID}` strings, UNC paths or .rar paths. Explorer's own arguments
-work too, since rexplorer made the default (`--register`) is started as `explorer.exe`: `/select,<path>` (also `/select,` followed by
+work too, for a program you point at rexplorer instead of `explorer.exe`: `/select,<path>` (also `/select,` followed by
 the path as the next argument), `/e,<path>`, `/root,<path>`, `/n`, `/separate`, chained with commas
 (`/n,/e,/select,C:\x`); a file path opens its folder with the file selected (.zip and .rar files open as folders); a
 trailing backslash, or the trailing quote some callers leave (`"C:\"` arrives as `C:"`), is dropped; an unknown `/`
 switch is skipped, as Explorer does. An `http:`, `https:`, `mailto:` or `ms-settings:` link or `shell:AppsFolder\<app>`
 that is the only argument is opened by itself, and an `/idlist,...` without a path goes to `C:\Windows\explorer.exe`
-(with CreateProcess, never through App Paths), rebuilt from its switches and handle; the process then exits. A link
+(with CreateProcess), rebuilt from its switches and handle; the process then exits. A link
 beside anything else, or any other `scheme:` text, is refused ("Cannot open"). A second launch hands its folders (and `--search`) to the running window and
 exits (36-78 ms measured from process creation to the new tab's title); a second launch without folders (Win+E once
 it is the default) opens a tab at the profile's start place. One instance runs per settings folder, so a launch with
@@ -357,8 +357,7 @@ Explorer does (view and panes still come from the session); a launch with folder
 the process relaunches itself with `--recover`; each `--recover` start
 counts itself in `%APPDATA%\rexplorer\crash-count.txt`, and the second within 60 s opens the folder in Windows
 Explorer instead of running (so a crash loop stops at Explorer). A start without `--recover` resets the count.
-Ctrl+Shift+E and the fallbacks start `%SystemRoot%\explorer.exe` by full path, so they reach Explorer even when
-rexplorer answers for `explorer.exe`.
+Ctrl+Shift+E and the fallbacks start `%SystemRoot%\explorer.exe` by full path, so they always reach Explorer.
 
 From 1.0 these options keep their meaning until 2.0: `--select` and `/select,`, `--profile`, `--new-tab` and `-t`,
 `--search`, `--register`, `--unregister`, `--install`, `--uninstall`, `--import-explorer`, `--overwrite`,
@@ -484,7 +483,7 @@ target\release\rexplorer.exe --install
 `%LOCALAPPDATA%\Programs\rexplorer\rexplorer.exe`, adds a Start menu shortcut and an entry in Settings > Apps
 (`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\rexplorer`: DisplayName, DisplayVersion, Publisher,
 InstallLocation, DisplayIcon, UninstallString `"<dir>\rexplorer.exe" --uninstall --quiet`, NoModify and NoRepair).
-It writes no folder, drive, App Paths or other association key and adds no Startup helper: Windows Explorer still
+It writes no folder, drive or other association key and adds no Startup helper: Windows Explorer still
 opens folders, and rexplorer is a program you start yourself. Everything it created is listed in
 `%LOCALAPPDATA%\Programs\rexplorer\install.txt`. Running it again updates the copy (a running copy is renamed to
 `rexplorer.old`, deleted at the next start). It asks first and exits with code 2 if you answer No; a new install's
@@ -510,10 +509,9 @@ taskbar and the Start menu stay Explorer.
 |---|---|---|
 | Opening a folder or drive from the desktop, a shortcut, another program's "open folder" (`ShellExecute` of a folder) | rexplorer | `HKCU\Software\Classes\{Folder, Directory, Drive}\shell\open\command` = `"<exe>" "%1"` |
 | Win+E, the taskbar's File Explorer icon, Start's "File Explorer" | rexplorer, at the start place (Home) | `HKCU\Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\{open, opennewwindow}\command` = `"<exe>"` |
-| Programs that run `explorer.exe` by bare name through `ShellExecute` (`explorer.exe /select,<file>`, `explorer.exe <folder>`) | rexplorer, with the arguments above | `HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths\explorer.exe` = the exe, `Path` = its folder |
 | Right-click, Shift+F10 or the Menu key on the desktop | rexplorer's menu | `<Startup>\rexplorer desktop menu.lnk` runs `rexplorer --desktop` at sign-in; `--register` also starts it |
 | Programs that call `SHOpenFolderAndSelectItems` (Chrome-style "Show in folder") | rexplorer, the files selected | Windows looks for a window at the folder in its window list (`IShellWindows`), where each rexplorer window is listed at its active tab's folder while rexplorer is the folder handler; with none there it starts the folder handler (first row) and waits for its window |
-| Programs that start `C:\Windows\explorer.exe` with `CreateProcess` | still Explorer | not reachable per-user |
+| Programs that start `explorer.exe` themselves, by name or full path (`explorer.exe <folder>`, `explorer.exe /select,<file>`) | still Explorer | not taken over. Versions up to 1.5.0 wrote `HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths\explorer.exe` for the first form, without effect (Windows finds `explorer.exe` in its own folder); `--unregister` and `--uninstall` still remove it |
 | The desktop itself (icons, wallpaper), the taskbar, Start, other programs' Open / Save dialogs, Explorer windows already open | still Explorer | untouched |
 
 Each command key also gets an empty `DelegateExecute` value, which stops Windows from using Explorer's own handler.
@@ -740,8 +738,8 @@ script's process creation to the new tab's title: under 300 ms, 36-78 ms measure
 `REXPLORER_REG_BASE` overrides pointing at a scratch folder and `HKCU\Software\rexplorer-test\<pid>`: both questions
 are answered Yes, the install's (a task dialog, not read) with its Look for new versions box ticked, which must leave
 `check_updates=true` in the scratch profile; the register question's text is checked; after the install only the copy, install.txt, the Start menu shortcut and the Apps
-entry exist (no association key), after `--register` the five command keys, App Paths and the desktop helper's
-Startup shortcut appear, then all of it is gone, the scratch key included; the real keys, App Paths, Start menu and
+entry exist (no association key), after `--register` the five command keys (no App Paths key) and the desktop helper's
+Startup shortcut appear, then all of it is gone, the scratch key included; the real keys, Start menu and
 Startup folder are never written), setup (the setup window under its release file name, on the same scratch places: Cancel
 writes nothing, Install applies the ticked options, a second run shows and reverts them), install-scripts (`master-install.ps1 -Quiet -NoCheckUpdates` then
 `restore-explorer.ps1 -RemoveProgram -Quiet` on the same scratch places: the install, both shortcuts, the folder keys,

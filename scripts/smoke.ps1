@@ -2063,8 +2063,9 @@ Run-Check 'install-scratch' {
   $hk = "HKCU:\$ScratchReg"
   $clsid = '{52205fd8-5dfb-447d-801a-d0b52f2e83e1}'
   $keys = @('Classes\Folder\shell\open\command', 'Classes\Directory\shell\open\command', 'Classes\Drive\shell\open\command',
-    "Classes\CLSID\$clsid\shell\open\command", "Classes\CLSID\$clsid\shell\opennewwindow\command",
-    'Microsoft\Windows\CurrentVersion\App Paths\explorer.exe')
+    "Classes\CLSID\$clsid\shell\open\command", "Classes\CLSID\$clsid\shell\opennewwindow\command")
+  # Written up to 1.5.0, without effect: never again.
+  $appPaths = "$hk\Microsoft\Windows\CurrentVersion\App Paths\explorer.exe"
   $arp = "$hk\Microsoft\Windows\CurrentVersion\Uninstall\rexplorer"
   $startLnk = Join-Path $env:REXPLORER_PROGRAMS_DIR 'rexplorer.lnk'; $deskLnk = Join-Path $env:REXPLORER_STARTUP_DIR 'rexplorer desktop menu.lnk'
   Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue
@@ -2087,11 +2088,12 @@ Run-Check 'install-scratch' {
     $g = Run-WithBox '--register' 'Make rexplorer the default file manager' (Join-Path $dir 'rexplorer.exe')
     $missing = @($keys | Where-Object { -not ((Get-ItemProperty -LiteralPath "$hk\$_" -ErrorAction SilentlyContinue).'(default)' -like "*$dir*") })
     $desk = Test-Path $deskLnk
+    $wrote = Test-Path -LiteralPath $appPaths
     $u = Run-WithBox '--uninstall' 'Uninstall rexplorer'
     $left = @(@($hk, $dir, $startLnk, $deskLnk) | Where-Object { Test-Path -LiteralPath $_ })
     if (-not $TestRootExisted -and (Test-Path 'HKCU:\Software\rexplorer-test')) { $left += 'HKCU:\Software\rexplorer-test' }
-    $d = "install exit=$($r[0]) question: [$script:question] exe+install.txt+Start shortcut=$files check_updates turned on by its question=$asked desktop shortcut=$desk0 association keys after install=[$($early -join ', ')] UninstallString=$u0; register exit=$($g[0]) missing keys=[$($missing -join ', ')] desktop shortcut=$desk; uninstall exit=$($u[0]) left=[$($left -join ', ')]"
-    if ($r[0] -eq 0 -and $files -and $asked -and -not $desk0 -and $early.Count -eq 0 -and $u0 -like '*--uninstall --quiet' -and $g[0] -eq 0 -and $missing.Count -eq 0 -and $desk -and $u[0] -eq 0 -and $left.Count -eq 0) { @('PASS', "install: exe + Start shortcut + Apps entry only; --register: 6 keys + desktop shortcut; all gone after --uninstall; $d") }
+    $d = "install exit=$($r[0]) question: [$script:question] exe+install.txt+Start shortcut=$files check_updates turned on by its question=$asked desktop shortcut=$desk0 association keys after install=[$($early -join ', ')] UninstallString=$u0; register exit=$($g[0]) missing keys=[$($missing -join ', ')] App Paths key=$wrote desktop shortcut=$desk; uninstall exit=$($u[0]) left=[$($left -join ', ')]"
+    if ($r[0] -eq 0 -and $files -and $asked -and -not $desk0 -and $early.Count -eq 0 -and $u0 -like '*--uninstall --quiet' -and $g[0] -eq 0 -and $missing.Count -eq 0 -and -not $wrote -and $desk -and $u[0] -eq 0 -and $left.Count -eq 0) { @('PASS', "install: exe + Start shortcut + Apps entry only; --register: 5 keys + desktop shortcut; all gone after --uninstall; $d") }
     else { @('FAIL', "$d; install box: $($r[1]); register box: $($g[1]); uninstall box: $($u[1])") }
   } finally {
     # The ticked box turned the check on in the shared scratch profile: off again, so no later launch asks GitHub.
@@ -2222,7 +2224,7 @@ Run-Check 'install-scripts' {
 }
 
 Run-Check 'explorer-args' {
-  # explorer.exe's own argument forms, as programs pass them once rexplorer answers for explorer.exe.
+  # explorer.exe's own argument forms, for a program that is pointed at rexplorer instead.
   $dir = Join-Path $env:TEMP "rexplorer-smoke-args-$PID"
   New-Item -ItemType Directory -Path $dir -Force | Out-Null
   $file = Join-Path $dir 'pick.txt'; Set-Content -Path $file -Value 'x'
