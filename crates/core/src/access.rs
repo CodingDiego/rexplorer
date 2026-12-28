@@ -89,10 +89,12 @@ impl Drop for Server {
     // Clients may keep the object after the window is gone: cut the window link and the remote proxies.
     fn drop(&mut self) {
         uia::gone(self.0.hwnd.get());
-        if let Some((svc, sets)) = &self.1 {
-            let _ = unsafe { svc.ClearHwndProps(self.0.hwnd.get(), OBJID_CLIENT.0 as u32, 0, &SET_PROPS) };
-            let _ = unsafe { CoDisconnectObject(sets, None) };
-        }
+        annotations(|| {
+            if let Some((svc, sets)) = self.1.take() {
+                let _ = unsafe { svc.ClearHwndProps(self.0.hwnd.get(), OBJID_CLIENT.0 as u32, 0, &SET_PROPS) };
+                let _ = unsafe { CoDisconnectObject(&sets, None) };
+            }
+        });
         self.0.hwnd.set(HWND::default());
         let _ = unsafe { CoDisconnectObject(&self.0.to_interface::<IUnknown>(), None) };
     }
@@ -161,26 +163,43 @@ pub fn reread(hwnd: HWND, item: Option<usize>) {
     say(hwnd, item);
 }
 
+/// Runs `f`, which makes, uses or releases an `IAccPropServices`: one thread at a time. oleacc keeps one annotation
+/// manager per process and counts its users with a plain add and subtract, no lock: two threads at it at once lose
+/// a count, the manager is freed under a window that still has annotations, and that window's end crashes in it.
+fn annotations<T>(f: impl FnOnce() -> T) -> T {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // A hook of another program (a screen reader's) can call back into a window of this thread from inside `f`.
+    thread_local!(static INSIDE: Cell<bool> = const { Cell::new(false) });
+    if INSIDE.get() {
+        return f();
+    }
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    INSIDE.set(true);
+    let r = f();
+    INSIDE.set(false);
+    r
+}
+
 /// Names a standard control that has no label (an Edit) for screen readers: an oleacc annotation that lives as
 /// long as the window. COM must be up on the calling thread.
 pub fn set_name(hwnd: HWND, name: &str) -> Result<()> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
     use windows::Win32::UI::Accessibility::{CAccPropServices, IAccPropServices, PROPID_ACC_NAME};
-    unsafe {
+    annotations(|| unsafe {
         let svc: IAccPropServices = CoCreateInstance(&CAccPropServices, None, CLSCTX_INPROC_SERVER)?;
         svc.SetHwndPropStr(hwnd, OBJID_CLIENT.0 as u32, 0, PROPID_ACC_NAME, &windows::core::HSTRING::from(name))
-    }
+    })
 }
 
 /// Puts `Sets` behind the window's items' PositionInSet and SizeOfSet. COM must be up on the window's thread.
 fn annotate(hwnd: HWND) -> Result<(IAccPropServices, IAccPropServer)> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-    unsafe {
+    annotations(|| unsafe {
         let svc: IAccPropServices = CoCreateInstance(&CAccPropServices, None, CLSCTX_INPROC_SERVER)?;
         let server: IAccPropServer = Sets { hwnd, svc: svc.clone() }.into();
         svc.SetHwndPropServer(hwnd, OBJID_CLIENT.0 as u32, 0, &SET_PROPS, &server, ANNO_CONTAINER)?;
         Ok((svc, server))
-    }
+    })
 }
 
 /// The set an item counts in: list items, tabs, tree and menu items among their own kind, every button kind as one.
@@ -649,8 +668,10 @@ impl IAccIdentity_Impl for Accessible_Impl {
     fn GetIdentityString(&self, child: u32, out: *mut *mut u8, len: *mut u32) -> Result<()> {
         use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
         let id = self.item.as_ref().map_or(child, |(i, _)| *i as u32 + 1);
-        let svc: IAccPropServices = unsafe { CoCreateInstance(&CAccPropServices, None, CLSCTX_INPROC_SERVER)? };
-        unsafe { svc.ComposeHwndIdentityString(self.hwnd(), OBJID_CLIENT.0 as u32, id, out, len) }
+        annotations(|| unsafe {
+            let svc: IAccPropServices = CoCreateInstance(&CAccPropServices, None, CLSCTX_INPROC_SERVER)?;
+            svc.ComposeHwndIdentityString(self.hwnd(), OBJID_CLIENT.0 as u32, id, out, len)
+        })
     }
 }
 
@@ -936,6 +957,23 @@ mod tests {
         unsafe { DestroyWindow(edit).unwrap() };
     }
 
+    /// Without the lock of `annotations` this ends the test process, inside oleacc, nearly every time.
+    #[test]
+    fn windows_of_many_threads_are_annotated_at_once() {
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    let _com = ComInit::sta();
+                    let edit = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), w!(""), WS_POPUP, 0, 0, 100, 20, None, None, None, None) }.unwrap();
+                    for _ in 0..5_000 {
+                        assert!(Server::new(edit).1.is_some());
+                    }
+                    unsafe { DestroyWindow(edit).unwrap() };
+                });
+            }
+        });
+    }
+
     #[test]
     fn navigation_and_hit_testing() {
         let _com = ComInit::sta();
@@ -1037,8 +1075,10 @@ mod tests {
         let (mut s, mut n) = (std::ptr::null_mut(), 0);
         unsafe { b.cast::<IAccIdentity>().unwrap().GetIdentityString(0, &mut s, &mut n) }.unwrap();
         let (mut hw, mut obj, mut kid) = (HWND::default(), 0, 0);
-        let svc: IAccPropServices = unsafe { windows::Win32::System::Com::CoCreateInstance(&CAccPropServices, None, windows::Win32::System::Com::CLSCTX_INPROC_SERVER) }.unwrap();
-        unsafe { svc.DecomposeHwndIdentityString(std::slice::from_raw_parts(s, n as usize), &mut hw, &mut obj, &mut kid) }.unwrap();
+        annotations(|| unsafe {
+            let svc: IAccPropServices = windows::Win32::System::Com::CoCreateInstance(&CAccPropServices, None, windows::Win32::System::Com::CLSCTX_INPROC_SERVER).unwrap();
+            svc.DecomposeHwndIdentityString(std::slice::from_raw_parts(s, n as usize), &mut hw, &mut obj, &mut kid).unwrap();
+        });
         unsafe { CoTaskMemFree(Some(s as _)) };
         assert_eq!((hw, obj as i32, kid), (h, OBJID_CLIENT.0, 2));
         // The list changed under a kept object ("A" went, so index 1 is "C"): it invokes nothing.
