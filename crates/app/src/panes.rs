@@ -286,6 +286,11 @@ pub(crate) fn right_panes(preview: bool, details: bool, which: RightPane) -> (bo
 }
 
 pub(crate) unsafe fn toggle_right(app: *mut App, which: RightPane) {
+    // The details pane can have the keyboard; the main window hands it on to the view.
+    let (pane, focus) = ((*app).panes.preview, GetFocus());
+    if focus == pane || IsChild(pane, focus).as_bool() {
+        let _ = SetFocus(Some((*app).hwnd));
+    }
     let a = &mut *app;
     (a.session.show_preview, a.session.show_details) = right_panes(a.session.show_preview, a.session.show_details, which);
     let any = a.session.show_preview || a.session.show_details;

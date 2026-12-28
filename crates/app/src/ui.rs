@@ -469,7 +469,8 @@ fn panes_in_order<T>(view: T, second: Option<T>, crumbs: Option<T>, addr: T, sea
 }
 
 /// Moves the keyboard focus (F6, Tab) around the view, the breadcrumb, the address bar, the search box, the left
-/// panes (the sidebar and the folder tree, when shown), the tab strip and the toolbars.
+/// panes (the sidebar and the folder tree, when shown), the tab strip, the toolbars and the details pane while it has
+/// values to edit.
 pub(crate) unsafe fn cycle_focus(app: *mut App, back: bool) {
     let view = source::browser_hwnd(app).unwrap_or_else(|| view_hwnd(app));
     let tree = (*app).panes.tree.as_ref().filter(|_| (*app).session.show_tree).map(|t| t.hwnd());
@@ -483,7 +484,8 @@ pub(crate) unsafe fn cycle_focus(app: *mut App, back: bool) {
         (Some(other), Some(crate::dual::Side::Second)) => (other, Some(view)),
         (other, _) => (view, other),
     };
-    let panes = panes_in_order(view, second, crumbs, (*app).addr, (*app).search, left, shown((*app).strip), bars);
+    let mut panes = panes_in_order(view, second, crumbs, (*app).addr, (*app).search, left, shown((*app).strip), bars);
+    panes.extend(shown((*app).panes.preview).filter(|&h| preview_pane::has_editable(h)));
     let focus = GetFocus();
     let at = panes.iter().position(|&h| h == focus || IsChild(h, focus).as_bool());
     let h = panes[next_pane(at, panes.len(), back)];

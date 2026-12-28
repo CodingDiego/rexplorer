@@ -8,6 +8,8 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 
 - The desktop icons view (`--desktop-icons`): a file made just as it starts now shows, its icon list has a name for
   screen readers, and Rename always opens the name for editing.
+- The details pane (Alt+Shift+P) edits what a file keeps about itself: title, subject, tags, authors, comments and
+  rating. Click a value, or press Enter or F2 on it; Enter writes it into the file, Esc leaves the file as it was.
 
 ## 1.5.0 - 2026-12-27
 

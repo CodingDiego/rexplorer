@@ -35,6 +35,7 @@ pub mod obex;
 pub mod packaged;
 pub mod preview;
 pub mod process_ref;
+pub mod props;
 pub mod query;
 pub mod rename;
 pub mod register;
