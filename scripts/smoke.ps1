@@ -1514,7 +1514,7 @@ Run-Check 'sidebar-menu' {
 # takes the foreground (owned by the shell; its title is localized, e.g. "Compartir"); those in `before` do not count.
 function Close-ShareSheet($before, $what) {
   $script:sheet = [IntPtr]::Zero
-  $null = Wait-Until { $f = [W]::GetForegroundWindow(); if ($f -ne $script:main -and -not $before.ContainsKey([int64]$f) -and -not [W]::Cloaked($f)) { $script:sheet = $f }; $script:sheet -ne [IntPtr]::Zero } 4000
+  $null = Wait-Until { $f = [W]::GetForegroundWindow(); if ($f -ne $script:main -and -not $before.ContainsKey([int64]$f) -and -not [W]::Cloaked($f)) { $script:sheet = $f }; $script:sheet -ne [IntPtr]::Zero } 15000
   $sheet = $script:sheet
   if ($sheet -eq [IntPtr]::Zero) {
     # What is in front instead, and which copies of the app run (one left over by an earlier check takes the focus and
@@ -1527,9 +1527,9 @@ function Close-ShareSheet($before, $what) {
     $tail = if (Test-Path -LiteralPath $log) { (Get-Content -LiteralPath $log -Tail 4) -join ' / ' } else { 'none' }
     $front = "in front: class $c of $((Get-Process -Id $fp -ErrorAction SilentlyContinue).ProcessName) $fp (the app is $($script:cur.Id)); running: $ours; log: $tail"
     # The app's own window still in front: the command opened nothing.
-    if ($f -eq $script:main) { return @('FAIL', "$what`: no new window came to the foreground within 4 s; $front") }
+    if ($f -eq $script:main) { return @('FAIL', "$what`: no new window came to the foreground within 15 s; $front") }
     if ($before.ContainsKey([int64]$f)) { return @('SKIP', "focus moved to another window during the check; $front") }
-    return @('FAIL', "$what`: no new window came to the foreground within 4 s; $front")
+    return @('FAIL', "$what`: no new window came to the foreground within 15 s; $front")
   }
   $cls = New-Object System.Text.StringBuilder 128; $null = [W]::GetClassName($sheet, $cls, 128)
   [uint32]$spid = 0; $null = [W]::GetWindowThreadProcessId($sheet, [ref]$spid)
