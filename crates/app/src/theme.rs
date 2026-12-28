@@ -2,12 +2,13 @@
 #![allow(dead_code)]
 
 use rexplorer_core::settings::{Contrast, Theme};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCSTR, PCWSTR, w};
 
@@ -171,6 +172,32 @@ pub fn apply_window(hwnd: HWND, t: &Theme) {
 pub fn apply_control(hwnd: HWND, t: &Theme) {
     let name = if t.dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
     let _ = unsafe { SetWindowTheme(hwnd, name, None) };
+}
+
+/// A dialog's list and its column header.
+pub fn apply_dialog_list(list: HWND, t: &Theme) {
+    apply_control(list, t);
+    unsafe {
+        let header = HWND(SendMessageW(list, LVM_GETHEADER, None, None).0 as *mut _);
+        let _ = SetWindowTheme(header, if t.dark { w!("DarkMode_ItemsView") } else { w!("ItemsView") }, None);
+        // The dark header theme names no text colour: the headings came out black on black.
+        let _ = SetWindowSubclass(list, Some(header_text), 1, t.text as usize);
+    }
+}
+
+/// Gives the list's column headings the text colour in `color`.
+unsafe extern "system" fn header_text(list: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, id: usize, color: usize) -> LRESULT {
+    if msg == WM_NOTIFY && (*(lparam.0 as *const NMHDR)).code == NM_CUSTOMDRAW && (*(lparam.0 as *const NMHDR)).hwndFrom.0 as isize == SendMessageW(list, LVM_GETHEADER, None, None).0 {
+        let cd = &*(lparam.0 as *const NMCUSTOMDRAW);
+        if cd.dwDrawStage == CDDS_ITEMPREPAINT {
+            SetTextColor(cd.hdc, COLORREF(color as u32));
+        }
+        return LRESULT(if cd.dwDrawStage == CDDS_PREPAINT { CDRF_NOTIFYITEMDRAW } else { CDRF_DODEFAULT } as isize);
+    }
+    if msg == WM_NCDESTROY {
+        let _ = RemoveWindowSubclass(list, Some(header_text), id);
+    }
+    DefSubclassProc(list, msg, wparam, lparam)
 }
 
 pub fn apply_list(list: HWND, t: &Theme) {
@@ -1509,6 +1536,17 @@ mod tests {
                 pump();
             }
             assert_eq!(SendMessageW(list, LVM_GETTEXTCOLOR, None, None).0 as u32, Theme::dark().text);
+            // A dialog's list: its headings are drawn in the theme's text colour, not the header theme's black.
+            apply_dialog_list(list, &Theme::dark());
+            let dc = GetDC(Some(parent));
+            let hdr = NMHDR { hwndFrom: HWND(SendMessageW(list, LVM_GETHEADER, None, None).0 as *mut _), code: NM_CUSTOMDRAW, ..Default::default() };
+            let mut cd = NMCUSTOMDRAW { hdr, dwDrawStage: CDDS_PREPAINT, hdc: dc, ..Default::default() };
+            let send = |cd: &NMCUSTOMDRAW| SendMessageW(list, WM_NOTIFY, None, Some(LPARAM(cd as *const _ as isize))).0 as u32;
+            assert_eq!(send(&cd), CDRF_NOTIFYITEMDRAW);
+            cd.dwDrawStage = CDDS_ITEMPREPAINT;
+            assert_eq!(send(&cd), CDRF_DODEFAULT);
+            assert_eq!(GetTextColor(dc).0, Theme::dark().text);
+            ReleaseDC(Some(parent), dc);
             DestroyWindow(parent).unwrap();
         }
     }

@@ -16,6 +16,7 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
   showed an empty folder before, while Explorer opened error windows.
 - Making rexplorer the default no longer claims programs that start `explorer.exe` by name; that never worked. The key
   older versions wrote is removed when folders are given back.
+- The column headings in Rename several and Sync folders are readable in the dark theme.
 
 ## 1.5.0 - 2026-12-27
 
