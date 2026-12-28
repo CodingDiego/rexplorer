@@ -2683,14 +2683,20 @@ Run-Check 'history-stop' {
     Go-Address (Join-Path $root 'docs'); $null = Wait-Until { (Get-Title $script:main) -eq 'docs - rexplorer' } 4000
     Go-Address (Join-Path $root 'docs\out'); $null = Wait-Until { (Get-Title $script:main) -eq 'out - rexplorer' } 4000
     $at = Get-Title $script:main
-    foreach ($c in 1, 1, 85) { $null = Send-Command $c }
-    Start-Sleep -Milliseconds 1500
-    $stayed = Get-Title $script:main
+    # On a busy machine the first Back can have loaded before Stop is sent: then docs is right, and it is tried again
+    # from out. Staying on docs every time is a FAIL.
+    foreach ($try in 1..3) {
+      foreach ($c in 1, 1, 85) { $null = Send-Command $c }
+      Start-Sleep -Milliseconds 1500
+      $stayed = Get-Title $script:main
+      if ($stayed -ne 'docs - rexplorer' -or $try -eq 3) { break }
+      Go-Address (Join-Path $root 'docs\out'); $null = Wait-Until { (Get-Title $script:main) -eq 'out - rexplorer' } 4000
+    }
     $null = Send-Command 1; $null = Wait-Until { (Get-Title $script:main) -ne $stayed } 4000; Start-Sleep -Milliseconds 300
     $first = Get-Title $script:main
     $null = Send-Command 1; $null = Wait-Until { (Get-Title $script:main) -ne $first } 4000; Start-Sleep -Milliseconds 300
     $second = Get-Title $script:main
-    $d = "on '$at'; after Back, Back, Stop: '$stayed'; Back: '$first'; Back: '$second'"
+    $d = "on '$at'; after Back, Back, Stop (try $try): '$stayed'; Back: '$first'; Back: '$second'"
     if ($at -eq 'out - rexplorer' -and $stayed -eq $at -and $first -eq 'docs - rexplorer' -and $second -eq "$leaf - rexplorer") { @('PASS', $d) } else { @('FAIL', $d) }
   } finally { Remove-Fresh; Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue }
 }
@@ -2967,12 +2973,14 @@ Run-Check 'uia-patterns' {
     # Tabs: the New tab button, then SelectionItem on tab 1 and on tab 2.
     & $ask $tabs 'invoke' (& $find $tabs { param($e) $e.Type -eq 50000 })
     & $does 'Invoke on New tab opens one' (Wait-Until { @((& $read $tabs) | Where-Object Type -eq 50019).Count -eq 2 -and (Get-Title $script:main) -notlike "$leaf*" } 5000)
-    $second = Get-Title $script:main
+    # Its title settles only once it is loaded: without a Home folder it goes on to This PC.
+    $null = & $titled $StartName; $second = Get-Title $script:main
     & $ask $tabs 'select' 0
     & $does 'Select on tab 1 switches to it' ((& $titled $leaf) -and (& $read $tabs)[1].Sel)
     & $ask $tabs 'select' 1
     & $does 'Select on tab 2 switches to it' ((Wait-Until { (Get-Title $script:main) -eq $second } 5000) -and (& $read $tabs)[2].Sel)
-    # Home: Select marks an item and stays, Invoke opens it.
+    # Home: Select marks an item and stays, Invoke opens it. Without a Home folder its page is Quick access's.
+    if (-not $HomeName) { Go-Address $QuickAccess }
     $hp = Get-HomePage
     if (Wait-Until { [W]::IsWindowVisible($hp) } 3000) {
       & $shape 'Home' $hp 50008 @{ 50007 = '^is$'; 50019 = '^s$' }

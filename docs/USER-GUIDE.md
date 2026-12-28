@@ -141,7 +141,7 @@ Windows. To run one:
 The line then looks like this, with your own folder in it:
 
 ```
-powershell -ExecutionPolicy Bypass -File "C:\Users\you\Downloads\rexplorer-1.5.0-x64\restore-explorer.ps1"
+powershell -ExecutionPolicy Bypass -File "C:\Users\you\Downloads\rexplorer-1.6.0-x64\restore-explorer.ps1"
 ```
 
 The script runs and prints what it did in the same window. Close the window when you are done. To add an option such
@@ -759,7 +759,7 @@ open; Esc closes it.
 
 | It says | Meaning |
 |---|---|
-| rexplorer 1.5.0 is up to date. | Nothing to do. |
+| rexplorer 1.6.0 is up to date. | Nothing to do. |
 | rexplorer X is available. | **Download and install** asks once more, then installs it. **Later** closes the window. A copy you did not install, or a window running as administrator, offers **Open release page** instead |
 | This copy is newer than the latest release. | You run a build that is not released yet |
 | Could not reach GitHub. | No connection, or a proxy or firewall in the way. **Try again** asks again |

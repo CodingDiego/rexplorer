@@ -13,7 +13,7 @@ every release on GitHub's hosted images before it publishes: Windows Server 2025
 Windows 10 22H2 itself is not among the hosted images and has not been run. The numbers below come from Windows 11
 only.
 
-Every release is listed in [CHANGELOG.md](CHANGELOG.md). The newest is 1.5.0 (2026-12-27); 1.0.0
+Every release is listed in [CHANGELOG.md](CHANGELOG.md). The newest is 1.6.0 (2026-12-28); 1.0.0
 (2026-11-14) was the first stable release of the 1.x line. If you still use 0.2.0, update: it can rename the wrong file (fixed since
 1.0.0-rc.1, see the changelog). Dependency upkeep and translations are described in
 [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -799,24 +799,24 @@ through WM_APP+0x54.
 ### Known gaps
 
 **[docs/EXPLORER-PARITY.md](docs/EXPLORER-PARITY.md) is the full checklist against Windows Explorer**: every
-behaviour marked WORKS, BROKEN, UNVERIFIED, PARTIAL or MISSING. On 2026-12-26: 178 rows, 158
+behaviour marked WORKS, BROKEN, UNVERIFIED, PARTIAL or MISSING. On 2026-12-28: 179 rows, 159
 proven on the exe (since 2026-11-11, most with a real keyboard and mouse, some by window messages; each note
-says how), 3 more on a scratch install base, 6 UNVERIFIED and 11 PARTIAL. Dragging into Edge and VS Code was proven on 2026-11-12
+says how), 3 more on a scratch install base, 5 UNVERIFIED and 12 PARTIAL. Dragging into Edge and VS Code was proven on 2026-11-12
 and into WhatsApp on 2026-11-14 ([#75](https://github.com/CodingDiego/rexplorer/issues/75)). High contrast, the light / dark
 live switch and FTP browsing (not copying or uploading from rexplorer's window) were proven on 2026-11-13. PARTIAL: Text size and per-monitor DPI (fixed after the live
 test found Folder options off the screen at 225 % and list icons that kept their size after a scale change; 200 %
 and 250 %, drags between monitors of different scales and Text size 225 % applied by Windows' Settings were then
 shown on hosted runners with a virtual 4K display, [#121](https://github.com/CodingDiego/rexplorer/issues/121), not seen by a person on a physical display), screen readers (the data is there and
 NVDA's speech log on a hosted runner has it; nobody has listened), MTP phones, OneDrive placeholders and the desktop icons view (`--desktop-icons` shows the
-desktop and follows it; of its menu only Send to > Compressed (zipped) folder was run, on a hosted runner, and its rename, delete and drops were never run; it looks up every icon in one go, about 1 s at its start and 0.2 s after each change for the 36 items of the one desktop measured), Send via Bluetooth (never tried with a real device), and four more that are only partly proven: the reopen
+desktop and follows it; its rename, delete, undo, menu and kept icon places were run by window messages on a test folder, a drag with a real mouse and drops from other programs were not; it looks up every icon in one go, about 1 s at its start and 0.2 s after each change for the 36 items of the one desktop measured), Send via Bluetooth (never tried with a real device), the default folder handler (folders opened in rexplorer on two hosted Windows images with it registered, and a real Win+E on one of them; not proven on Windows 11 build 26300), and four more that are only partly proven: the reopen
 after a restart for an update (not run through a real update), Continue in the "You don't currently have
 permission" question and a share's sign-in box, Restore all items on a real Recycle Bin, and the sidebar's touch
 panning. Still UNVERIFIED (built, not proven on the exe): icon overlays on
-OneDrive files, Run as administrator and the elevation dialogs, Empty Recycle Bin, the shell's own entries such as
-Extract All, Eject and Map network drive, and the default folder handler on a real install of this build. Narrator
+OneDrive files, Run as administrator and the elevation dialogs, Empty Recycle Bin, and the shell's own entries such as
+Extract All, Eject and Map network drive. Narrator
 was never tried; NVDA only through its speech log on a hosted runner.
 
-Open in 1.5.0:
+Open in 1.6.0:
 
 - Ctrl+Z after a cancelled folder copy leaves the partial folder: undo never deletes what it cannot prove it made.
 - Tearing out a Home tab once landed in the other rexplorer window instead of a new one (1 of 2 tries). A release
