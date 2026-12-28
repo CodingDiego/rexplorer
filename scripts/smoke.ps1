@@ -2903,6 +2903,8 @@ Run-Check 'uia-patterns' {
   $si.UseShellExecute = $false; $si.RedirectStandardOutput = $true; $si.RedirectStandardInput = $true; $si.CreateNoWindow = $true
   $si.StandardOutputEncoding = [Text.Encoding]::UTF8
   $client = [Diagnostics.Process]::Start($si)
+  # In a UTF-8 console (a hosted runner's) .NET starts the client's input with a byte order mark: on a line of its own.
+  $client.StandardInput.WriteLine()
   $ask = { param($h, $what, $item)
     $client.StandardInput.WriteLine("$([int64]$h) $what $item")
     while ($true) {

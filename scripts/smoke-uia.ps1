@@ -43,6 +43,7 @@ public static class UiaKids {
     Console.OutputEncoding = new System.Text.UTF8Encoding(false);
     var u = (IUia)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("ff48dba4-60ef-4201-aa87-54103eef594e")));
     IUiaWalk w = u.RawViewWalker(); string line;
+    Console.ReadLine(); // empty, but for a byte order mark (smoke.ps1)
     while ((line = Console.ReadLine()) != null) {
       var a = line.Split(' '); int n = int.Parse(a[2]);
       try {
