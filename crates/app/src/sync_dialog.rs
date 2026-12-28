@@ -272,9 +272,7 @@ unsafe fn create_children(hwnd: HWND, st: &mut State, roots: Option<[String; 2]>
     SendMessageW(st.list, LVM_SETEXTENDEDLISTVIEWSTYLE, Some(WPARAM(0)), Some(LPARAM((LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize)));
     // A contrast theme keeps the system's look.
     if t.contrast.is_none() {
-        theme::apply_control(st.list, t);
-        let header = HWND(SendMessageW(st.list, LVM_GETHEADER, None, None).0 as *mut c_void);
-        let _ = SetWindowTheme(header, if t.dark { w!("DarkMode_ItemsView") } else { w!("ItemsView") }, None);
+        theme::apply_dialog_list(st.list, t);
     }
     for (msg, c) in [(LVM_SETBKCOLOR, t.background), (LVM_SETTEXTBKCOLOR, t.background), (LVM_SETTEXTCOLOR, t.text)] {
         SendMessageW(st.list, msg, Some(WPARAM(0)), Some(LPARAM(c as isize)));
