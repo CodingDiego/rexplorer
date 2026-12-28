@@ -1,5 +1,4 @@
-//! Windows Explorer, by full path: once rexplorer is installed, `explorer.exe` by bare name (ShellExecute consults
-//! App Paths) launches rexplorer itself.
+//! Windows Explorer, by full path: a bare name would be looked up in the working directory first.
 use std::path::PathBuf;
 
 use windows::Win32::Foundation::{CloseHandle, E_FAIL, HWND};
@@ -71,8 +70,7 @@ pub fn shell_open(owner: HWND, file: &str, params: &str, dir: &str) -> Result<()
     unsafe { ShellExecuteExW(&mut info) }
 }
 
-/// Starts `explorer.exe <params>` with CreateProcess, `params` passed verbatim (never ShellExecute, which would
-/// loop back through App Paths).
+/// Starts `explorer.exe <params>` with CreateProcess, `params` passed verbatim.
 pub fn run_explorer(params: &str) -> Result<()> {
     let exe = explorer_exe();
     let mut cmd: Vec<u16> = format!("\"{}\" {params}", exe.display()).encode_utf16().chain(Some(0)).collect();

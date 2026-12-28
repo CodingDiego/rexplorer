@@ -178,12 +178,11 @@ After that, these open in rexplorer:
 - Opening a folder or drive from the desktop, a shortcut or another program.
 - Win+E, the taskbar's File Explorer icon and Start's File Explorer. They open at your start folder, which is Home
   unless you changed it.
-- Programs that run `explorer.exe` by its bare name, such as `explorer.exe /select,<file>`.
 - Right-click on the desktop: rexplorer shows its own menu. This needs a small helper, `rexplorer --desktop`. It
   starts now and each time you sign in.
 
 These stay Windows Explorer's: the desktop itself, the taskbar, Start, other programs' Open and Save dialogs,
-Explorer windows that were already open, and programs that start `C:\Windows\explorer.exe` by its full path. A
+Explorer windows that were already open, and programs that start `explorer.exe` themselves. A
 program's "Show in folder" or "Open file location" that asks Windows to show a file opens its folder in rexplorer
 with the file selected (several files at once end up selected together); a tab already at that folder is used when
 it is the active one.
