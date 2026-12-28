@@ -423,7 +423,9 @@ public static class ShiftKey {
   [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
   [DllImport("user32.dll")] static extern bool SetKeyboardState(byte[] s);
   // Shift down in the key state window thread `t` reads, shared with this thread until it is up again (no input is sent).
-  public static void Set(uint t, bool down) { var s = new byte[256]; if (down) s[0x10] = 0x80; var me = GetCurrentThreadId(); if (down) AttachThreadInput(me, t, true); SetKeyboardState(s); if (!down) AttachThreadInput(me, t, false); }
+  public static void Set(uint t, bool down) { Set(t, down, 0x10); }
+  // The same for another key (Ctrl 0x11).
+  public static void Set(uint t, bool down, byte key) { var s = new byte[256]; if (down) s[key] = 0x80; var me = GetCurrentThreadId(); if (down) AttachThreadInput(me, t, true); SetKeyboardState(s); if (!down) AttachThreadInput(me, t, false); }
 }
 '@
 # Answers Yes to the shell's delete question, if one shows, until $path is gone.
@@ -5030,7 +5032,7 @@ Run-Check 'tags-note-two-windows' {
     $script:cur = $first; $script:main = $m1
     Select-Rows (Get-List $m1) @('c.txt') 'c.txt'
     $c = (Open-Tags) -ne [IntPtr]::Zero
-    $sel = @(Get-SelectedRows (Get-List $m1)).Count
+    $sel = (Get-SelectedRows (Get-List $m1)).Count
     $c = $c -and (Save-Tags 'from-a-again' $null)
     $has = { param($tag, $name) @($script:lines | Where-Object { $_ -match "^\d+`t$tag`t`t" -and $_ -like "*\$(Split-Path $dir -Leaf)\$name" }).Count -eq 1 }
     # Written just after the dialog goes.
@@ -5450,7 +5452,7 @@ Run-Check 'delete-routes' {
     # Asks only when the Recycle Bin's own confirmation is on.
     $binned = Wait-Until { if (& $on 'bin.txt') { & $yes; $false } else { $true } } 8000
     $null = Wait-Until { (Get-Count $script:main) -eq 5 } 4000
-    $next = @(Get-SelectedRows $list).Count
+    $next = (Get-SelectedRows $list).Count
     $null = Send-Command 63
     $restored = Wait-Until { & $on 'bin.txt' } 8000
     $null = Wait-Until { (Get-Count $script:main) -eq 6 } 4000
@@ -5528,10 +5530,13 @@ Run-Check 'desktop-icons-delete' {
     $null = Wait-Until { $script:desk = [W]::VisibleOfProcess([uint32]$script:cur.Id, 'RexDesktopIcons'); $script:desk -ne [IntPtr]::Zero } 8000
     if ($script:desk -eq [IntPtr]::Zero) { return @('FAIL', 'no RexDesktopIcons window') }
     $list = Get-List $script:desk
-    $row = { $n = Get-RowNames $list; for ($i = 0; $i -lt @($n).Count; $i++) { if (@($n)[$i].StartsWith("rexplorer-smoke-$PID")) { return $i } }; -1 }
+    $row = { $n = Get-RowNames $list; for ($i = 0; $i -lt @($n).Count; $i++) { if (@($n)[$i] -in "rexplorer-smoke-$PID", $name) { return $i } }; -1 }
     $listed = Wait-Until { (& $row) -ge 0 } 8000
-    [W]::SetItemState($list, -1, 0, 3); [W]::SetItemState($list, (& $row), 3, 3)
-    if (@(Get-SelectedRows $list).Count -ne 1) { return @('FAIL', "listed=$listed, but not only that icon is selected") }
+    # To the list, row -1 means every row: never select, and never delete, the account's whole Desktop.
+    $i = & $row; if ($i -lt 0) { return @('FAIL', 'the desktop does not list the file') }
+    [W]::SetItemState($list, -1, 0, 3); [W]::SetItemState($list, $i, 3, 3)
+    $sel = Get-SelectedRows $list
+    if ($sel.Count -ne 1 -or $sel[0] -ne (& $row)) { return @('FAIL', "listed=$listed, but not only that icon is selected") }
     $null = [W]::PostMessage($list, 0x100, [IntPtr]0x2E, [IntPtr]::Zero)
     $deleted = Confirm-Delete $file 10000
     $dropped = Wait-Until { (& $row) -lt 0 } 8000
@@ -5539,6 +5544,196 @@ Run-Check 'desktop-icons-delete' {
     $d = "listed=$listed; Delete deleted it=$deleted, its icon went=$dropped, icons usable=$free"
     if ($listed -and $deleted -and $dropped -and $free) { @('PASS', $d) } else { @('FAIL', $d) }
   } finally { Remove-Fresh; Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue }
+}
+
+# The desktop icons view on a scratch folder in place of the Desktop (REXPLORER_DESKTOP_DIR), its list in $script:desklist.
+# -Again keeps the profile of the last launch (a restart). '' when it is up, else what went wrong.
+function Launch-Desk($dir, [switch]$Again) {
+  $script:fake = Join-Path $env:TEMP "rexplorer-smoke-appdata-$PID"
+  if (-not $Again) { New-Profile $script:fake }
+  $appdata = $env:APPDATA
+  try {
+    $env:APPDATA = $script:fake; $env:REXPLORER_DESKTOP_DIR = $dir
+    $script:cur = Start-App '--desktop-icons'
+  } finally { $env:APPDATA = $appdata; Remove-Item Env:REXPLORER_DESKTOP_DIR }
+  $script:desk = [IntPtr]::Zero
+  $null = Wait-Until { $script:desk = [W]::VisibleOfProcess([uint32]$script:cur.Id, 'RexDesktopIcons'); $script:desk -ne [IntPtr]::Zero -or $script:cur.HasExited } 8000
+  if ($script:desk -eq [IntPtr]::Zero) { return "no RexDesktopIcons window (exited=$($script:cur.HasExited))" }
+  $script:desklist = Get-List $script:desk
+  $want = @(Get-ChildItem -LiteralPath $dir).Count
+  if (Wait-Until { (Get-Count $script:desk) -eq $want } 5000) { '' } else { "lists $(Get-Count $script:desk) items, want $want" }
+}
+# The SKIP of an elevated run (a hosted runner's): the icons never stay elevated, and the view started in their place is
+# another process, which the check would neither find nor end.
+function Skip-Elevated {
+  if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { @('SKIP', 'the icons never run elevated; run it as a standard user') }
+}
+# A scratch Desktop: a folder and three files.
+function New-DeskDir {
+  $dir = Join-Path $env:TEMP "rexplorer-smoke-desk-$PID"
+  Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+  New-Item -ItemType Directory -Path (Join-Path $dir 'folder') -Force | Out-Null
+  foreach ($f in 'alpha', 'bravo', 'charlie') { [IO.File]::WriteAllText((Join-Path $dir "$f.txt"), $f) }
+  $dir
+}
+function Get-DeskFile { try { [IO.File]::ReadAllText((Join-Path $script:fake 'rexplorer\desktop-icons.txt')) } catch { '' } }
+# The row whose name starts with $n (Explorer's "hide extensions" may be on); -1 if none.
+function Find-Icon($n) { $r = Get-RowNames $script:desklist; for ($i = 0; $i -lt $r.Count; $i++) { if ($r[$i].StartsWith($n)) { return $i } }; -1 }
+function Select-Icon($n) {
+  $i = Find-Icon $n; if ($i -lt 0) { throw "no icon named $n" }  # row -1 would mean every row
+  [W]::SetItemState($script:desklist, -1, 0, 3); [W]::SetItemState($script:desklist, $i, 3, 3)
+}
+# "name@x,y" of every icon, by name.
+function Get-Icons { $r = Get-RowNames $script:desklist; (@(for ($i = 0; $i -lt $r.Count; $i++) { $c = [W]::ItemRect($script:desklist, $i); "$($r[$i] -replace '\.txt$')@$([int](($c.L + $c.R) / 2)),$($c.T)" }) | Sort-Object) -join ' ' }
+# A key posted to the icons, with Ctrl held if asked, until $done or $ms.
+function Send-IconKey($vk, [scriptblock]$done, $ms, [switch]$Ctrl) {
+  $t = [EngineUi]::Thread($script:desk)
+  if ($Ctrl) { [ShiftKey]::Set($t, $true, 0x11) }
+  try { $null = [W]::PostMessage($script:desklist, 0x100, [IntPtr]$vk, [IntPtr]::Zero); Wait-Until $done $ms } finally { if ($Ctrl) { [ShiftKey]::Set($t, $false, 0x11) } }
+}
+# F2 on the icon named $from, $to typed over its name, Enter; the edit, or zero when none opened.
+function Rename-Icon($from, $to) {
+  $ext = if ((Get-RowNames $script:desklist)[(Find-Icon $from)].EndsWith('.txt')) { '.txt' } else { '' }
+  Select-Icon $from
+  $null = Send-IconKey 0x71 { $script:edit = [W]::SendMessage($script:desklist, 0x1018, [IntPtr]::Zero, [IntPtr]::Zero); $script:edit -ne [IntPtr]::Zero } 3000
+  if ($script:edit -ne [IntPtr]::Zero) {
+    $null = [W]::SendText($script:edit, 0x0C, [IntPtr]::Zero, "$to$ext"); $null = [W]::PostMessage($script:edit, 0x100, [IntPtr]0x0D, [IntPtr]::Zero)
+  }
+  $script:edit
+}
+# Its menu, opened at a screen point; the entries.
+function Open-DeskMenu($x, $y) {
+  $null = [W]::PostMessage($script:desk, 0x7B, $script:desklist, [IntPtr](($y -shl 16) -bor ($x -band 0xFFFF)))
+  if ((Wait-Menu 10000) -eq [IntPtr]::Zero) { return @() }
+  @([W]::MenuEntries($script:menu) | ForEach-Object { $_ -replace '^\*', '' })
+}
+
+Run-Check 'desktop-icons-window' {
+  if ($s = Skip-Elevated) { return $s }
+  $dir = New-DeskDir
+  try {
+    # A test folder that is not there ends the view: it never falls back to the real Desktop.
+    $none = Launch-Desk (Join-Path $dir 'nothere')
+    if ($none -notlike 'no RexDesktopIcons window (exited=True)') { return @('FAIL', "with a missing test folder: $none") }
+    if ($e = Launch-Desk $dir) { return @('FAIL', $e) }
+    $r = Get-WinRect $script:desk; $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    # One pixel short of a work area that is the whole monitor (view_rect).
+    $placed = $r.L -eq $wa.Left -and $r.T -eq $wa.Top -and $r.R -eq $wa.Right -and $wa.Bottom - $r.B -in 0, 1
+    $rows = @(Get-RowNames $script:desklist | ForEach-Object { $_ -replace '\.txt$' } | Sort-Object) -join ','
+    $name = Get-AccName $script:desk; $listName = Get-AccName $script:desklist
+    $spots = @((Get-Icons) -split ' ' | ForEach-Object { ($_ -split '@')[1] } | Select-Object -Unique).Count
+    [IO.File]::WriteAllText((Join-Path $dir 'later.txt'), 'x')
+    $came = Wait-Until { (Find-Icon 'later') -ge 0 } 8000
+    $d = "[$($r.L),$($r.T)..$($r.R),$($r.B)] covers the work area=$placed; rows [$rows] on $spots spots; window named '$name', its list '$listName'; a new file showed=$came"
+    if ($placed -and $rows -eq 'alpha,bravo,charlie,folder' -and $spots -eq 4 -and $name -eq 'Desktop' -and $listName -eq 'Desktop' -and $came) { @('PASS', $d) } else { @('FAIL', $d) }
+  } finally { Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# F2, a name and Enter; then Ctrl+Z and Ctrl+Y.
+Run-Check 'desktop-icons-rename' {
+  if ($s = Skip-Elevated) { return $s }
+  $dir = New-DeskDir; $on = { param($n) Test-Path -LiteralPath (Join-Path $dir "$n.txt") }
+  try {
+    if ($e = Launch-Desk $dir) { return @('FAIL', $e) }
+    $at = Get-Icons
+    if ((Rename-Icon 'alpha' 'zulu') -eq [IntPtr]::Zero) { return @('FAIL', 'F2 opened no label edit') }
+    $renamed = Wait-Until { (& $on 'zulu') -and -not (& $on 'alpha') } 5000
+    $shown = Wait-Until { (Get-Icons) -eq ((($at -replace 'alpha@', 'zulu@') -split ' ' | Sort-Object) -join ' ') } 5000
+    $undone = Send-IconKey 0x5A { (& $on 'alpha') -and -not (& $on 'zulu') } 8000 -Ctrl
+    $null = Wait-Until { (Find-Icon 'alpha') -ge 0 } 5000
+    $redone = Send-IconKey 0x59 { (& $on 'zulu') -and -not (& $on 'alpha') } 8000 -Ctrl
+    $d = "alpha.txt -> zulu.txt=$renamed, shown at its old place=$shown; Ctrl+Z back=$undone; Ctrl+Y again=$redone; icons $at -> $(Get-Icons)"
+    if ($renamed -and $shown -and $undone -and $redone) { @('PASS', $d) } else { @('FAIL', $d) }
+  } finally { Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# Delete sends the file to the Recycle Bin, Ctrl+Z brings it back with what it held.
+Run-Check 'desktop-icons-undo' {
+  if ($s = Skip-Elevated) { return $s }
+  $dir = New-DeskDir; $file = Join-Path $dir 'bravo.txt'
+  try {
+    if ($e = Launch-Desk $dir) { return @('FAIL', $e) }
+    Select-Icon 'bravo'
+    $null = [W]::PostMessage($script:desklist, 0x100, [IntPtr]0x2E, [IntPtr]::Zero)
+    $deleted = Confirm-Delete $file 10000
+    $gone = Wait-Until { (Get-Count $script:desk) -eq 3 -and (Find-Icon 'bravo') -lt 0 } 8000
+    # The entry Ctrl+Z takes is recorded when the delete's own thread has ended, just after the file went.
+    Start-Sleep -Milliseconds 500
+    $back = Send-IconKey 0x5A { Test-Path -LiteralPath $file } 10000 -Ctrl
+    $text = if ($back) { [IO.File]::ReadAllText($file) } else { '' }
+    $shown = Wait-Until { (Find-Icon 'bravo') -ge 0 } 8000
+    $d = "Delete deleted it=$deleted, its icon went=$gone; Ctrl+Z restored it=$back with '$text', its icon came back=$shown"
+    if ($deleted -and $gone -and $back -and $text -eq 'bravo' -and $shown) { @('PASS', $d) } else { @('FAIL', $d) }
+  } finally {
+    Remove-Fresh
+    # A file Ctrl+Z did not bring back, out of the Recycle Bin: its $R file and its $I record.
+    if (-not (Test-Path -LiteralPath $file)) {
+      try {
+        foreach ($it in @((New-Object -ComObject Shell.Application).NameSpace(10).Items())) {
+          if ((Split-Path $it.Path -Leaf) -like '$R*' -and $it.ExtendedProperty('System.Recycle.DeletedFrom') -eq $dir) {
+            Remove-Item -LiteralPath $it.Path -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath (Join-Path (Split-Path $it.Path -Parent) ('$I' + (Split-Path $it.Path -Leaf).Substring(2))) -Force -ErrorAction SilentlyContinue
+          }
+        }
+      } catch {}
+    }
+    Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+  }
+}
+
+Run-Check 'desktop-icons-menu' {
+  if ($s = Skip-Elevated) { return $s }
+  $dir = New-DeskDir
+  try {
+    if ($e = Launch-Desk $dir) { return @('FAIL', $e) }
+    $c = [W]::ItemRect($script:desklist, (Find-Icon 'charlie')); $wr = Get-WinRect $script:desk
+    $item = Open-DeskMenu ([int](($c.L + $c.R) / 2)) ($c.T + 20); $sel = Get-SelectedRows $script:desklist
+    $itemOk = $item.Count -ge 5 -and $item -notcontains 'Refresh' -and $sel.Count -eq 1 -and $sel[0] -eq (Find-Icon 'charlie')
+    if ($item) { Close-Menu }
+    $back = Open-DeskMenu ($wr.R - 60) ($wr.B - 60); $sel = Get-SelectedRows $script:desklist
+    $backOk = $back -contains 'Refresh' -and $back -contains 'Paste' -and $back.Count -ge 8 -and $sel.Count -eq 0
+    if ($back) { Close-Menu }
+    $null = [W]::PostMessage($script:desk, 0x7B, $script:desklist, [IntPtr]-1)
+    $key = (Wait-Menu 10000) -ne [IntPtr]::Zero; if ($key) { Close-Menu }
+    $d = "on an icon [$($item -join ' | ')] with only it selected=$itemOk; on the background [$($back -join ' | ')]=$backOk; by the keyboard=$key"
+    if ($itemOk -and $backOk -and $key) { @('PASS', $d) } else { @('FAIL', $d) }
+  } finally { Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+# desktop-icons.txt: a place in it is where the icon shows, a renamed icon's kept place and Arrange by name are written
+# to it, and each is there again after a restart. (A drag needs a real mouse; the drop itself is the unit test
+# dropping_an_icon_moves_it_to_the_nearest_cell.)
+Run-Check 'desktop-icons-positions' {
+  if ($s = Skip-Elevated) { return $s }
+  $dir = New-DeskDir; $txt = { Join-Path $script:fake 'rexplorer\desktop-icons.txt' }
+  $quit = { $null = [W]::PostMessage($script:desk, 0x10, [IntPtr]::Zero, [IntPtr]::Zero); $script:cur.WaitForExit(5000) }
+  $line = { param($n) @((Get-DeskFile) -split "`n" | Where-Object { $_ -like "*\$n.txt" }) -join '' }
+  try {
+    if ($e = Launch-Desk $dir) { return @('FAIL', $e) }
+    $null = Wait-Until { & $line 'bravo' } 3000
+    $first = Get-Icons; $was = & $line 'bravo'; $closed = & $quit
+    [IO.File]::WriteAllText((& $txt), (Get-DeskFile).Replace($was, ($was -replace '^\d+\t\d+', "3`t2")))
+    if ($e = Launch-Desk $dir -Again) { return @('FAIL', "restart: $e") }
+    $sp = [int64][W]::SendMessage($script:desklist, 0x1033, [IntPtr]::Zero, [IntPtr]::Zero); $cx = $sp -band 0xFFFF; $cy = ($sp -shr 16) -band 0xFFFF
+    $place = { param($icons, $n) [int[]](([regex]::Match($icons, "$n@(-?\d+),(-?\d+)").Groups[1, 2]).Value) }
+    $from = & $place $first 'bravo'; $cell = [int[]]($was -split "`t")[0, 1]; $moved = Get-Icons; $to = & $place $moved 'bravo'
+    $read = $to[0] - $from[0] -eq (3 - $cell[0]) * $cx -and $to[1] - $from[1] -eq (2 - $cell[1]) * $cy
+    $a = & $line 'alpha'
+    $null = Rename-Icon 'alpha' 'zulu'
+    $kept = Wait-Until { (& $line 'zulu') -eq $a.Replace('alpha.txt', 'zulu.txt') } 8000
+    $null = Wait-Until { (Find-Icon 'zulu') -ge 0 } 3000
+    $before = Get-Icons; $closed = (& $quit) -and $closed
+    if ($e = Launch-Desk $dir -Again) { return @('FAIL', "second restart: $e") }
+    $same = (Get-Icons) -eq $before
+    $wr = Get-WinRect $script:desk; $null = Open-DeskMenu ($wr.R - 60) ($wr.B - 60)
+    $picked = Menu-Pick 'Arrange*'
+    $saved = Wait-Until { (& $line 'bravo') -and (& $line 'bravo') -notlike "3`t2`t*" } 5000
+    $arranged = Get-Icons; $closed = (& $quit) -and $closed
+    if ($e = Launch-Desk $dir -Again) { return @('FAIL', "third restart: $e") }
+    $again = (Get-Icons) -eq $arranged -and $arranged -ne $before
+    $d = "cell 3,2 in the file -> bravo shown there=$read ($first -> $moved); zulu keeps alpha's cell in the file=$kept, same places after a restart=$same; Arrange by name picked=$picked, written=$saved, same after a restart=$again ($arranged); WM_CLOSE ended it each time=$closed"
+    if ($read -and $kept -and $same -and $picked -and $saved -and $again -and $closed) { @('PASS', $d) } else { @('FAIL', $d) }
+  } finally { Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 Run-Check 'dual-engine-ui' {

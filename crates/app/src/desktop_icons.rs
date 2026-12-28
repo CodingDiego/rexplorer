@@ -46,6 +46,7 @@ use crate::ui::{self, Entry};
 const CLASS: PCWSTR = w!("RexDesktopIcons");
 const WM_DESK_CHANGE: u32 = WM_APP + 0x70;
 const TIMER_RELOAD: usize = 1;
+const TIMER_STARTED: usize = 2;
 const BG_ID: usize = 0xD35;
 
 // Own entries of the background menu (`ui::build_menu` offsets them past the shell's).
@@ -302,9 +303,15 @@ pub(crate) fn run() -> Result<()> {
         }
         set_font(hwnd, list);
         let _ = SetWindowSubclass(list, Some(list_proc), BG_ID, 0);
+        // The focus lands on the list, which has no text of its own for a screen reader.
+        let _ = rexplorer_core::access::set_name(list, tr("desk.icons_name"));
         let mut watches = Vec::new();
-        let roots = [ShellFolder::desktop().ok(), known(&FOLDERID_Desktop), known(&FOLDERID_PublicDesktop)];
-        for f in roots.iter().flatten() {
+        // A test folder that is not there ends the view here: it never falls back to the real Desktop.
+        let roots = match test_dir() {
+            Some(dir) => vec![ShellFolder::parse(&dir)?],
+            None => [desktop_root().ok(), known(&FOLDERID_Desktop), known(&FOLDERID_PublicDesktop)].into_iter().flatten().collect(),
+        };
+        for f in &roots {
             watches.extend(ChangeWatch::register(hwnd, f, WM_DESK_CHANGE));
         }
         STATE.with(|s| *s.borrow_mut() = Some(Desk { list, items: Vec::new(), keys: Vec::new(), cells: Vec::new(), _watches: watches, last_saved: String::new() }));
@@ -312,6 +319,8 @@ pub(crate) fn run() -> Result<()> {
         reload(hwnd);
         register_drop(list);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        // The shell's watch starts a moment after its registration: a file made meanwhile is announced to nobody.
+        SetTimer(Some(hwnd), TIMER_STARTED, 2000, None);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
@@ -323,6 +332,17 @@ pub(crate) fn run() -> Result<()> {
     }
     crate::source::wait_for_jobs();
     Ok(())
+}
+
+/// The folder the undocumented `REXPLORER_DESKTOP_DIR` names, shown instead of the real Desktop (tests). Redirect
+/// `APPDATA` with it: `save` else replaces the real `desktop-icons.txt`, the user's own icon positions, with this
+/// folder's.
+fn test_dir() -> Option<String> {
+    std::env::var_os("REXPLORER_DESKTOP_DIR").map(|d| d.to_string_lossy().into_owned())
+}
+
+fn desktop_root() -> Result<ShellFolder> {
+    test_dir().map_or_else(ShellFolder::desktop, |dir| ShellFolder::parse(&dir))
 }
 
 fn known(id: &windows::core::GUID) -> Option<ShellFolder> {
@@ -439,12 +459,15 @@ unsafe fn reload(hwnd: HWND) {
         SetTimer(Some(hwnd), TIMER_RELOAD, 500, None);
         return;
     }
-    let Ok(root) = ShellFolder::desktop() else { return };
+    let Ok(root) = desktop_root() else { return };
     let (show_hidden, show_protected) = { let s = Settings::load(); (s.active_profile().show_hidden, s.active_profile().show_protected) };
     // A failed enumeration changes nothing: an empty list would overwrite the saved positions.
     let Ok(all) = root.enumerate() else { return };
     let folder = |id: &windows::core::GUID| rexplorer_core::install::known_folder(id).ok().map(|p| p.display().to_string().to_lowercase());
-    let desktops: Vec<String> = [folder(&FOLDERID_Desktop), folder(&FOLDERID_PublicDesktop)].into_iter().flatten().collect();
+    let desktops: Vec<String> = match test_dir() {
+        Some(_) => vec![root.parsing_name.to_lowercase()],
+        None => [folder(&FOLDERID_Desktop), folder(&FOLDERID_PublicDesktop)].into_iter().flatten().collect(),
+    };
     let profile = folder(&FOLDERID_Profile);
     let mut items: Vec<ShellItem> = all
         .into_iter()
@@ -518,8 +541,6 @@ unsafe fn select_sent_zip(list: HWND) {
     crate::list::set_item_state(list, usize::MAX, LIST_VIEW_ITEM_STATE_FLAGS(0), both);
     crate::list::set_item_state(list, i, both, both);
     SendMessageW(list, LVM_ENSUREVISIBLE, Some(WPARAM(i)), Some(LPARAM(0)));
-    // The edit box needs the keyboard.
-    let _ = SetFocus(Some(list));
     begin_rename(list);
 }
 
@@ -535,7 +556,7 @@ unsafe fn verb_on_selection(hwnd: HWND, verb: &str, shift: bool) {
     if items.is_empty() {
         return;
     }
-    let Ok(root) = ShellFolder::desktop() else { return };
+    let Ok(root) = desktop_root() else { return };
     let refs: Vec<&ShellItem> = items.iter().collect();
     if let Ok(menu) = ContextMenu::for_items(&root, &refs, hwnd) {
         let _ = menu.invoke_verb(hwnd, verb, shift);
@@ -554,7 +575,7 @@ unsafe fn delete_selection(hwnd: HWND, shift: bool) {
     let what = if !shift && paths.len() == items.len() {
         What::Paths(paths)
     } else {
-        let Ok(root) = ShellFolder::desktop() else { return };
+        let Ok(root) = desktop_root() else { return };
         What::Items { by_folder: vec![(root.pidl, items.into_iter().map(|i| i.pidl).collect())], shift }
     };
     if !delete::start(hwnd, names, what, After::Desktop) {
@@ -564,7 +585,11 @@ unsafe fn delete_selection(hwnd: HWND, shift: bool) {
 
 /// The user's Desktop folder: the desktop root's paste and drops land there.
 fn desktop_dir() -> Option<String> {
-    known(&FOLDERID_Desktop).map(|f| f.parsing_name)
+    match test_dir() {
+        Some(dir) => ShellFolder::parse(&dir).ok(),
+        None => known(&FOLDERID_Desktop),
+    }
+    .map(|f| f.parsing_name)
 }
 
 /// What a paste into `dest` may make, read before the shell runs it.
@@ -580,7 +605,7 @@ unsafe fn paste_with(hwnd: HWND, menu: &ContextMenu, plan: Vec<undo::Sent>) {
 }
 
 unsafe fn paste(hwnd: HWND) {
-    let Ok(root) = ShellFolder::desktop() else { return };
+    let Ok(root) = desktop_root() else { return };
     // Read again while another program holds the clipboard; said, not dropped, when it never frees it.
     if dragdrop::clipboard_paths_for_paste().is_none() {
         return crate::message(hwnd, tr("err.clipboard_busy"));
@@ -593,6 +618,8 @@ unsafe fn paste(hwnd: HWND) {
 unsafe fn begin_rename(list: HWND) {
     let i = SendMessageW(list, LVM_GETNEXTITEM, Some(WPARAM(usize::MAX)), Some(LPARAM(LVNI_FOCUSED as isize))).0;
     if i >= 0 {
+        // The list opens no edit without the keyboard focus.
+        let _ = SetFocus(Some(list));
         SendMessageW(list, LVM_EDITLABELW, Some(WPARAM(i as usize)), None);
     }
 }
@@ -618,7 +645,7 @@ unsafe fn on_notify(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         LVN_ITEMACTIVATE => {
             let items = selected_items();
             let refs: Vec<&ShellItem> = items.iter().collect();
-            if let (false, Ok(root)) = (refs.is_empty(), ShellFolder::desktop()) {
+            if let (false, Ok(root)) = (refs.is_empty(), desktop_root()) {
                 // Folders open in the default file manager: the view never navigates.
                 if let Ok(menu) = ContextMenu::for_items(&root, &refs, hwnd) {
                     let _ = menu.invoke_default(hwnd);
@@ -716,7 +743,7 @@ unsafe fn begin_drag(list: HWND, nm: &NMLISTVIEW) {
     let moving = selected(list);
     let (Ok(anchor), false) = (usize::try_from(nm.iItem), moving.is_empty()) else { return };
     let items = selected_items();
-    let Ok(root) = ShellFolder::desktop() else { return };
+    let Ok(root) = desktop_root() else { return };
     let refs: Vec<&ShellItem> = items.iter().collect();
     let Ok(data) = dragdrop::data_object(&root, &refs, list) else { return };
     DRAG.with(|d| *d.borrow_mut() = Some(DragStart { start: nm.ptAction, anchor, moving }));
@@ -769,7 +796,7 @@ unsafe fn register_drop(list: HWND) {
             && *k == key {
                 return Some(t.clone());
             }
-        let root = ShellFolder::desktop().ok()?;
+        let root = desktop_root().ok()?;
         let target = match &folder_item {
             Some(it) => dragdrop::item_drop_target(&root, it, list),
             None => dragdrop::folder_drop_target(&root, list),
@@ -828,7 +855,7 @@ unsafe fn menu_for(hwnd: HWND, list: HWND, lparam: LPARAM) {
         }
     }
     let items = selected_items();
-    let Ok(root) = ShellFolder::desktop() else { return };
+    let Ok(root) = desktop_root() else { return };
     let refs: Vec<&ShellItem> = items.iter().collect();
     let menu = if refs.is_empty() { ContextMenu::for_background(&root, hwnd) } else { ContextMenu::for_items(&root, &refs, hwnd) };
     let Ok(menu) = menu else { return };
@@ -914,8 +941,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
-        WM_TIMER if wparam.0 == TIMER_RELOAD => {
-            let _ = KillTimer(Some(hwnd), TIMER_RELOAD);
+        WM_TIMER if matches!(wparam.0, TIMER_RELOAD | TIMER_STARTED) => {
+            let _ = KillTimer(Some(hwnd), wparam.0);
             reload(hwnd);
             LRESULT(0)
         }
@@ -1020,6 +1047,40 @@ mod tests {
         };
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!((sel, edit), (vec![zip.unwrap()], true), "the zip alone selected, its name being edited");
+    }
+
+    #[test]
+    #[ignore = "opens a window: run through scripts\\headless.ps1"]
+    fn dropping_an_icon_moves_it_to_the_nearest_cell() {
+        let (cells, shown, want) = unsafe {
+            let _com = ComInit::ole();
+            let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES });
+            let style = WS_POPUP | WS_VISIBLE | WINDOW_STYLE(LVS_ICON);
+            let list = CreateWindowExW(WINDOW_EX_STYLE(0), WC_LISTVIEWW, PCWSTR::null(), style, 50, 40, 900, 700, None, None, None, None).unwrap();
+            for i in 0..3 {
+                let mut text = [b'a' as u16 + i, 0];
+                let lv = LVITEMW { mask: LVIF_TEXT, iItem: i as i32, pszText: windows::core::PWSTR(text.as_mut_ptr()), ..Default::default() };
+                SendMessageW(list, LVM_INSERTITEMW, None, Some(LPARAM(&lv as *const _ as isize)));
+            }
+            let cells = vec![(0, 0), (0, 1), (0, 2)];
+            put_cells(list, &cells);
+            // No keys: `save` then writes nothing (this test runs on the user's own profile).
+            STATE.with(|s| *s.borrow_mut() = Some(Desk { list, items: Vec::new(), keys: Vec::new(), cells, _watches: Vec::new(), last_saved: String::new() }));
+            let (area, spacing, _) = metrics(list);
+            // The second icon, grabbed 10 px inside it, is dropped a little off the cell (2, 0).
+            let (from, to) = (cell_origin((0, 1), area, spacing), cell_origin((2, 0), area, spacing));
+            DRAG.with(|d| *d.borrow_mut() = Some(DragStart { start: POINT { x: from.x + 10, y: from.y + 10 }, anchor: 1, moving: vec![1] }));
+            let mut at = POINT { x: to.x + 10 + spacing.0 / 4, y: to.y + 10 + spacing.1 / 4 };
+            let _ = ClientToScreen(list, &mut at);
+            rearrange(list, POINTL { x: at.x, y: at.y });
+            DRAG.with(|d| *d.borrow_mut() = None);
+            let mut shown = POINT::default();
+            SendMessageW(list, LVM_GETITEMPOSITION, Some(WPARAM(1)), Some(LPARAM(&mut shown as *mut _ as isize)));
+            let cells = STATE.with(|s| s.borrow_mut().take()).unwrap().cells;
+            let _ = DestroyWindow(list);
+            (cells, shown, to)
+        };
+        assert_eq!((cells, shown), (vec![(0, 0), (2, 0), (0, 2)], want));
     }
 
     fn rect(l: i32, t: i32, r: i32, b: i32) -> RECT {
