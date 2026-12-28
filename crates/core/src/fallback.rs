@@ -13,6 +13,13 @@ pub fn explorer_exe() -> PathBuf {
     PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("explorer.exe")
 }
 
+/// `System32`, as Windows says, not the environment.
+pub fn system_dir() -> PathBuf {
+    let mut buf = [0u16; 260];
+    let n = unsafe { windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if n > 0 && n < buf.len() { String::from_utf16_lossy(&buf[..n]).into() } else { r"C:\Windows\System32".into() }
+}
+
 /// Opens a folder in Windows Explorer. Accepts paths and `::{CLSID}` parsing names alike. A name with a quote or a
 /// control character is refused: it would end the quoted argument and add Explorer arguments of its own. So is text
 /// that names a link (`folder::is_place_name`): Explorer would start its program. Explorer also runs a file it is

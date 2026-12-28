@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::ptr;
 
-use windows::Win32::Foundation::{HWND, LPARAM, PROPERTYKEY, RPC_E_WRONG_THREAD};
+use windows::Win32::Foundation::{FVE_E_LOCKED_VOLUME, HWND, LPARAM, PROPERTYKEY, RPC_E_WRONG_THREAD};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_DWORD, RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
 };
@@ -473,6 +473,47 @@ pub fn windows_may_ask(code: windows::core::HRESULT) -> bool {
     [5u32, 86, 1326, 1201, 2250].iter().any(|&e| code == windows::core::HRESULT::from_win32(e))
 }
 
+/// Whether the file system refused because BitLocker holds the volume locked: FindFirstFile then fails with
+/// FVE_E_LOCKED_VOLUME itself, not with a Win32 code (its text, seen on the hosted probe of 2026-12-28).
+pub fn is_locked(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(FVE_E_LOCKED_VOLUME.0)
+}
+
+/// The root of the drive `path` is on (`R:\`), when that drive is the locked volume; None for a volume mounted in a
+/// folder of another drive, which Windows' unlock prompt does not take. `read` lists a folder.
+pub fn locked_drive(path: &str, read: impl Fn(&str) -> std::io::Result<()>) -> Option<String> {
+    let root = path.get(..3).filter(|r| matches!(r.as_bytes(), [d, b':', b'\\'] if d.is_ascii_alphabetic()))?;
+    read(root).is_err_and(|e| is_locked(&e)).then(|| root.to_string())
+}
+
+/// Windows' own unlock prompt for the drive `root` (from `locked_drive`), and waits until it closes. Whether it ran, not
+/// whether the drive is unlocked. The command is the one Windows registers for the drive menu's "Unlock Drive"
+/// (`HKLM\SOFTWARE\Classes\Drive\shell\unlock-bde\command`: `%SystemRoot%\System32\bdeunlock.exe %1`), started by its
+/// full path, so a verb of that name under HKCU plays no part. False at once while the drive's prompt is still open. Not
+/// for a window's thread.
+pub fn unlock_drive(root: &str) -> bool {
+    one_prompt(root, || std::process::Command::new(crate::fallback::system_dir().join("bdeunlock.exe")).arg(root).status().is_ok())
+}
+
+/// Runs `prompt` for the drive `root` unless one runs for it already, in any window of the process; false then.
+fn one_prompt(root: &str, prompt: impl FnOnce() -> bool) -> bool {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    // One bit for each drive letter.
+    static OPEN: AtomicU32 = AtomicU32::new(0);
+    struct Closed(u32);
+    impl Drop for Closed {
+        fn drop(&mut self) {
+            OPEN.fetch_and(!self.0, Ordering::Relaxed);
+        }
+    }
+    let bit = 1 << (root.bytes().next().unwrap_or(0) & 31);
+    if OPEN.fetch_or(bit, Ordering::Relaxed) & bit != 0 {
+        return false;
+    }
+    let _closed = Closed(bit);
+    prompt()
+}
+
 /// `\\server\share` of a UNC place name; None for anything else (`\\?\`, `\\.\`, a server alone, a path, text that
 /// `is_place_name` refuses).
 pub fn share_of(name: &str) -> Option<&str> {
@@ -710,6 +751,37 @@ mod tests {
     }
 
     #[test]
+    fn a_locked_drive_is_told_by_the_error_of_its_root() {
+        use std::io::Error;
+        let locked = || Error::from_raw_os_error(FVE_E_LOCKED_VOLUME.0);
+        assert!(is_locked(&locked()));
+        // ERROR_ACCESS_DENIED, ERROR_NOT_READY, ERROR_PATH_NOT_FOUND
+        assert!([5, 21, 3].into_iter().all(|c| !is_locked(&Error::from_raw_os_error(c))));
+        let r_locked = |p: &str| if p == r"R:\" { Err(locked()) } else { Ok(()) };
+        assert_eq!(locked_drive(r"R:\", r_locked).as_deref(), Some(r"R:\"));
+        assert_eq!(locked_drive(r"R:\docs\a", r_locked).as_deref(), Some(r"R:\"));
+        assert_eq!(locked_drive(r"C:\mnt\locked", r_locked), None, "a volume mounted in a folder: C: is not locked");
+        assert_eq!(locked_drive(r"R:\", |_| Err(Error::from_raw_os_error(5))), None, "refused, not locked");
+        // Nothing but a drive root is ever read, and so handed to the prompt.
+        for not in [r"\\srv\share", r"\\?\R:\", "R:", "R:x", "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", "", "é:\\"] {
+            assert_eq!(locked_drive(not, |p| panic!("{p}")), None, "{not}");
+        }
+    }
+
+    #[test]
+    fn a_drive_has_one_unlock_prompt_at_a_time() {
+        let mut second = Vec::new();
+        assert!(one_prompt(r"R:\", || {
+            second = [r"R:\", r"r:\", r"S:\"].map(|d| one_prompt(d, || true)).to_vec();
+            true
+        }));
+        assert_eq!(second, [false, false, true], "another drive has its own");
+        assert!(!one_prompt(r"R:\", || false), "it could not be started");
+        let _ = std::panic::catch_unwind(|| one_prompt(r"R:\", || panic!("on purpose")));
+        assert!(one_prompt(r"R:\", || true), "free again after each");
+    }
+
+    #[test]
     fn text_that_names_a_link_is_not_a_place() {
         // Judged on the text only: nothing here is parsed or started.
         for bad in [
@@ -806,6 +878,7 @@ mod tests {
             ("app/src/instance.rs", "ShellExecute", 2),    // the terminal by its full path; a file extracted from an archive
             ("app/src/main.rs", "open_in_explorer(", 2),   // the tab shown (Ctrl+Shift+E); --recover after ShellFolder::parse
             ("app/src/main.rs", "run_explorer(", 1),       // --recover with no place: Explorer's own start
+            ("app/src/nav.rs", "unlock_drive(", 1),        // Windows' bdeunlock.exe, with a drive root and nothing else
             ("app/src/source.rs", "open_in_explorer(", 1), // a loaded place the embedded view could not show
             ("app/src/updates.rs", "ShellExecute", 1),     // the fixed release page
             ("core/src/browser.rs", "BrowseToIDList(", 1), // a loaded place (Source::Browser)
@@ -820,7 +893,7 @@ mod tests {
                 let text = std::fs::read_to_string(entry.path()).unwrap();
                 let code = text.split("mod tests {").next().unwrap_or("");
                 let name = format!("{dir}/{}", entry.file_name().to_string_lossy());
-                for word in ["ShellExecute", "open_in_explorer(", "run_explorer(", "BrowseToIDList(", "shell_open("] {
+                for word in ["ShellExecute", "open_in_explorer(", "run_explorer(", "BrowseToIDList(", "shell_open(", "unlock_drive("] {
                     let calls = code
                         .lines()
                         .map(str::trim_start)
