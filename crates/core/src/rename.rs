@@ -230,19 +230,25 @@ const MAX_PATH_LEN: usize = 259;
 /// The new name of each of `items` under `rules`, and what stops each. `taken`: the names (lowercase) each folder
 /// (lowercase path) holds now.
 pub fn preview(items: &[Item], rules: &Rules, taken: &HashMap<String, HashSet<String>>) -> Preview {
+    let at = std::time::Instant::now();
+    preview_timed(items, rules, taken, || at.elapsed())
+}
+
+/// `preview`, its `BUDGET` measured by `clock`.
+fn preview_timed(items: &[Item], rules: &Rules, taken: &HashMap<String, HashSet<String>>, clock: impl Fn() -> std::time::Duration) -> Preview {
     let (regex, bad_regex) = match compile(rules) {
         Ok(r) => (r, None),
         Err(e) => (None, Some(e)),
     };
     let names_ext = rules.pattern.contains("{ext}");
-    let started = std::time::Instant::now();
+    let started = clock();
     let mut slow = false;
     let mut rows: Vec<Row> = items
         .iter()
         .enumerate()
         .map(|(i, it)| {
             let (old, dir) = split_path(&it.path);
-            slow = slow || started.elapsed() > BUDGET;
+            slow = slow || clock() - started > BUDGET;
             if slow {
                 return Row { changed: false, new: old.to_string(), problem: None };
             }
@@ -568,8 +574,19 @@ mod tests {
         }
     }
 
+    /// The processor time this thread has used, user and kernel.
+    fn thread_time() -> std::time::Duration {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let (mut made, mut ended, mut kernel, mut user) = <(FILETIME, FILETIME, FILETIME, FILETIME)>::default();
+        unsafe { GetThreadTimes(GetCurrentThread(), &mut made, &mut ended, &mut kernel, &mut user) }.unwrap();
+        let ticks = |t: FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
+        std::time::Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
+    }
+
     /// The budget is for input built to be slow: 100,000 ordinary names with a plain Find (ignoring case, the default)
-    /// and with an everyday expression come nowhere near it.
+    /// and with an everyday expression come nowhere near it. Measured in this thread's own processor time: what other
+    /// programs take of the machine is not the preview's cost.
     #[test]
     fn a_hundred_thousand_ordinary_names_are_never_cut_short() {
         // A debug build is several times slower: the budget is the release build's.
@@ -582,10 +599,11 @@ mod tests {
             Rules { find: "holiday".into(), replace: "Trip".into(), ..Default::default() },
             Rules { find: r"^(.+?), summer (\d{4}), .*?(\d+)$".into(), replace: "$2 $1 $3".into(), regex: true, ..Default::default() },
         ] {
-            let at = std::time::Instant::now();
-            let p = preview(&it, &r, &HashMap::new());
-            println!("{:?} for 100,000 names, find {:?}", at.elapsed(), r.find);
-            assert!(!p.slow && p.ok(), "{:?} for {:?}", at.elapsed(), r.find);
+            let at = thread_time();
+            let p = preview_timed(&it, &r, &HashMap::new(), thread_time);
+            let took = thread_time() - at;
+            println!("{took:?} for 100,000 names, find {:?}", r.find);
+            assert!(!p.slow && p.ok(), "{took:?} for {:?}", r.find);
         }
     }
 

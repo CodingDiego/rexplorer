@@ -72,6 +72,8 @@ impl Worker {
         let thread = Arc::new(AtomicU32::new(0));
         let tid = thread.clone();
         let _handle = std::thread::spawn(move || {
+            // Not in tests: a busy machine gives a background thread no processor for many seconds.
+            #[cfg(not(test))]
             crate::ui::background_priority();
             let _com = rexplorer_core::com::ComInit::sta();
             // The queue exists before the id is published, so the first wake-up post cannot fail.
@@ -595,7 +597,7 @@ unsafe fn paint(app: *mut App, hwnd: HWND) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     /// A message-only window of the calling thread, titled with its id: the worker of a test build has one.
     pub(super) fn message_window() -> HWND {
@@ -607,16 +609,36 @@ pub(crate) mod tests {
         unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), PCWSTR::null(), WS_OVERLAPPEDWINDOW, 0, 0, 80, 60, None, None, None, None) }.unwrap()
     }
 
-    /// Waits up to 5 s for the worker's rows for `to`.
-    fn rows_for(to: HWND) -> Option<(u64, Vec<Row>)> {
-        let end = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < end {
-            if let Some(r) = ROWS.take(to) {
-                return Some(r);
+    /// Counts the listings (the worker's job) that a thread beside the worker gets done, until the count is dropped.
+    fn listings() -> Arc<AtomicU32> {
+        let done = Arc::new(AtomicU32::new(0));
+        let count = done.clone();
+        std::thread::spawn(move || {
+            let _com = rexplorer_core::com::ComInit::sta();
+            while Arc::strong_count(&count) > 1 {
+                std::thread::sleep(Duration::from_millis(10));
+                model::address(r"C:\Win");
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        done
+    }
+
+    /// Waits for `done` until 200 more of `listings` are done, not for a time: a busy machine holds both back.
+    fn wait_for(listings: &AtomicU32, mut done: impl FnMut() -> bool) -> bool {
+        let end = listings.load(Ordering::SeqCst) + 200;
+        while listings.load(Ordering::SeqCst) < end {
+            if done() {
+                return true;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        None
+        false
+    }
+
+    /// Whether the worker's rows for `popup` are queued: its message comes after them. Takes the message.
+    fn rows_came(popup: HWND) -> bool {
+        unsafe { PeekMessageW(&mut MSG::default(), Some(popup), WM_ROWS, WM_ROWS, PM_REMOVE) }.as_bool()
     }
 
     #[test]
@@ -625,30 +647,27 @@ pub(crate) mod tests {
         // plain channel read, the send would time out.
         let _com = rexplorer_core::com::ComInit::sta();
         let popup = window();
+        let beside = listings();
         let mut w = Worker::start(popup.0 as isize);
         w.send((1, r"C:\Win".into()));
-        let (n, rows) = rows_for(popup).expect("rows for the first request");
+        assert!(wait_for(&beside, || rows_came(popup)), "rows for the first request");
+        let (n, rows) = ROWS.take(popup).unwrap();
         assert!(n == 1 && rows.iter().any(|r| r.text.eq_ignore_ascii_case(r"C:\Windows") && r.origin == Origin::Path), "{rows:?}");
         let tid = w.thread.load(Ordering::SeqCst);
         let title = HSTRING::from(format!("rexplorer-suggest-pump-{tid}"));
         let own = unsafe { FindWindowExW(Some(HWND_MESSAGE), None, w!("STATIC"), &title) }.expect("the worker's own window");
         std::thread::sleep(Duration::from_millis(200));
-        let mut out = 0usize;
-        let answered = unsafe { SendMessageTimeoutW(own, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 2000, Some(&mut out)) };
-        assert_ne!(answered.0, 0, "the idle worker answers a sent message");
+        let answers = || unsafe { SendMessageTimeoutW(own, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 100, None) }.0 != 0;
+        assert!(wait_for(&beside, answers), "the idle worker answers a sent message");
         // Torn down with rows still queued: the worker ends and the queue is empty.
         let handle = w.handle.take().unwrap();
         w.send((2, r"C:\Win".into()));
-        std::thread::sleep(Duration::from_millis(300));
+        assert!(wait_for(&beside, || rows_came(popup)), "rows for the second request");
         let mut s = Suggest { worker: Some(w), acc: Some(access::Server::new(popup)), ..Default::default() };
         teardown(&mut s, popup);
         assert!(s.worker.is_none() && s.acc.is_none());
         assert!(ROWS.take(popup).is_none(), "nothing left queued for the popup");
-        let end = Instant::now() + Duration::from_secs(5);
-        while !handle.is_finished() && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(handle.is_finished(), "the worker ends");
+        assert!(wait_for(&beside, || handle.is_finished()), "the worker ends");
         let _ = unsafe { DestroyWindow(popup) };
     }
 
