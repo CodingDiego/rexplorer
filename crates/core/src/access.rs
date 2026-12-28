@@ -827,13 +827,24 @@ mod tests {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
-    fn window() -> HWND {
+    /// Ends the test's window with the test, a failed one too: a thread that is ending still answers messages (COM pumps
+    /// them) after its thread-locals are gone, and one that reached `proc` then would abort every test, reporting none.
+    struct Ends(HWND);
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            let _ = unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    /// Call after ComInit, so that the window ends first.
+    fn window() -> (HWND, Ends) {
         unsafe {
             let wc = WNDCLASSW { lpfnWndProc: Some(proc), lpszClassName: w!("RexAccTest"), ..Default::default() };
             RegisterClassW(&wc);
             TREE.with(|t| *t.borrow_mut() = Some(test_tree()));
             INVOKED.with(|v| v.borrow_mut().clear());
-            CreateWindowExW(WINDOW_EX_STYLE(0), w!("RexAccTest"), w!("t"), WS_POPUP, 100, 100, 300, 200, None, None, None, None).unwrap()
+            let h = CreateWindowExW(WINDOW_EX_STYLE(0), w!("RexAccTest"), w!("t"), WS_POPUP, 100, 100, 300, 200, None, None, None, None).unwrap();
+            (h, Ends(h))
         }
     }
 
@@ -880,7 +891,7 @@ mod tests {
     #[test]
     fn answers_wm_getobject_with_the_items() {
         let _com = ComInit::sta();
-        let h = window();
+        let (h, _end) = window();
         let acc = object(h).unwrap();
         assert_eq!(unsafe { acc.accChildCount() }.unwrap(), 4);
         assert_eq!(["Alpha", "Beta", "Gamma", "Hidden"], [1, 2, 3, 4].map(|n| name(&acc, n)));
@@ -928,7 +939,7 @@ mod tests {
     #[test]
     fn navigation_and_hit_testing() {
         let _com = ComInit::sta();
-        let h = window();
+        let (h, _end) = window();
         let acc = object(h).unwrap();
         // A child comes back as its own object (VT_DISPATCH), the window's object itself as CHILDID_SELF.
         let which = |v: VARIANT| match v.vt() {
@@ -969,7 +980,7 @@ mod tests {
     #[test]
     fn bad_child_ids_are_invalid_arg() {
         let _com = ComInit::sta();
-        let h = window();
+        let (h, _end) = window();
         let acc = object(h).unwrap();
         for v in [id(5), id(-1), VARIANT::from("x")] {
             assert_eq!(unsafe { acc.get_accName(&v) }.unwrap_err().code(), E_INVALIDARG);
@@ -987,7 +998,7 @@ mod tests {
     fn an_item_object_answers_iaccessible2_group_position() {
         use windows::Win32::System::Com::{CoTaskMemFree, IServiceProvider};
         let _com = ComInit::sta();
-        let h = window();
+        let (h, _end) = window();
         let mut t = test_tree();
         t.items = [("A", ROLE_SYSTEM_LISTITEM), ("B", ROLE_SYSTEM_LISTITEM), ("C", ROLE_SYSTEM_LISTITEM), ("New", ROLE_SYSTEM_PUSHBUTTON)]
             .map(|(name, role)| Item { name: name.into(), role, rect: rc(0, 0, 10, 10), ..Default::default() })
@@ -1041,7 +1052,7 @@ mod tests {
     #[test]
     fn default_action_is_posted_and_refused_when_unavailable() {
         let _com = ComInit::sta();
-        let h = window();
+        let (h, _end) = window();
         let acc = object(h).unwrap();
         assert_eq!(unsafe { acc.get_accDefaultAction(&id(1)) }.unwrap().to_string(), "Open");
         assert_eq!(unsafe { acc.get_accDefaultAction(&id(0)) }.unwrap_err().code(), DISP_E_MEMBERNOTFOUND);
@@ -1063,7 +1074,7 @@ mod tests {
     #[test]
     fn a_held_object_outlives_the_window() {
         let _com = ComInit::sta();
-        let h = window();
+        let (h, _end) = window();
         let acc = object(h).unwrap();
         let saved = TREE.with(|t| t.borrow_mut().take());
         assert_eq!(unsafe { acc.accChildCount() }.unwrap_err().code(), CO_E_OBJNOTCONNECTED);
@@ -1080,7 +1091,7 @@ mod tests {
     fn another_thread_gets_a_proxy_to_the_window_thread() {
         use windows::Win32::System::Com::IAgileObject;
         let _com = ComInit::sta();
-        let h = window();
+        let (h, _end) = window();
         let target = h.0 as isize;
         let (tx, rx) = std::sync::mpsc::channel();
         let (go_tx, go) = std::sync::mpsc::channel::<()>();
@@ -1122,7 +1133,7 @@ mod tests {
     #[test]
     fn only_our_own_send_of_a_pointer_message_is_read() {
         let _c = ComInit::sta();
-        let h = window();
+        let (h, _end) = window();
         REFUSED.with(|r| r.set(0));
         // Ours: filled.
         let mut tree = Tree::default();
@@ -1185,7 +1196,7 @@ mod tests {
     fn a_uia_client_reads_position_in_set() {
         let _one = ONE_CLIENT.lock().unwrap_or_else(|e| e.into_inner());
         let _com = ComInit::sta();
-        let h = window();
+        let (h, _end) = window();
         let mut t = test_tree();
         t.items = [("A", ROLE_SYSTEM_LISTITEM), ("B", ROLE_SYSTEM_LISTITEM), ("C", ROLE_SYSTEM_LISTITEM), ("New", ROLE_SYSTEM_PUSHBUTTON)]
             .map(|(name, role)| Item { name: name.into(), role, rect: rc(0, 0, 10, 10), ..Default::default() })
@@ -1217,36 +1228,55 @@ mod tests {
         unsafe { DestroyWindow(h).unwrap() };
     }
 
+    /// Tells what it hears from one window (its handle).
     #[implement(IUIAutomationEventHandler, IUIAutomationFocusChangedEventHandler, IUIAutomationStructureChangedEventHandler, IUIAutomationPropertyChangedEventHandler)]
-    struct Heard(std::sync::mpsc::Sender<String>);
+    struct Heard(isize, std::sync::mpsc::Sender<String>);
+
+    impl Heard {
+        fn tell(&self, kind: &str, e: windows::core::Ref<IUIAutomationElement>, more: &str) -> Result<()> {
+            let e = e.ok()?;
+            // Focus events come from the whole desktop: the taskbar, other programs, other tests.
+            if window_of(e)? == self.0 as i32 {
+                let _ = self.1.send(format!("{kind} {}{more}", unsafe { e.CurrentName()? }));
+            }
+            Ok(())
+        }
+    }
+
+    /// The window an element is in: the second number of its runtime id, after UI Automation's mark for a window.
+    fn window_of(e: &IUIAutomationElement) -> Result<i32> {
+        use windows::Win32::System::Ole::{SafeArrayDestroy, SafeArrayGetElement};
+        let mut hwnd = 0i32;
+        unsafe {
+            let id = e.GetRuntimeId()?;
+            let read = SafeArrayGetElement(id, &1, &mut hwnd as *mut i32 as _);
+            SafeArrayDestroy(id)?;
+            read.map(|_| hwnd)
+        }
+    }
 
     #[allow(non_snake_case)]
     impl IUIAutomationEventHandler_Impl for Heard_Impl {
         fn HandleAutomationEvent(&self, e: windows::core::Ref<IUIAutomationElement>, id: UIA_EVENT_ID) -> Result<()> {
-            let kind = if id == UIA_SelectionItem_ElementSelectedEventId { "selected" } else { "live" };
-            let _ = self.0.send(format!("{kind} {}", unsafe { e.ok()?.CurrentName()? }));
-            Ok(())
+            self.tell(if id == UIA_SelectionItem_ElementSelectedEventId { "selected" } else { "live" }, e, "")
         }
     }
     #[allow(non_snake_case)]
     impl IUIAutomationFocusChangedEventHandler_Impl for Heard_Impl {
         fn HandleFocusChangedEvent(&self, e: windows::core::Ref<IUIAutomationElement>) -> Result<()> {
-            let _ = self.0.send(format!("focus {}", unsafe { e.ok()?.CurrentName()? }));
-            Ok(())
+            self.tell("focus", e, "")
         }
     }
     #[allow(non_snake_case)]
     impl IUIAutomationStructureChangedEventHandler_Impl for Heard_Impl {
         fn HandleStructureChangedEvent(&self, e: windows::core::Ref<IUIAutomationElement>, _: StructureChangeType, _: *const windows::Win32::System::Com::SAFEARRAY) -> Result<()> {
-            let _ = self.0.send(format!("structure {}", unsafe { e.ok()?.CurrentName()? }));
-            Ok(())
+            self.tell("structure", e, "")
         }
     }
     #[allow(non_snake_case)]
     impl IUIAutomationPropertyChangedEventHandler_Impl for Heard_Impl {
         fn HandlePropertyChangedEvent(&self, e: windows::core::Ref<IUIAutomationElement>, _: UIA_PROPERTY_ID, v: &VARIANT) -> Result<()> {
-            let _ = self.0.send(format!("name {} {}", unsafe { e.ok()?.CurrentName()? }, BSTR::try_from(v)?));
-            Ok(())
+            self.tell("name", e, &format!(" {}", BSTR::try_from(v)?))
         }
     }
 
@@ -1279,7 +1309,7 @@ mod tests {
         use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
         let _one = ONE_CLIENT.lock().unwrap_or_else(|e| e.into_inner());
         let _com = ComInit::sta();
-        let h = window();
+        let (h, _end) = window();
         TREE.with(|x| x.borrow_mut().as_mut().unwrap().items[0].expands = true);
         assert!(unsafe { UiaHasServerSideProvider(h) }.as_bool());
         let target = h.0 as isize;
@@ -1329,7 +1359,7 @@ mod tests {
                 let expand: IUIAutomationExpandCollapsePattern = kids[0].GetCurrentPatternAs(UIA_ExpandCollapsePatternId).unwrap();
                 assert_eq!(expand.CurrentExpandCollapseState().unwrap(), ExpandCollapseState_Collapsed);
                 expand.Expand().unwrap();
-                let hear = ComObject::new(Heard(tx));
+                let hear = ComObject::new(Heard(target, tx));
                 let events: IUIAutomationEventHandler = hear.to_interface();
                 u.AddFocusChangedEventHandler(None, &hear.to_interface::<IUIAutomationFocusChangedEventHandler>()).unwrap();
                 for id in [UIA_SelectionItem_ElementSelectedEventId, UIA_LiveRegionChangedEventId] {
@@ -1359,6 +1389,17 @@ mod tests {
         wait(&|| ready.try_recv().is_ok());
         pump();
         assert_eq!(INVOKED.with(|v| v.borrow().clone()), [0, 1001, 2000], "Invoke on Alpha, Select on Beta, Expand on Alpha; nothing on the disabled one");
+        // Another window takes the focus meanwhile, as the taskbar does on a hosted runner: not this window's event.
+        let (stay, stop) = std::sync::mpsc::channel::<()>();
+        let other = std::thread::spawn(move || {
+            let _com = ComInit::sta();
+            let (o, _end) = window();
+            while stop.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty) {
+                event(EVENT_OBJECT_FOCUS, o, None);
+                pump();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
         let hook = unsafe { SetWinEventHook(EVENT_OBJECT_FOCUS, EVENT_OBJECT_FOCUS, None, Some(count_event), std::process::id(), GetCurrentThreadId(), WINEVENT_OUTOFCONTEXT) };
         for (ev, item, want) in [
             (EVENT_OBJECT_FOCUS, Some(1), "focus Beta"),
@@ -1377,6 +1418,8 @@ mod tests {
         pump();
         let _ = unsafe { UnhookWinEvent(hook) };
         assert_eq!((heard.try_recv().ok(), WIN_EVENTS.get()), (None, 1), "each event once, for either kind of client");
+        drop(stay);
+        other.join().unwrap();
         TREE.with(|x| x.borrow_mut().as_mut().unwrap().items.remove(0));
         go_tx.send(()).unwrap();
         wait(&|| ready.try_recv().is_ok());
