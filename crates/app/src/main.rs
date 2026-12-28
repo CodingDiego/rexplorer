@@ -962,6 +962,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_ENTERMENULOOP | WM_EXITMENULOOP => {
             (*app).in_menu = msg == WM_ENTERMENULOOP;
+            if msg == WM_EXITMENULOOP {
+                rexplorer_core::access::menu_closed();
+            }
             list::repaint_states(app);
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }

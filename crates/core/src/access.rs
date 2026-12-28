@@ -1,7 +1,9 @@
-//! MSAA (IAccessible) for the custom-drawn controls. One shared object per control window, plus one object per item
-//! that a client asks for (get_accChild); the control answers two private messages, so no object holds a pointer into
-//! the control's state. Item objects also answer IAccessible2 (QueryService), whose groupPosition is how NVDA reads
+//! MSAA (IAccessible) for the custom-drawn controls, and UI Automation (`uia`) over the same items. One shared MSAA
+//! object per control window, plus one per item that a client asks for (get_accChild); the control answers two private
+//! messages, so no object holds a pointer into the control's state. Item objects also answer IAccessible2
+//! (QueryService), whose groupPosition is how NVDA reads
 //! "3 of 15" from an MSAA program: it never reads UI Automation's PositionInSet for a window without a native provider.
+//! In a window with one it reads UI Automation alone and drops the window's WinEvents, so `event` raises both kinds.
 use std::cell::Cell;
 
 use windows::Win32::Foundation::{
@@ -20,15 +22,22 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::Controls::{STATE_SYSTEM_FOCUSABLE, STATE_SYSTEM_INVISIBLE, STATE_SYSTEM_OFFSCREEN, STATE_SYSTEM_UNAVAILABLE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetWindowRect, IsChild, IsWindowVisible, OBJID_CLIENT, OBJID_WINDOW, PostMessageW, STATE_SYSTEM_FOCUSED,
+    GA_ROOT, GetAncestor, GetClientRect, GetWindowRect, IsChild, IsWindowVisible, OBJID_CLIENT, OBJID_WINDOW, PostMessageW, STATE_SYSTEM_FOCUSED,
     STATE_SYSTEM_SELECTED, SendMessageW, WM_APP,
 };
 use windows::core::{BOOL, BSTR, ComObject, GUID, HRESULT, IUnknown, IUnknownImpl, Interface, Result, implement};
+
+mod uia;
+pub use uia::menu_closed;
 
 /// Sent by the object; lparam = *mut Tree to fill. The control returns LRESULT(1) when it filled it.
 pub const WM_ACC_ITEMS: u32 = WM_APP + 0x3F00;
 /// Posted by accDoDefaultAction; wparam = item index (0-based). The control does what a click on it does.
 pub const WM_ACC_INVOKE: u32 = WM_APP + 0x3F01;
+/// Posted by UI Automation's Expand on an item that `expands`; wparam as above. The control opens the item's menu.
+pub const WM_ACC_EXPAND: u32 = WM_APP + 0x3F02;
+/// Posted by UI Automation's Select; wparam as above. The control selects the item, and it alone.
+pub const WM_ACC_SELECT: u32 = WM_APP + 0x3F03;
 
 #[derive(Default)]
 pub struct Tree {
@@ -51,6 +60,8 @@ pub struct Item {
     pub action: &'static str,
     /// "" = none, e.g. "Alt+Left".
     pub shortcut: String,
+    /// It has a menu that WM_ACC_EXPAND opens (UI Automation's ExpandCollapse; MSAA reads the state bits).
+    pub expands: bool,
 }
 
 /// One per control window, owned by the control's State. Clients and the item objects they hold keep the object
@@ -65,7 +76,11 @@ impl Server {
         Server(ComObject::new(Accessible { hwnd: Cell::new(hwnd), item: None, was: Default::default() }), annotate(hwnd).ok())
     }
 
-    pub fn answer(&self, wparam: WPARAM) -> LRESULT {
+    /// The answer to a WM_GETOBJECT that `is_object` (or `is_client`) let through.
+    pub fn answer(&self, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if uia::is_root(lparam) {
+            return uia::answer(self.0.hwnd.get(), wparam, lparam);
+        }
         unsafe { LresultFromObject(&IAccessible::IID, wparam, &self.0.to_interface::<IAccessible>()) }
     }
 }
@@ -73,6 +88,7 @@ impl Server {
 impl Drop for Server {
     // Clients may keep the object after the window is gone: cut the window link and the remote proxies.
     fn drop(&mut self) {
+        uia::gone(self.0.hwnd.get());
         if let Some((svc, sets)) = &self.1 {
             let _ = unsafe { svc.ClearHwndProps(self.0.hwnd.get(), OBJID_CLIENT.0 as u32, 0, &SET_PROPS) };
             let _ = unsafe { CoDisconnectObject(sets, None) };
@@ -111,13 +127,24 @@ pub fn is_client(lparam: LPARAM) -> bool {
     lparam.0 as u32 as i32 == OBJID_CLIENT.0
 }
 
+/// Whether WM_GETOBJECT asks for the MSAA object or for the UI Automation provider.
+pub fn is_object(lparam: LPARAM) -> bool {
+    is_client(lparam) || uia::is_root(lparam)
+}
+
 pub fn child_id(item: Option<usize>) -> i32 {
     item.map_or(0, |i| i as i32 + 1)
 }
 
+/// `event` for a control that answers no UI Automation provider (`is_client`): the WinEvent alone, the tree not read.
+pub fn win_event(event: u32, hwnd: HWND, item: Option<usize>) {
+    unsafe { NotifyWinEvent(event, hwnd, OBJID_CLIENT.0, child_id(item)) };
+}
+
 /// Call after the state change is complete, never inside a borrow of the control's State.
 pub fn event(event: u32, hwnd: HWND, item: Option<usize>) {
-    unsafe { NotifyWinEvent(event, hwnd, OBJID_CLIENT.0, child_id(item)) };
+    win_event(event, hwnd, item);
+    uia::raise(event, hwnd, item);
 }
 
 /// Has a screen reader read `item`'s name without moving its focus there: NVDA speaks the name of an MSAA object on
@@ -325,6 +352,31 @@ impl Accessible {
     }
 }
 
+/// Where item `item` of `hwnd` (None: the control itself) is on screen.
+fn place(hwnd: HWND, t: &Tree, item: Option<usize>) -> Result<RECT> {
+    let Some(i) = item else {
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut r)? };
+        return Ok(r);
+    };
+    let r = t.items[i].rect;
+    let (mut p, mut q) = (POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.top });
+    let _ = unsafe { (ClientToScreen(hwnd, &mut p), ClientToScreen(hwnd, &mut q)) };
+    // A mirrored (right-to-left) window's client left is the item's screen right.
+    let x = p.x.min(q.x);
+    Ok(RECT { left: x, top: p.y, right: x + r.right - r.left, bottom: p.y + r.bottom - r.top })
+}
+
+/// The shown item under screen point (x, y).
+fn item_at(hwnd: HWND, t: &Tree, x: i32, y: i32) -> Option<usize> {
+    let mut p = POINT { x, y };
+    let _ = unsafe { ScreenToClient(hwnd, &mut p) };
+    t.items.iter().position(|it| {
+        let r = it.rect;
+        it.state & STATE_SYSTEM_INVISIBLE.0 == 0 && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+    })
+}
+
 /// Whether the keyboard is on the control's items: in its window, or in a child window that drives them (the
 /// command palette's search box moves the highlighted row and keeps the focus).
 fn items_focused(hwnd: HWND) -> bool {
@@ -504,25 +556,12 @@ impl IAccessible_Impl for Accessible_Impl {
 
     fn accLocation(&self, pxleft: *mut i32, pytop: *mut i32, pcxwidth: *mut i32, pcyheight: *mut i32, varchild: &VARIANT) -> Result<()> {
         let (hwnd, t) = self.tree()?;
-        let (x, y, w, h) = match self.kid(varchild, t.items.len())? {
-            None => {
-                let mut r = RECT::default();
-                unsafe { GetWindowRect(hwnd, &mut r)? };
-                (r.left, r.top, r.right - r.left, r.bottom - r.top)
-            }
-            Some(i) => {
-                let r = t.items[i].rect;
-                let (mut p, mut q) = (POINT { x: r.left, y: r.top }, POINT { x: r.right, y: r.top });
-                let _ = unsafe { (ClientToScreen(hwnd, &mut p), ClientToScreen(hwnd, &mut q)) };
-                // A mirrored (right-to-left) window's client left is the item's screen right.
-                (p.x.min(q.x), p.y, r.right - r.left, r.bottom - r.top)
-            }
-        };
+        let r = place(hwnd, &t, self.kid(varchild, t.items.len())?)?;
         unsafe {
-            *pxleft = x;
-            *pytop = y;
-            *pcxwidth = w;
-            *pcyheight = h;
+            *pxleft = r.left;
+            *pytop = r.top;
+            *pcxwidth = r.right - r.left;
+            *pcyheight = r.bottom - r.top;
         }
         Ok(())
     }
@@ -556,12 +595,7 @@ impl IAccessible_Impl for Accessible_Impl {
         if xleft < wr.left || xleft >= wr.right || ytop < wr.top || ytop >= wr.bottom {
             return empty();
         }
-        let mut p = POINT { x: xleft, y: ytop };
-        let _ = unsafe { ScreenToClient(hwnd, &mut p) };
-        let hit = t.items.iter().position(|it| {
-            let r = it.rect;
-            it.state & STATE_SYSTEM_INVISIBLE.0 == 0 && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
-        });
+        let hit = item_at(hwnd, &t, xleft, ytop);
         match &self.item {
             None => Ok(match hit {
                 Some(i) => VARIANT::from(item_object(self.to_object(), &t, i)?),
@@ -576,7 +610,7 @@ impl IAccessible_Impl for Accessible_Impl {
         let (hwnd, t) = self.tree()?;
         match self.kid(varchild, t.items.len())? {
             Some(i) if self.item.is_some() && (t.items[i].name.as_str(), t.items[i].role) != (self.was.0.as_str(), self.was.1) => Err(CO_E_OBJNOTCONNECTED.into()),
-            Some(i) if !t.items[i].action.is_empty() && t.items[i].state & STATE_SYSTEM_UNAVAILABLE.0 == 0 => {
+            Some(i) if !t.items[i].action.is_empty() && t.items[i].state & STATE_SYSTEM_UNAVAILABLE.0 == 0 && takes_input(hwnd) => {
                 // Posted, never sent: a click can open a menu or a modal loop and would block the client's call.
                 unsafe { PostMessageW(Some(hwnd), WM_ACC_INVOKE, WPARAM(i), LPARAM(0)) }
             }
@@ -618,6 +652,11 @@ impl IAccIdentity_Impl for Accessible_Impl {
         let svc: IAccPropServices = unsafe { CoCreateInstance(&CAccPropServices, None, CLSCTX_INPROC_SERVER)? };
         unsafe { svc.ComposeHwndIdentityString(self.hwnd(), OBJID_CLIENT.0 as u32, id, out, len) }
     }
+}
+
+/// Whether a click could reach the control: not while a modal box has its main window disabled.
+fn takes_input(hwnd: HWND) -> bool {
+    unsafe { IsWindowEnabled(GetAncestor(hwnd, GA_ROOT)) }.as_bool()
 }
 
 /// Writes `v` through `p` and answers S_OK, or E_POINTER for a null `p`.
@@ -734,6 +773,7 @@ mod tests {
             rect,
             action,
             shortcut: String::new(),
+            expands: false,
         };
         Tree {
             name: "Test".into(),
@@ -751,8 +791,8 @@ mod tests {
 
     unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         match msg {
-            WM_GETOBJECT if is_client(lparam) => {
-                return SERVER.with(|s| s.borrow_mut().get_or_insert_with(|| Server::new(hwnd)).answer(wparam));
+            WM_GETOBJECT if is_object(lparam) => {
+                return SERVER.with(|s| s.borrow_mut().get_or_insert_with(|| Server::new(hwnd)).answer(wparam, lparam));
             }
             WM_ACC_ITEMS if own_send(hwnd, msg, lparam) => {
                 return TREE.with(|t| match &*t.borrow() {
@@ -774,6 +814,10 @@ mod tests {
             }
             WM_ACC_INVOKE => {
                 INVOKED.with(|v| v.borrow_mut().push(wparam.0));
+                return LRESULT(0);
+            }
+            WM_ACC_SELECT | WM_ACC_EXPAND => {
+                INVOKED.with(|v| v.borrow_mut().push(wparam.0 + if msg == WM_ACC_SELECT { 1000 } else { 2000 }));
                 return LRESULT(0);
             }
             // Same as every control: State dies here and takes the server with it.
@@ -1007,6 +1051,9 @@ mod tests {
         assert_eq!(INVOKED.with(|v| v.borrow().clone()), [0]);
         INVOKED.with(|v| v.borrow_mut().clear());
         assert_eq!(unsafe { acc.accDoDefaultAction(&id(3)) }.unwrap_err().code(), DISP_E_MEMBERNOTFOUND);
+        // A modal box has the window disabled.
+        let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(h, false) };
+        assert_eq!(unsafe { acc.accDoDefaultAction(&id(1)) }.unwrap_err().code(), DISP_E_MEMBERNOTFOUND);
         pump();
         assert!(INVOKED.with(|v| v.borrow().is_empty()));
         drop(acc);
@@ -1136,7 +1183,7 @@ mod tests {
 
     #[test]
     fn a_uia_client_reads_position_in_set() {
-        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+        let _one = ONE_CLIENT.lock().unwrap_or_else(|e| e.into_inner());
         let _com = ComInit::sta();
         let h = window();
         let mut t = test_tree();
@@ -1145,11 +1192,11 @@ mod tests {
             .into();
         TREE.with(|x| *x.borrow_mut() = Some(t));
         let target = h.0 as isize;
-        // A native UIA client on another thread, as Narrator is in another process: the MSAA proxy plus the annotation.
+        // A native UIA client on another thread, as Narrator is in another process.
         let client = std::thread::spawn(move || {
             let _com = ComInit::mta();
             unsafe {
-                let u: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
+                let u = uia();
                 let walk = u.RawViewWalker().unwrap();
                 let mut out = Vec::new();
                 let mut k = walk.GetFirstChildElement(&u.ElementFromHandle(HWND(target as *mut _)).unwrap()).ok();
@@ -1168,6 +1215,178 @@ mod tests {
         let got = client.join().unwrap();
         assert_eq!(got, [("A", 1, 3), ("B", 2, 3), ("C", 3, 3), ("New", 0, 0)].map(|(n, p, s)| (n.to_string(), p, s)));
         unsafe { DestroyWindow(h).unwrap() };
+    }
+
+    #[implement(IUIAutomationEventHandler, IUIAutomationFocusChangedEventHandler, IUIAutomationStructureChangedEventHandler, IUIAutomationPropertyChangedEventHandler)]
+    struct Heard(std::sync::mpsc::Sender<String>);
+
+    #[allow(non_snake_case)]
+    impl IUIAutomationEventHandler_Impl for Heard_Impl {
+        fn HandleAutomationEvent(&self, e: windows::core::Ref<IUIAutomationElement>, id: UIA_EVENT_ID) -> Result<()> {
+            let kind = if id == UIA_SelectionItem_ElementSelectedEventId { "selected" } else { "live" };
+            let _ = self.0.send(format!("{kind} {}", unsafe { e.ok()?.CurrentName()? }));
+            Ok(())
+        }
+    }
+    #[allow(non_snake_case)]
+    impl IUIAutomationFocusChangedEventHandler_Impl for Heard_Impl {
+        fn HandleFocusChangedEvent(&self, e: windows::core::Ref<IUIAutomationElement>) -> Result<()> {
+            let _ = self.0.send(format!("focus {}", unsafe { e.ok()?.CurrentName()? }));
+            Ok(())
+        }
+    }
+    #[allow(non_snake_case)]
+    impl IUIAutomationStructureChangedEventHandler_Impl for Heard_Impl {
+        fn HandleStructureChangedEvent(&self, e: windows::core::Ref<IUIAutomationElement>, _: StructureChangeType, _: *const windows::Win32::System::Com::SAFEARRAY) -> Result<()> {
+            let _ = self.0.send(format!("structure {}", unsafe { e.ok()?.CurrentName()? }));
+            Ok(())
+        }
+    }
+    #[allow(non_snake_case)]
+    impl IUIAutomationPropertyChangedEventHandler_Impl for Heard_Impl {
+        fn HandlePropertyChangedEvent(&self, e: windows::core::Ref<IUIAutomationElement>, _: UIA_PROPERTY_ID, v: &VARIANT) -> Result<()> {
+            let _ = self.0.send(format!("name {} {}", unsafe { e.ok()?.CurrentName()? }, BSTR::try_from(v)?));
+            Ok(())
+        }
+    }
+
+    // One client at a time: two starting together in one process get E_FAIL from UIA.
+    static ONE_CLIENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A client whose first call worked: it gets E_FAIL while another test's thread loads UI Automation as a provider.
+    fn uia() -> IUIAutomation {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+        let start = || -> Result<IUIAutomation> {
+            let u: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
+            unsafe { u.RawViewWalker()? };
+            Ok(u)
+        };
+        (0..100).find_map(|_| start().inspect_err(|_| std::thread::sleep(std::time::Duration::from_millis(20))).ok()).unwrap()
+    }
+
+    thread_local! {
+        static WIN_EVENTS: Cell<usize> = const { Cell::new(0) };
+    }
+    unsafe extern "system" fn count_event(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+        WIN_EVENTS.set(WIN_EVENTS.get() + 1);
+    }
+
+    /// The native provider as Narrator or NVDA meets it: a client on another thread walks the items, reads types, sets,
+    /// states and patterns, acts through each pattern, and hears every event once.
+    #[test]
+    fn a_uia_client_drives_the_provider() {
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+        let _one = ONE_CLIENT.lock().unwrap_or_else(|e| e.into_inner());
+        let _com = ComInit::sta();
+        let h = window();
+        TREE.with(|x| x.borrow_mut().as_mut().unwrap().items[0].expands = true);
+        assert!(unsafe { UiaHasServerSideProvider(h) }.as_bool());
+        let target = h.0 as isize;
+        let (tx, heard) = std::sync::mpsc::channel();
+        let (ready_tx, ready) = std::sync::mpsc::channel();
+        let (go_tx, go) = std::sync::mpsc::channel::<()>();
+        let client = std::thread::spawn(move || {
+            let _com = ComInit::mta();
+            unsafe {
+                let u = uia();
+                let root = u.ElementFromHandle(HWND(target as *mut _)).unwrap();
+                assert_eq!((root.CurrentName().unwrap().to_string(), root.CurrentControlType().unwrap()), ("Test".into(), UIA_ToolBarControlTypeId));
+                let walk = u.RawViewWalker().unwrap();
+                let mut kids = Vec::new();
+                let mut k = walk.GetFirstChildElement(&root).ok();
+                while let Some(e) = k {
+                    k = walk.GetNextSiblingElement(&e).ok();
+                    kids.push(e);
+                }
+                let of = |f: &dyn Fn(&IUIAutomationElement) -> String| kids.iter().map(f).collect::<Vec<_>>();
+                assert_eq!(of(&|e| e.CurrentName().unwrap().to_string()), ["Alpha", "Beta", "Gamma"], "not the hidden one");
+                assert_eq!(kids.iter().map(|e| e.CurrentControlType().unwrap()).collect::<Vec<_>>(), [UIA_ButtonControlTypeId, UIA_ListItemControlTypeId, UIA_ButtonControlTypeId]);
+                assert_eq!(kids.iter().map(|e| e.CurrentIsEnabled().unwrap().as_bool()).collect::<Vec<_>>(), [true, true, false]);
+                assert_eq!(kids.iter().map(|e| e.CurrentIsOffscreen().unwrap().as_bool()).collect::<Vec<_>>(), [false, false, true]);
+                assert_eq!(kids[1].CurrentAcceleratorKey().unwrap().to_string(), "Ctrl+B");
+                assert!(kids[0].GetCurrentPropertyValue(UIA_FullDescriptionPropertyId).unwrap().to_string().contains("first"));
+                let r = kids[0].CurrentBoundingRectangle().unwrap();
+                assert_eq!((r.right - r.left, r.bottom - r.top), (50, 20));
+                assert!(u.CompareElements(&walk.GetParentElement(&kids[2]).unwrap(), &root).unwrap().as_bool());
+                assert!(u.CompareElements(&walk.GetPreviousSiblingElement(&kids[1]).unwrap(), &kids[0]).unwrap().as_bool());
+                assert!(!u.CompareElements(&kids[0], &kids[1]).unwrap().as_bool());
+                let sel: IUIAutomationSelectionPattern = root.GetCurrentPatternAs(UIA_SelectionPatternId).unwrap();
+                let picked = sel.GetCurrentSelection().unwrap();
+                assert_eq!((picked.Length().unwrap(), picked.GetElement(0).unwrap().CurrentName().unwrap().to_string()), (1, "Beta".into()));
+                // Patterns by item: invoke, selection item, expand.
+                let has = |e: &IUIAutomationElement, id| e.GetCurrentPattern(id).is_ok();
+                let offers = kids.iter().map(|e| [UIA_InvokePatternId, UIA_SelectionItemPatternId, UIA_ExpandCollapsePatternId].map(|p| has(e, p))).collect::<Vec<_>>();
+                assert_eq!(offers, [[true, false, true], [true, true, false], [true, false, false]]);
+                let invoke = |e: &IUIAutomationElement| e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).unwrap().Invoke();
+                invoke(&kids[0]).unwrap();
+                assert_eq!(invoke(&kids[2]).unwrap_err().code(), HRESULT(UIA_E_ELEMENTNOTENABLED as i32));
+                // A modal box has the window disabled: nothing acts, as nothing would on a click.
+                let _ = EnableWindow(HWND(target as *mut _), false);
+                assert_eq!(invoke(&kids[0]).unwrap_err().code(), HRESULT(UIA_E_ELEMENTNOTENABLED as i32));
+                let _ = EnableWindow(HWND(target as *mut _), true);
+                kids[1].GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).unwrap().Select().unwrap();
+                let expand: IUIAutomationExpandCollapsePattern = kids[0].GetCurrentPatternAs(UIA_ExpandCollapsePatternId).unwrap();
+                assert_eq!(expand.CurrentExpandCollapseState().unwrap(), ExpandCollapseState_Collapsed);
+                expand.Expand().unwrap();
+                let hear = ComObject::new(Heard(tx));
+                let events: IUIAutomationEventHandler = hear.to_interface();
+                u.AddFocusChangedEventHandler(None, &hear.to_interface::<IUIAutomationFocusChangedEventHandler>()).unwrap();
+                for id in [UIA_SelectionItem_ElementSelectedEventId, UIA_LiveRegionChangedEventId] {
+                    u.AddAutomationEventHandler(id, &root, TreeScope_Subtree, None, &events).unwrap();
+                }
+                u.AddStructureChangedEventHandler(&root, TreeScope_Subtree, None, &hear.to_interface::<IUIAutomationStructureChangedEventHandler>()).unwrap();
+                u.AddPropertyChangedEventHandlerNativeArray(&root, TreeScope_Subtree, None, &hear.to_interface::<IUIAutomationPropertyChangedEventHandler>(), &[UIA_NamePropertyId]).unwrap();
+                ready_tx.send(()).unwrap();
+                go.recv().unwrap();
+                // The list changed under the kept elements ("Alpha" went): they act on nothing.
+                assert_eq!(invoke(&kids[1]).unwrap_err().code(), HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32));
+                let _ = ready_tx.send(());
+                go.recv().unwrap();
+                // The window is gone.
+                assert!(kids[0].CurrentName().is_err() || kids[0].CurrentName().unwrap().is_empty());
+                u.RemoveAllEventHandlers().unwrap();
+            }
+        });
+        let wait = |what: &dyn Fn() -> bool| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !what() {
+                assert!(!client.is_finished() && std::time::Instant::now() < end, "the client stopped");
+                pump();
+                std::thread::yield_now();
+            }
+        };
+        wait(&|| ready.try_recv().is_ok());
+        pump();
+        assert_eq!(INVOKED.with(|v| v.borrow().clone()), [0, 1001, 2000], "Invoke on Alpha, Select on Beta, Expand on Alpha; nothing on the disabled one");
+        let hook = unsafe { SetWinEventHook(EVENT_OBJECT_FOCUS, EVENT_OBJECT_FOCUS, None, Some(count_event), std::process::id(), GetCurrentThreadId(), WINEVENT_OUTOFCONTEXT) };
+        for (ev, item, want) in [
+            (EVENT_OBJECT_FOCUS, Some(1), "focus Beta"),
+            (EVENT_OBJECT_SELECTION, Some(1), "selected Beta"),
+            (EVENT_OBJECT_LIVEREGIONCHANGED, Some(0), "live Alpha"),
+            (EVENT_OBJECT_LIVEREGIONCHANGED, None, "live Test"),
+            (EVENT_OBJECT_REORDER, None, "structure Test"),
+            (EVENT_OBJECT_NAMECHANGE, Some(0), "name Alpha Alpha"),
+        ] {
+            event(ev, h, item);
+            let got = RefCell::new(String::new());
+            wait(&|| heard.try_recv().map(|g| *got.borrow_mut() = g).is_ok());
+            assert_eq!(got.into_inner(), want);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        pump();
+        let _ = unsafe { UnhookWinEvent(hook) };
+        assert_eq!((heard.try_recv().ok(), WIN_EVENTS.get()), (None, 1), "each event once, for either kind of client");
+        TREE.with(|x| x.borrow_mut().as_mut().unwrap().items.remove(0));
+        go_tx.send(()).unwrap();
+        wait(&|| ready.try_recv().is_ok());
+        unsafe { DestroyWindow(h).unwrap() };
+        go_tx.send(()).unwrap();
+        while !client.is_finished() {
+            pump();
+            std::thread::yield_now();
+        }
+        client.join().unwrap();
     }
 
     #[test]

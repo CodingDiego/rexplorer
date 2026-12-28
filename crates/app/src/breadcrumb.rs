@@ -363,7 +363,7 @@ unsafe fn acc_tree(hwnd: HWND, st: &State, t: &mut access::Tree) {
                 Some((c, _)) => (0, RECT { left: st.origin + c.left, top: 0, right: st.origin + c.right, bottom: rc.bottom }),
                 None => (STATE_SYSTEM_INVISIBLE.0, RECT::default()),
             };
-            t.items.push(access::Item { name: text.clone(), role: ROLE_SYSTEM_PUSHBUTTON, state, rect, action: tr("tb.action_open"), ..Default::default() });
+            t.items.push(access::Item { name: text.clone(), role: ROLE_SYSTEM_PUSHBUTTON, state, rect, action: tr("tb.action_open"), expands: true, ..Default::default() });
         }
     }
 }
@@ -390,7 +390,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         };
         match msg {
             WM_ERASEBKGND => return LRESULT(1),
-            WM_GETOBJECT if access::is_client(lparam) => return st.acc.get_or_insert_with(|| access::Server::new(hwnd)).answer(wparam),
+            WM_GETOBJECT if access::is_object(lparam) => return st.acc.get_or_insert_with(|| access::Server::new(hwnd)).answer(wparam, lparam),
             access::WM_ACC_ITEMS if access::own_send(hwnd, msg, lparam) => {
                 acc_tree(hwnd, st, &mut *(lparam.0 as *mut access::Tree));
                 return LRESULT(1);
@@ -398,6 +398,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             access::WM_ACC_INVOKE => {
                 if wparam.0 < st.crumbs.len() {
                     notify(hwnd, CN_CRUMB, wparam.0);
+                }
+            }
+            access::WM_ACC_EXPAND => {
+                if wparam.0 < st.crumbs.len() {
+                    notify(hwnd, CN_DROPDOWN_KEY, wparam.0);
                 }
             }
             WM_SETFONT => {
@@ -942,6 +947,9 @@ mod tests {
             NOTES.with(|n| n.borrow_mut().clear());
             invoke(&acc, 3).unwrap();
             assert_eq!(NOTES.with(|n| n.borrow().clone()), [(CN_CRUMB, 2)]);
+            uia_act(bc, "C:", UIA_InvokePatternId).unwrap();
+            uia_act(bc, "C:", UIA_ExpandCollapsePatternId).unwrap();
+            assert_eq!(NOTES.with(|n| n.borrow().clone()), [(CN_CRUMB, 2), (CN_CRUMB, 1), (CN_DROPDOWN_KEY, 1)], "Expand opens the crumb's drop-down");
             let click_x = 30 + state(bc).unwrap().layout.items[1].0.left + 1;
             NOTES.with(|n| n.borrow_mut().clear());
             SendMessageW(bc, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(LPARAM(click_x as isize | (5 << 16))));

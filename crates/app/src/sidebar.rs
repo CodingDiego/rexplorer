@@ -462,12 +462,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         WM_PAINT => paint(hwnd, s),
-        WM_GETOBJECT if access::is_client(lparam) => return s.acc.get_or_insert_with(|| access::Server::new(hwnd)).answer(wparam),
+        WM_GETOBJECT if access::is_object(lparam) => return s.acc.get_or_insert_with(|| access::Server::new(hwnd)).answer(wparam, lparam),
         access::WM_ACC_ITEMS if access::own_send(hwnd, msg, lparam) => {
             acc_tree(hwnd, s, &mut *(lparam.0 as *mut access::Tree));
             return LRESULT(1);
         }
-        access::WM_ACC_INVOKE => {
+        // The selected row is the place shown: to select another is to go there.
+        access::WM_ACC_INVOKE | access::WM_ACC_SELECT => {
             if wparam.0 < s.rows.len() {
                 notify(hwnd, SN_PICK, wparam.0);
             }
@@ -956,6 +957,9 @@ mod tests {
             ACC_NOTES.with(|n| n.borrow_mut().clear());
             invoke(&acc, 2).unwrap();
             assert_eq!(ACC_NOTES.with(|n| n.borrow().clone()), [(SN_PICK, 1)]);
+            uia_act(sb, "C:\\Users", UIA_InvokePatternId).unwrap();
+            uia_act(sb, "C:\\", UIA_SelectionItemPatternId).unwrap();
+            assert_eq!(ACC_NOTES.with(|n| n.borrow().clone()), [(SN_PICK, 1), (SN_PICK, 0), (SN_PICK, 1)], "Invoke and Select go there");
             ACC_NOTES.with(|n| n.borrow_mut().clear());
             let y = SendMessageW(sb, SM_ROW_TOP, Some(WPARAM(1)), None).0 as isize + 2;
             SendMessageW(sb, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(LPARAM(10 | (y << 16))));

@@ -1355,7 +1355,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         WM_PAINT => paint(hwnd, s),
-        WM_GETOBJECT if access::is_client(lparam) => return s.acc.get_or_insert_with(|| access::Server::new(hwnd)).answer(wparam),
+        WM_GETOBJECT if access::is_object(lparam) => return s.acc.get_or_insert_with(|| access::Server::new(hwnd)).answer(wparam, lparam),
         access::WM_ACC_ITEMS if access::own_send(hwnd, msg, lparam) => {
             acc_tree(hwnd, s, &mut *(lparam.0 as *mut access::Tree));
             return LRESULT(1);
@@ -1369,6 +1369,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     if let Some(index) = s.entry(e).map(|x| x.index) {
                         notify(hwnd, HN_ACTIVATE, index);
                     }
+                }
+                Some(Part::Pill(i)) => pick_pill(hwnd, s, i),
+                None => {}
+            }
+            return LRESULT(0);
+        }
+        // What a click on it does (`Part::Entry`: a single one).
+        access::WM_ACC_SELECT => {
+            match part(s.content.tiles.len(), s.count(), wparam.0) {
+                Some(Part::Entry(e)) => {
+                    cancel_rename(hwnd, s);
+                    s.pill = None;
+                    select_only(s, Some(e));
+                    ensure_visible(hwnd, s, e);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    announce(hwnd, s);
+                    notify(hwnd, HN_SELCHANGE, 0);
                 }
                 Some(Part::Pill(i)) => pick_pill(hwnd, s, i),
                 None => {}
@@ -2458,6 +2475,13 @@ mod tests {
             ACC_NOTES.with(|n| n.borrow_mut().clear());
             invoke(&acc, 2).unwrap();
             assert_eq!(ACC_NOTES.with(|n| n.borrow().clone()), [(HN_ACTIVATE, 101)]);
+            ACC_NOTES.with(|n| n.borrow_mut().clear());
+            uia_act(h, "r1.txt", UIA_SelectionItemPatternId).unwrap();
+            assert_eq!(ACC_NOTES.with(|n| n.borrow().clone()), [(HN_SELCHANGE, 0)], "Select opens nothing");
+            assert_eq!(&sel(&acc)[5..], [false, true]);
+            ACC_NOTES.with(|n| n.borrow_mut().clear());
+            uia_act(h, "r1.txt", UIA_InvokePatternId).unwrap();
+            assert_eq!(ACC_NOTES.with(|n| n.borrow().clone()), [(HN_ACTIVATE, 103)]);
             ACC_NOTES.with(|n| n.borrow_mut().clear());
             let hk = hook();
             invoke(&acc, 4).unwrap();

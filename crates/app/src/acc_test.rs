@@ -1,6 +1,6 @@
 //! Test helpers for the MSAA servers: read a control's accessible tree as a client would, and record the
 //! WinEvents it raises (in-process, this thread only, so parallel tests do not see each other's events).
-#![allow(dead_code)]
+#![allow(dead_code, non_upper_case_globals)] // the UIA constants, matched on
 use std::cell::RefCell;
 
 use rexplorer_core::access;
@@ -8,7 +8,12 @@ use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::Variant::VARIANT;
-use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, IAccessible, SetWinEventHook, UnhookWinEvent};
+pub use windows::Win32::UI::Accessibility::{UIA_ExpandCollapsePatternId, UIA_InvokePatternId, UIA_SelectionItemPatternId};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation8, HWINEVENTHOOK, IAccessible, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+    IUIAutomationSelectionItemPattern, SetWinEventHook, UIA_PATTERN_ID, UIA_PositionInSetPropertyId, UIA_SelectionItemIsSelectedPropertyId,
+    UIA_SizeOfSetPropertyId, UnhookWinEvent,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, OBJID_CLIENT, PM_REMOVE, PeekMessageW, TranslateMessage, WINEVENT_OUTOFCONTEXT,
 };
@@ -84,40 +89,87 @@ pub fn invoke(acc: &IAccessible, n: i32) -> Result<()> {
     r
 }
 
-/// What a native UI Automation client (Narrator's kind, through Windows' MSAA proxy) reads for each child of `hwnd`:
-/// (name, PositionInSet, SizeOfSet, selected), 0 where a position is not given. The client runs on another thread,
-/// as in another process, while this one pumps.
-pub fn uia_kids(hwnd: HWND) -> Vec<(String, i32, i32, bool)> {
+/// Runs `f` as a UI Automation client (Narrator's kind) on another thread, as in another process, while this one pumps.
+/// One client for the whole test process: one that starts while another starts or ends gets E_FAIL from UIA. It does
+/// not move the focus to what it acts on, as a client otherwise does.
+fn uia_client<T: Send + 'static>(f: impl FnOnce(&IUIAutomation) -> T + Send + 'static) -> T {
     use rexplorer_core::com::ComInit;
+    use std::sync::mpsc::{Sender, channel};
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-    use windows::Win32::UI::Accessibility::{
-        CUIAutomation, IUIAutomation, UIA_PositionInSetPropertyId, UIA_SelectionItemIsSelectedPropertyId, UIA_SizeOfSetPropertyId,
-    };
-    // One client at a time: two starting together in one process get E_FAIL from UIA.
-    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    let target = hwnd.0 as isize;
-    let client = std::thread::spawn(move || {
-        let _com = ComInit::mta();
-        unsafe {
-            let u: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
-            let walk = u.RawViewWalker().unwrap();
-            let mut out = Vec::new();
-            let mut k = walk.GetFirstChildElement(&u.ElementFromHandle(HWND(target as *mut _)).unwrap()).ok();
-            while let Some(e) = k {
-                let get = |id| e.GetCurrentPropertyValue(id).unwrap();
-                let selected = bool::try_from(&get(UIA_SelectionItemIsSelectedPropertyId)).unwrap_or(false);
-                out.push((e.CurrentName().unwrap().to_string(), i4(&get(UIA_PositionInSetPropertyId)), i4(&get(UIA_SizeOfSetPropertyId)), selected));
-                k = walk.GetNextSiblingElement(&e).ok();
+    type Job = Box<dyn FnOnce(&IUIAutomation) + Send>;
+    static CLIENT: std::sync::LazyLock<std::sync::Mutex<Sender<Job>>> = std::sync::LazyLock::new(|| {
+        let (jobs, rx) = channel::<Job>();
+        std::thread::spawn(move || {
+            let _com = ComInit::mta();
+            // A client's first call gets E_FAIL while another test's thread loads UI Automation as a provider.
+            let start = || -> Result<IUIAutomation2> {
+                let u: IUIAutomation2 = unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)? };
+                unsafe { u.SetAutoSetFocus(false)? };
+                unsafe { u.RawViewWalker()? };
+                Ok(u)
+            };
+            let u = (0..100).find_map(|_| start().inspect_err(|_| std::thread::sleep(std::time::Duration::from_millis(20))).ok()).unwrap();
+            for job in rx {
+                // A failed assertion inside a job fails the test that waits for it, not the client.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&u)));
             }
-            out
-        }
+        });
+        std::sync::Mutex::new(jobs)
     });
-    while !client.is_finished() {
+    let (done, result) = channel();
+    CLIENT.lock().unwrap().send(Box::new(move |u| drop(done.send(f(u))))).unwrap();
+    loop {
         pump();
-        std::thread::yield_now();
+        match result.recv_timeout(std::time::Duration::from_millis(1)) {
+            Ok(r) => {
+                pump();
+                return r;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(e) => panic!("the UI Automation client failed: {e}"),
+        }
     }
-    client.join().unwrap()
+}
+
+unsafe fn uia_children(u: &IUIAutomation, hwnd: isize) -> Vec<IUIAutomationElement> {
+    unsafe {
+        let walk = u.RawViewWalker().unwrap();
+        // While other tests' threads answer UI Automation in this process, it now and then takes its MSAA bridge for one
+        // call, although the window gave its provider: asked again, it has the provider.
+        let ask = || u.ElementFromHandle(HWND(hwnd as *mut _)).unwrap();
+        let root = (0..20).map(|_| ask()).find(|e| !e.CurrentProviderDescription().unwrap().to_string().contains("MSAA Proxy")).expect("the window's own provider");
+        let first = walk.GetFirstChildElement(&root).ok();
+        std::iter::successors(first, |e| walk.GetNextSiblingElement(e).ok()).collect()
+    }
+}
+
+/// What a UI Automation client reads for each child of `hwnd`: (name, PositionInSet, SizeOfSet, selected), 0 where a
+/// position is not given.
+pub fn uia_kids(hwnd: HWND) -> Vec<(String, i32, i32, bool)> {
+    let target = hwnd.0 as isize;
+    uia_client(move |u| unsafe {
+        let read = |e: &IUIAutomationElement| {
+            let get = |id| e.GetCurrentPropertyValue(id).unwrap();
+            let selected = bool::try_from(&get(UIA_SelectionItemIsSelectedPropertyId)).unwrap_or(false);
+            (e.CurrentName().unwrap().to_string(), i4(&get(UIA_PositionInSetPropertyId)), i4(&get(UIA_SizeOfSetPropertyId)), selected)
+        };
+        uia_children(u, target).iter().map(read).collect()
+    })
+}
+
+/// Has a UI Automation client act on the child of `hwnd` named `name` through pattern `id`: Invoke, Select or Expand.
+/// An error when the child does not offer the pattern.
+pub fn uia_act(hwnd: HWND, name: &str, id: UIA_PATTERN_ID) -> Result<()> {
+    let (target, name) = (hwnd.0 as isize, name.to_string());
+    uia_client(move |u| unsafe {
+        let e = uia_children(u, target).into_iter().find(|e| e.CurrentName().unwrap() == name.as_str()).unwrap();
+        match id {
+            UIA_InvokePatternId => e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(id)?.Invoke(),
+            UIA_SelectionItemPatternId => e.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(id)?.Select(),
+            UIA_ExpandCollapsePatternId => e.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(id)?.Expand(),
+            _ => unreachable!(),
+        }
+    })
 }
 
 thread_local! {

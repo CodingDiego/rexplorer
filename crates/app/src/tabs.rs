@@ -538,10 +538,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
         }
         WM_ERASEBKGND => return LRESULT(1),
-        WM_GETOBJECT if access::is_client(lparam) => {
+        WM_GETOBJECT if access::is_object(lparam) => {
             let s = state(hwnd);
             if !s.is_null() {
-                return (*s).acc.get_or_insert_with(|| access::Server::new(hwnd)).answer(wparam);
+                return (*s).acc.get_or_insert_with(|| access::Server::new(hwnd)).answer(wparam, lparam);
             }
         }
         access::WM_ACC_ITEMS if access::own_send(hwnd, msg, lparam) => {
@@ -552,7 +552,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
         }
         // What a click on the tab (or the New button) does.
-        access::WM_ACC_INVOKE => {
+        access::WM_ACC_INVOKE | access::WM_ACC_SELECT => {
             let n = count(hwnd);
             if wparam.0 < n {
                 set_active(hwnd, wparam.0);
@@ -1199,6 +1199,12 @@ mod tests {
             invoke(&acc, 2).unwrap();
             assert_eq!(NOTES.with_borrow(|c| c.clone()), [(TN_SELECT, 1)]);
             assert_eq!(active(tabs), 1);
+            set_active(tabs, 0);
+            NOTES.with_borrow_mut(|c| c.clear());
+            uia_act(tabs, "b", UIA_SelectionItemPatternId).unwrap();
+            assert_eq!(NOTES.with_borrow(|c| c.clone()), [(TN_SELECT, 1)], "Select switches as a click does");
+            assert!(uia_kids(tabs)[1].3);
+            assert!(uia_act(tabs, "b", UIA_InvokePatternId).is_err(), "a tab is selected, not invoked");
             set_active(tabs, 0);
             NOTES.with_borrow_mut(|c| c.clear());
             let (x, y) = center(l.rect(1));

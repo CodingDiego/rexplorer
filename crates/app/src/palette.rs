@@ -376,6 +376,19 @@ fn row_rect(i: usize, cw: i32, dpi: u32) -> RECT {
     RECT { left: m, top, right: cw - m, bottom: top + row_h }
 }
 
+unsafe fn move_highlight(hwnd: HWND, st: *mut State, delta: i32) {
+    let was = (*st).model.selected();
+    (*st).model.move_sel(delta);
+    let _ = InvalidateRect(Some(hwnd), None, false);
+    // The row the arrows reached takes the focus a screen reader follows; typing stays in the search box.
+    if (*st).model.selected() != was {
+        access::event(EVENT_OBJECT_FOCUS, hwnd, Some((*st).model.selected()));
+        (*st).on_row = true;
+        (*st).heard = (*st).model.results().get((*st).model.selected()).copied();
+    }
+    selection_changed(hwnd, st);
+}
+
 /// Moves to result row `i` and confirms it (a click on the row, or its accessible default action).
 unsafe fn pick_row(hwnd: HWND, st: *mut State, i: usize) {
     let delta = i as i32 - (*st).model.selected() as i32;
@@ -436,7 +449,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => paint(hwnd, st),
-        WM_GETOBJECT if access::is_client(lparam) => return (*st).acc.get_or_insert_with(|| access::Server::new(hwnd)).answer(wparam),
+        WM_GETOBJECT if access::is_object(lparam) => return (*st).acc.get_or_insert_with(|| access::Server::new(hwnd)).answer(wparam, lparam),
         access::WM_ACC_ITEMS if access::own_send(hwnd, msg, lparam) => {
             acc_tree(hwnd, st, &mut *(lparam.0 as *mut access::Tree));
             return LRESULT(1);
@@ -444,6 +457,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         access::WM_ACC_INVOKE => {
             if wparam.0 < (*st).model.results().len() {
                 pick_row(hwnd, st, wparam.0);
+            }
+            return LRESULT(0);
+        }
+        access::WM_ACC_SELECT => {
+            if wparam.0 < (*st).model.results().len() {
+                move_highlight(hwnd, st, wparam.0 as i32 - (*st).model.selected() as i32);
             }
             return LRESULT(0);
         }
@@ -456,18 +475,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_COMMAND if (wparam.0 >> 16) as u32 == EN_CHANGE => on_change(hwnd, st),
         WM_APP_KEY => {
             match VIRTUAL_KEY(wparam.0 as u16) {
-                VK_UP | VK_DOWN => {
-                    let was = (*st).model.selected();
-                    (*st).model.move_sel(if wparam.0 as u16 == VK_UP.0 { -1 } else { 1 });
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                    // The row the arrows reached takes the focus a screen reader follows; typing stays in the search box.
-                    if (*st).model.selected() != was {
-                        access::event(EVENT_OBJECT_FOCUS, hwnd, Some((*st).model.selected()));
-                        (*st).on_row = true;
-                        (*st).heard = (*st).model.results().get((*st).model.selected()).copied();
-                    }
-                    selection_changed(hwnd, st);
-                }
+                VK_UP | VK_DOWN => move_highlight(hwnd, st, if wparam.0 as u16 == VK_UP.0 { -1 } else { 1 }),
                 VK_RETURN => confirm(hwnd, st),
                 _ => finish(hwnd, st, PN_CLOSE),
             }
@@ -745,6 +753,8 @@ mod tests {
             let u = uia_kids(p);
             let rows: Vec<_> = u.iter().filter(|k| k.0.starts_with("Do")).map(|k| (k.0.as_str(), k.1, k.2, k.3)).collect();
             assert_eq!(rows, [("Documents", 1, 2, false), ("Downloads", 2, 2, true)]);
+            uia_act(p, "Documents", UIA_SelectionItemPatternId).unwrap();
+            assert_eq!(uia_kids(p).iter().filter(|k| k.3).map(|k| k.0.as_str()).collect::<Vec<_>>(), ["Documents"], "Select moves the highlight and picks nothing");
             assert!(IsWindow(Some(p)).as_bool());
             invoke(&acc, 2).unwrap();
             assert_eq!(NOTES.with(|n| n.borrow().clone()), [(PN_PICK, Some("C:\\Downloads".to_string()))]);
