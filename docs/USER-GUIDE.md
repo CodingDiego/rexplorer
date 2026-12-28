@@ -553,6 +553,14 @@ focus; otherwise the second list shows the next tab, or a new tab on the same fo
 | Ctrl+wheel | Step through the views |
 | Ctrl+numpad Plus | Fit every column to its content |
 
+With one file selected, the details pane also shows what the file keeps about itself: **Title**, **Subject**, **Tags**,
+**Authors**, **Comments** and **Rating**. Click a value (or F6 to the pane, then Enter or F2) to change it: Enter
+writes it into the file, Esc or a click elsewhere leaves the file as it was. Separate tags and authors with `;`. For
+the rating click a star or press 0 to 5; a click on the star it already has takes the rating off. Only values the
+file's type can hold are offered (pictures, music and Office files, for example), and none for a read-only file, a file on a
+network drive, one that is only in the cloud, or one inside an archive. A file another program has open shows its
+values; if it cannot be written when you press Enter, a message says so and the file stays as it was.
+
 Right-click the Details header for the column menu: **Size column to fit** (the column under the pointer),
 **Size all columns to fit**, the folder's columns with check marks, and **More...**, which opens **Choose Details**
 with every column the folder knows (Name cannot be unchecked); the View menu has the same dialog as **Choose

@@ -4899,6 +4899,102 @@ Run-Check 'sha256-visible-only' {
   } finally { Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
+# The details pane (CMD_TOGGLE_DETAILS 68) edits what a file keeps about itself: a click on a scratch .jpg's Title
+# (0x8055 answers where value i is) opens an edit, Enter writes it, and the file, asked again through the shell, has it;
+# Esc and losing the focus write nothing; the keyboard reaches a value and stays there; 4 on Rating (End) writes four stars. A file made read-only while its Title is
+# being edited, or open in another program, gets an error box and keeps its title. A .txt offers no values.
+function Get-ValueAt($pane, $i) { [int64][W]::SendMessage($pane, 0x8055, [IntPtr]$i, [IntPtr]::Zero) }
+function Get-Held($path, $name) { $s = New-Object -ComObject Shell.Application; $s.NameSpace((Split-Path $path)).ParseName((Split-Path $path -Leaf)).ExtendedProperty($name) }
+function Open-Value($pane, $i) {
+  $at = [IntPtr](Get-ValueAt $pane $i)
+  $null = [W]::PostMessage($pane, 0x201, [IntPtr]1, $at); $null = [W]::PostMessage($pane, 0x202, [IntPtr]0, $at)
+  $null = Wait-Until { $script:edit = [W]::VisibleEdit($pane); $script:edit -ne [IntPtr]::Zero } 3000
+  $script:edit
+}
+function End-Value($pane, $text, $key) {
+  $null = [W]::SendText($script:edit, 0x0C, [IntPtr]::Zero, $text)
+  $null = [W]::PostMessage($script:edit, $(if ($key) { 0x100 } else { 0x8 }), [IntPtr]$key, [IntPtr]::Zero)
+  Wait-Until { [W]::VisibleEdit($pane) -eq [IntPtr]::Zero } 3000
+}
+Run-Check 'details-edit' {
+  $dir = Join-Path $env:TEMP "rexplorer-smoke-props-$PID"
+  Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+  New-Item -ItemType Directory -Path $dir -Force | Out-Null
+  $jpg = Join-Path $dir 'a.jpg'
+  $bmp = New-Object Drawing.Bitmap 64, 48; $bmp.Save($jpg, [Drawing.Imaging.ImageFormat]::Jpeg); $bmp.Dispose()
+  [IO.File]::WriteAllText((Join-Path $dir 'b.txt'), 'b')
+  try {
+    if (-not (Launch-Fresh $dir)) { return @('FAIL', 'no main window') }
+    $list = Get-List $script:main
+    if (-not (Wait-Until { (Get-Count $script:main) -eq 2 } 5000)) { return @('FAIL', "count=$(Get-Count $script:main)") }
+    $null = Send-Command 68
+    Select-Rows $list @('a.jpg') 'a.jpg'
+    $pane = [W]::FindWindowEx($script:main, [IntPtr]::Zero, 'RexPreview', $null)
+    if (-not (Wait-Until { (Get-ValueAt $pane 5) -ge 0 } 5000)) { return @('FAIL', "a .jpg's six values are not in the pane: $([Msaa]::Rows($pane) -join ' / ')") }
+    $unnamed = @([Msaa]::Unnamed($pane))
+    $size = [W]::SubText($list, 0, 1)
+    $clicked = (Open-Value $pane 0) -ne [IntPtr]::Zero
+    $named = [Msaa]::Self($script:edit)
+    $closed = End-Value $pane 'Sea and sun' 0x0D
+    $wrote = Wait-Until { (Get-Held $jpg 'System.Title') -eq 'Sea and sun' } 5000
+    $shown = Wait-Until { @([Msaa]::Rows($pane)) -match '^Title: Sea and sun \|' } 3000
+    $row = Wait-Until { $n = [W]::SubText($list, 0, 1); $n -and $n -ne $size } 5000  # the list hears of the new size
+    $stamp = (Get-Item $jpg).LastWriteTimeUtc
+    $null = Open-Value $pane 0; $esc = End-Value $pane 'by Esc' 0x1B
+    $null = Open-Value $pane 0; $left = End-Value $pane 'by leaving' 0
+    Start-Sleep -Milliseconds 500
+    $kept = (Get-Held $jpg 'System.Title') -eq 'Sea and sun' -and (Get-Item $jpg).LastWriteTimeUtc -eq $stamp
+    # From the list Shift+F6 (58) reaches the pane, F2 there edits the value the keyboard is on (not the file's name),
+    # and the keyboard is still in the pane once the write has reloaded the folder.
+    $null = [W]::PostMessage($pane, 0x100, [IntPtr]0x1B, [IntPtr]::Zero)
+    $back = Wait-Until { [SuggestAcc]::Focus($script:main) -eq $list } 3000
+    $null = Send-Command 58
+    $keys = Wait-Until { [SuggestAcc]::Focus($script:main) -eq $pane } 3000
+    $size = [W]::SubText($list, 0, 1)
+    $null = [W]::PostMessage($pane, 0x100, [IntPtr]0x24, [IntPtr]::Zero); $null = [W]::PostMessage($pane, 0x100, [IntPtr]0x71, [IntPtr]::Zero)
+    $null = Wait-Until { $script:edit = [W]::VisibleEdit($pane); $script:edit -ne [IntPtr]::Zero } 3000
+    $null = End-Value $pane ('F2 ' + 'x' * 3000) 0x0D
+    $keys = $keys -and (Wait-Until { (Get-Held $jpg 'System.Title') -like 'F2 xxx*' } 5000) -and (Wait-Until { [W]::SubText($list, 0, 1) -ne $size } 5000)
+    Start-Sleep -Milliseconds 500
+    $stays = [SuggestAcc]::Focus($script:main) -eq $pane
+    $null = Open-Value $pane 0; $null = End-Value $pane 'Sea and sun' 0x0D
+    $null = Wait-Until { (Get-Held $jpg 'System.Title') -eq 'Sea and sun' } 5000
+    $null = [W]::PostMessage($pane, 0x100, [IntPtr]0x23, [IntPtr]::Zero); $null = [W]::PostMessage($pane, 0x102, [IntPtr]0x34, [IntPtr]::Zero)
+    $rated = Wait-Until { (Get-Held $jpg 'System.Rating') -eq 75 } 5000
+    $null = Wait-Until { @([Msaa]::Rows($pane)) -match '^Rating: 4 of 5' } 3000
+    $null = Open-Value $pane 0
+    (Get-Item $jpg).IsReadOnly = $true
+    Start-Sleep -Milliseconds 1000  # the folder's change reloads the pane, which keeps the edit
+    $null = End-Value $pane 'refused' 0x0D
+    $script:said = ''
+    $null = Wait-Until { $script:dlg = [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32770'); $script:dlg -ne [IntPtr]::Zero -and ($script:said = Box-Text $script:dlg) } 5000
+    $refused = $script:said -match 'Cannot change Title in a\.jpg' -and (Get-Held $jpg 'System.Title') -eq 'Sea and sun'
+    $null = [W]::PostMessage($script:dlg, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
+    $null = Wait-Until { [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32770') -eq [IntPtr]::Zero } 3000
+    $locked = Wait-Until { @([Msaa]::Rows($pane)) -match '^Title: Sea and sun \|' } 3000
+    $closedTo = (Open-Value $pane 0) -eq [IntPtr]::Zero
+    # Another program has the file and lets nobody write: selecting it asks for no writing, so its values can be edited,
+    # and Enter gets the error box.
+    (Get-Item $jpg).IsReadOnly = $false
+    $busy = [IO.File]::Open($jpg, 'Open', 'Read', 'Read')
+    try {
+      Select-Rows $list @('b.txt') 'b.txt'; $null = Wait-Until { (Get-ValueAt $pane 0) -eq -1 } 3000
+      Select-Rows $list @('a.jpg') 'a.jpg'; $null = Wait-Until { (Get-ValueAt $pane 5) -ge 0 } 5000
+      $offered = (Open-Value $pane 0) -ne [IntPtr]::Zero
+      $null = End-Value $pane 'in use' 0x0D
+      $script:said2 = ''
+      $null = Wait-Until { $script:dlg = [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32770'); $script:dlg -ne [IntPtr]::Zero -and ($script:said2 = Box-Text $script:dlg) } 5000
+      $null = [W]::PostMessage($script:dlg, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
+      $null = Wait-Until { [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32770') -eq [IntPtr]::Zero } 3000
+    } finally { $busy.Dispose() }
+    $inuse = $offered -and $script:said2 -match 'Cannot change Title in a\.jpg' -and (Get-Held $jpg 'System.Title') -eq 'Sea and sun'
+    Select-Rows $list @('b.txt') 'b.txt'
+    $none = Wait-Until { (Get-ValueAt $pane 0) -eq -1 } 3000
+    $d = "click opens an edit=$clicked named '$named', Enter closes it=$closed; the file's title=$wrote, shown=$shown, the row's size follows=$row; Esc closes=$esc, losing the focus closes=$left, both write nothing=$kept; keyboard: Esc to the list=$back, Shift+F6 and F2 edit=$keys, still in the pane after the reload=$stays; 4 on Rating writes 75=$rated; read-only: error '$($script:said.Trim() -replace '\s+', ' ')' and title kept=$refused, shown=$locked, no edit then=$closedTo; in use elsewhere: an edit=$offered, then the error and title kept=$inuse; .txt has none=$none; unnamed: $($unnamed -join '; ')"
+    if ($clicked -and $named -eq 'Title' -and $closed -and $wrote -and $shown -and $row -and $esc -and $left -and $kept -and $back -and $keys -and $stays -and $rated -and $refused -and $locked -and $closedTo -and $inuse -and $none -and $unnamed.Count -eq 0) { @('PASS', $d) } else { @('FAIL', $d) }
+  } finally { Remove-Fresh; Get-ChildItem $dir -ErrorAction SilentlyContinue | ForEach-Object { $_.IsReadOnly = $false }; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
 # Tags and note (CMD_TAGS 115, CMD_REMOVE_TAGS 116): the dialog's two fields (WM_SETTEXT into controls 401 and 402,
 # then IDOK) put two tags and a two-line note on a.txt; tags.txt in the scratch profile holds them, the Tags and Note
 # columns (picked from the header menu) show them over MSAA, Ctrl+Z takes them off and Ctrl+Y puts them back; after a

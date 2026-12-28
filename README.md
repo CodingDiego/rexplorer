@@ -262,6 +262,7 @@ Every change is written to the active profile in settings.ini and applies at onc
 | Ctrl+Shift+1 to 8, View menu | As in Explorer: extra large, large, medium and small icons, list, details, tiles, content. Thumbnails is in the View menu (`cmd.view_thumbnails` has no default key) |
 | Ctrl+wheel | Step through the nine views, one per notch |
 | Alt+Shift+P | Details pane (shares its place with the preview pane) |
+| Details pane focused | Up, Down, Home, End move between the values kept in the file; Enter or F2 edits one (Enter writes it, Esc or leaving drops it), 0 to 5 rates; Esc returns to the view |
 | Ctrl+Shift+C | Copy the selected paths as text (the folder's path when nothing is selected) |
 | Ctrl+numpad Plus | Size every column to fit |
 | Tab, Shift+Tab | Next, previous pane, like F6 (in a rename box Tab still renames the next item) |
@@ -275,7 +276,7 @@ Every change is written to the active profile in settings.ini and applies at onc
 | Ctrl+Z, Ctrl+Y | Undo, redo: rename, new items (the toolbar's New and the context menu's New submenu), delete to the Recycle Bin, paste (Keep-both copies included; a Skip leaves nothing to undo), drops on the list, the sidebar, crumbs, tabs and Home. `--desktop-icons` has its own for its Delete, rename, paste and drops. Undo touches only an item it can prove it made or moved: the file id it recorded, or for a paste or drop a name that was free before, of the shell's form (`x`, `x (2)`, `x - Copy`), holding the source's size and time (folders: the name only) |
 | Ctrl+I | Invert the selection |
 | F3 / Ctrl+E | Search box |
-| F6, Shift+F6 | Next, previous pane (view, breadcrumb, address, search, sidebar, tree, tab strip, navigation toolbar, tools bar, command bar). The preview and details pane is not a stop: it holds nothing to operate. From inside a text preview or a preview handler, Tab and F6 move on and every other key stays in the preview |
+| F6, Shift+F6 | Next, previous pane (view, breadcrumb, address, search, sidebar, tree, tab strip, navigation toolbar, tools bar, command bar). The details pane is the last stop while it shows a value that can be edited; the preview pane is not one: it holds nothing to operate. From inside a text preview or a preview handler, Tab and F6 move on and every other key stays in the preview |
 | Breadcrumb focused | Left, Right, Home, End move along the path; Enter goes there; Down, Alt+Down or Space opens that folder's list; Left on the first shown crumb, when some are hidden behind "...", opens the same menu a click on "..." does; Esc returns to the view |
 | A toolbar focused | Left, Right, Home, End move between buttons (no wrap; disabled buttons are skipped); Enter or Space presses; Down or Alt+Down opens the menu of New, Sort, View, More or Settings; Esc returns to the view |
 | F11 | Full screen |

@@ -3,6 +3,9 @@
 What Windows File Explorer does, and where rexplorer stands on each point. This file is the backlog: a row
 changes status only when the behaviour was proven on the built exe.
 
+**Totals, 2026-12-28: 179 rows. WORKS 159, WORKS (scratch base) 3, PARTIAL 11, UNVERIFIED 6, BROKEN 0, MISSING 0.**
+Counted by script from the table rows.
+
 **Totals, 2026-12-16 (gap review): 168 rows. WORKS 148, WORKS (scratch base) 3, PARTIAL 11, UNVERIFIED 6, BROKEN 0, MISSING 0.**
 The earlier lists only held behaviours someone had thought of, so "MISSING 0" was not true. This review compared
 Explorer's own menus, options and header with the code and added the rows it found absent.
@@ -221,6 +224,7 @@ dialogs and results are the shell's own.
 | Preview pane, Alt+P | WORKS | `panes.rs:180` | 2026-11-11 live: real Alt+P showed a text file's text and a JPEG's picture with name, size and type; a second Alt+P hid it. Network and cloud items untested. Scripts batch 2026-11-11: with the pane on, a row selected on Home crashed the window (0xC000041D, an empty detail line handed to DrawTextW as the dangling pointer 0x2; found by the soak, located from the minidump with a line-table build); fixed, and the new smoke `home-preview` FAILs on the old exe and PASSes on the fixed one. |
 | Home: location status column, sort | WORKS | `home.rs` `STATUS`, `next_sort` | v1 round: a Status column (cloud state, empty for local files), sort by header click or the Sort menu, for the session only. 2026-11-12 live (batch A): the Status column showed, empty for local files; real header clicks sorted the recent rows by Name, Size and Date both ways, and the Sort menu showed and changed the same state. A restart to confirm the sort lasts only for the session was not done. [#45](https://github.com/CodingDiego/rexplorer/issues/45) |
 | Details pane, Alt+Shift+P | WORKS | `panes.rs` `toggle_right`, `preview_pane.rs` | 2026-11-11 live: real Alt+Shift+P shows Size and Date modified for the selection and swaps with the preview pane; pressed again it hides. Fixed that day: values started at a fixed offset and overlapped long Spanish labels. Network and cloud items untested. |
+| Edit properties in the details pane (title, subject, tags, authors, comments, rating) | WORKS | `core/props.rs`, `file_props.rs`, `preview_pane.rs` | 2026-12-28 headless, release exe: smoke `details-edit` edits a .jpg's Title by click and by F2, reads it back from the file, rates it with a key, and gets an error box with the title kept when the file turns read-only or another program has it open. Selecting a file does not open it for writing. Dates and other types stay read-only; so do files on a network drive or only in the cloud. Office files, right-to-left layout and a real screen reader untested. |
 | Item count in the status bar | WORKS | `ui.rs:837` | 2026-11-12 live (batch A): the status bar read "15 items" with 15 rows, "14 items" after one went, and "15 items, 1 selected, 18 B" with one selected. |
 | Thumbnails and file-type icons | WORKS | `images.rs:33`, `source.rs:319` | 2026-11-12 live (batch A): three PNGs showed their own pictures in Large icons; folders and .txt files showed their type icons (screenshots). |
 | Icon overlays (shortcut arrow, OneDrive state) | UNVERIFIED | `item.rs` `overlay_slot` | Built 2026-11-09. Asked on the window thread for rows scrolled into view. 2026-11-12 live (batch A): a `.lnk` showed the shortcut arrow in Details and Large icons. OneDrive state overlays not tested (no OneDrive folder in the test area), so the row stays unproven. |

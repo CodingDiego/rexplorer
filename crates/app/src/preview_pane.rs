@@ -24,6 +24,10 @@ use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::UI::Shell::{IShellItem2, SHCreateItemFromParsingName};
 use windows::core::{GUID, HSTRING, PCWSTR, Result, w};
 
+#[path = "file_props.rs"]
+mod file_props;
+pub use file_props::has_editable;
+
 /// Reserved for the parent's notifications; the pane currently sends none.
 pub const PVN_FIRST: u32 = 0x9000;
 /// Posted to the pane by a worker that filled the cache for a file (its path waits in READY); the pane shows the
@@ -209,6 +213,8 @@ struct State {
     stamp: Option<Stamp>,
     /// Details mode (Alt+Shift+P): drawn instead of the caption, never with the Edit or a handler.
     details: Option<DetailsText>,
+    /// Details mode: what is kept inside the file, under `details`' rows.
+    props: file_props::Props,
     acc: Option<access::Server>,
     /// The lines last announced to screen readers (see `announce`).
     said: Vec<String>,
@@ -304,6 +310,7 @@ pub fn create(parent: HWND, id: usize) -> Result<HWND> {
             subject: None,
             stamp: None,
             details: None,
+            props: Default::default(),
             acc: None,
             said: Vec::new(),
             note: String::new(),
@@ -336,6 +343,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     let s = state(hwnd);
     if s.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    if let Some(r) = file_props::on_message(hwnd, s, msg, wparam, lparam) {
+        return r;
     }
     match msg {
         WM_CREATE => {
@@ -407,6 +417,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let (Some(d), true) = (&mut (*s).details, shown)
                 && !d.rows.iter().any(|r| r.0 == tr("preview.dimensions")) {
                     d.rows.push((tr("preview.dimensions"), text));
+                    file_props::place(hwnd, s);
                     announce(hwnd, s);
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
@@ -415,6 +426,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_DESTROY => {
             READY.forget(hwnd);
             DIMS.forget(hwnd);
+            file_props::PROPS.forget(hwnd);
             (*s).preview = None;
             (*s).subject = None;
             clear_bitmap(s);
@@ -461,6 +473,7 @@ unsafe fn relayout(hwnd: HWND) {
     if let Some(p) = &(*s).preview {
         let _ = p.set_rect(rc);
     }
+    file_props::place(hwnd, s);
     let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
@@ -539,17 +552,61 @@ fn label_split(left: i32, right: i32, widest: i32, gap: i32) -> i32 {
     (left + widest + gap).clamp(left + w * 2 / 5, left + w * 3 / 5)
 }
 
+/// Where the details pane's parts are, for what paints them, finds the one clicked and tells screen readers.
+struct Parts {
+    /// The edge of the picture's square; 0 without one.
+    edge: i32,
+    /// Top of the heading.
+    head: i32,
+    head_h: i32,
+    /// Height of every other line.
+    row: i32,
+    /// Top of `DetailsText::rows`.
+    rows: i32,
+    /// Where the values start.
+    split: i32,
+    right: i32,
+    /// Top of the rows of `file_props`.
+    props: i32,
+}
+
+unsafe fn details_parts(hwnd: HWND, s: *const State) -> Parts {
+    let c = content_rect(hwnd);
+    let none = Vec::new();
+    let rows = (*s).details.as_ref().map_or(&none, |d| &d.rows);
+    let values = &(*s).props.values;
+    let (head_h, row, gap) = (text_scale(hwnd, 24), text_scale(hwnd, 20), scale(hwnd, 8));
+    let above = head_h + row + gap + row * rows.len() as i32 + gap;
+    let mut edge = if (*s).bitmap.is_some() { details_edge(c.right - c.left, c.bottom - c.top, scale(hwnd, 256)) } else { 0 };
+    // In a low window the picture gives way to the values: there is no scrolling to them.
+    if !values.is_empty() {
+        edge = edge.min(c.bottom - c.top - gap - above - row * values.len() as i32).max(0);
+    }
+    let head = c.top + if edge > 0 { edge + gap } else { 0 };
+    let dc = GetDC(Some(hwnd));
+    let old = SelectObject(dc, if (*s).ui_font.is_invalid() { GetStockObject(DEFAULT_GUI_FONT) } else { (*s).ui_font.into() });
+    let widest = rows.iter().map(|r| r.0).chain(values.iter().map(|v| file_props::label(v.field))).map(|label| {
+        let t: Vec<u16> = label.encode_utf16().collect();
+        let mut size = windows::Win32::Foundation::SIZE::default();
+        let _ = GetTextExtentPoint32W(dc, &t, &mut size);
+        size.cx
+    });
+    let split = label_split(c.left, c.right, widest.max().unwrap_or(0), gap);
+    SelectObject(dc, old);
+    ReleaseDC(Some(hwnd), dc);
+    Parts { edge, head, head_h, row, rows: head + head_h + row + gap, split, right: c.right, props: head + above }
+}
+
 unsafe fn paint_details(hwnd: HWND, s: *mut State, hdc: HDC, mem: HDC) {
     let Some(d) = &(*s).details else { return };
     let c = content_rect(hwnd);
-    let edge = details_edge(c.right - c.left, c.bottom - c.top, scale(hwnd, 256));
-    let mut y = c.top;
-    if let Some((hb, bw, bh)) = (*s).bitmap.clone() {
+    let parts = details_parts(hwnd, s);
+    let edge = parts.edge;
+    if let (Some((hb, bw, bh)), true) = ((*s).bitmap.clone(), edge > 0) {
         let fit = (edge as f64 / bw.max(1) as f64).min(edge as f64 / bh.max(1) as f64).min(1.0);
         let (dw, dh) = (((bw as f64 * fit) as i32).max(1), ((bh as f64 * fit) as i32).max(1));
         let x = c.left + ((c.right - c.left - dw) / 2).max(0);
-        blend(hdc, mem, &hb, (x, y + ((edge - dh) / 2).max(0), dw, dh), (bw, bh));
-        y += edge + scale(hwnd, 8);
+        blend(hdc, mem, &hb, (x, c.top + ((edge - dh) / 2).max(0), dw, dh), (bw, bh));
     }
     let font = if (*s).ui_font.is_invalid() { GetStockObject(DEFAULT_GUI_FONT) } else { (*s).ui_font.into() };
     let of = SelectObject(mem, font);
@@ -566,23 +623,14 @@ unsafe fn paint_details(hwnd: HWND, s: *mut State, hdc: HDC, mem: HDC) {
         let f = crate::rtl::text(mem, &t, fmt);
         DrawTextW(mem, &mut t, &mut r, f);
     };
-    let (h_head, h_row, gap) = (text_scale(hwnd, 24), text_scale(hwnd, 20), scale(hwnd, 8));
-    line(y, c.left, c.right, h_head, (*s).text, &d.heading);
-    y += h_head;
-    line(y, c.left, c.right, h_row, (*s).secondary, &d.sub);
-    y += h_row + gap;
-    let widest = d.rows.iter().map(|(label, _)| {
-        let t: Vec<u16> = label.encode_utf16().collect();
-        let mut size = windows::Win32::Foundation::SIZE::default();
-        let _ = windows::Win32::Graphics::Gdi::GetTextExtentPoint32W(mem, &t, &mut size);
-        size.cx
-    });
-    let split = label_split(c.left, c.right, widest.max().unwrap_or(0), gap);
-    for (label, value) in &d.rows {
-        line(y, c.left, split, h_row, (*s).secondary, label);
-        line(y, split, c.right, h_row, (*s).text, value);
-        y += h_row;
+    line(parts.head, c.left, c.right, parts.head_h, (*s).text, &d.heading);
+    line(parts.head + parts.head_h, c.left, c.right, parts.row, (*s).secondary, &d.sub);
+    for (i, (label, value)) in d.rows.iter().enumerate() {
+        let y = parts.rows + i as i32 * parts.row;
+        line(y, c.left, parts.split, parts.row, (*s).secondary, label);
+        line(y, parts.split, c.right, parts.row, (*s).text, value);
     }
+    file_props::paint(hwnd, s, mem, line);
     SelectObject(mem, of);
 }
 
@@ -639,6 +687,7 @@ pub fn show(hwnd: HWND, subject: Option<Subject>) {
             (*s).subject = subject;
             return;
         }
+        file_props::clear(hwnd, s);
         reset(s);
         if let Some(sub) = subject {
             present(hwnd, s, &sub, true);
@@ -653,7 +702,7 @@ pub fn show(hwnd: HWND, subject: Option<Subject>) {
 /// caption's name and detail line.
 fn spoken(s: &State) -> Vec<String> {
     let lines: Vec<String> = match &s.details {
-        Some(d) => [d.heading.clone(), d.sub.clone()].into_iter().chain(d.rows.iter().map(|(l, v)| format!("{l}: {v}"))).collect(),
+        Some(d) => [d.heading.clone(), d.sub.clone()].into_iter().chain(d.rows.iter().map(|(l, v)| format!("{l}: {v}"))).chain(s.props.spoken()).collect(),
         None => vec![s.name.clone(), s.detail.clone()],
     };
     lines.into_iter().filter(|t| !t.is_empty()).collect()
@@ -679,14 +728,16 @@ unsafe fn acc_tree(hwnd: HWND, s: &State, t: &mut access::Tree) {
     let lines = spoken(s);
     t.name = if s.note.is_empty() { lines.first().cloned().unwrap_or_else(|| tr("preview.pane_name").into()) } else { s.note.clone() };
     t.role = ROLE_SYSTEM_PANE;
-    // The caption's lines are where they are drawn; the details rows are not laid out anywhere a reader can ask, so
-    // each stands for the whole pane.
+    // The caption's lines are where they are drawn; the details rows stand for the whole pane each, but for the ones
+    // that can be edited.
     let whole = client(hwnd);
     let caption = if s.details.is_none() { caption_rects(hwnd).to_vec() } else { Vec::new() };
     let drawn = [&s.name, &s.detail].into_iter().zip(caption).filter(|(text, _)| !text.is_empty()).map(|(_, r)| r);
-    for (name, rect) in lines.into_iter().zip(drawn.chain(std::iter::repeat(whole))) {
+    let plain = lines.len() - s.props.values.len();
+    for (name, rect) in lines.into_iter().take(plain).zip(drawn.chain(std::iter::repeat(whole))) {
         t.items.push(access::Item { name, role: ROLE_SYSTEM_STATICTEXT, state: STATE_SYSTEM_READONLY, rect, ..Default::default() });
     }
+    file_props::acc_items(hwnd, s, t);
 }
 
 /// Back to an empty pane: no handler, subject, picture, details or text.
@@ -710,21 +761,21 @@ pub fn show_details(hwnd: HWND, subject: Option<Subject>, text: DetailsText, dim
         if s.is_null() {
             return;
         }
+        let path = subject.as_ref().filter(|sub| !sub.is_folder).and_then(|sub| sub.path.clone());
+        // The same file again (its folder changed): its values stay, and the edit open on one, until they are read again.
+        if path.is_none() || path != (*s).subject.as_ref().and_then(|sub| sub.path.clone()) {
+            file_props::clear(hwnd, s);
+        }
         reset(s);
         (*s).details = Some(text);
+        if let Some(path) = path {
+            file_props::load(hwnd, path, dims);
+        }
         if let Some(sub) = subject {
             present(hwnd, s, &sub, true);
-            if let (true, Some(path)) = (dims, sub.path.clone()) {
-                let notify = hwnd.0 as isize;
-                std::thread::spawn(move || {
-                    crate::ui::background_priority();
-                    let _com = ComInit::mta();
-                    let Some(text) = image_dimensions(&path) else { return };
-                    let _ = DIMS.post(notify, PV_DIMS, (path, text));
-                });
-            }
             (*s).subject = Some(sub);
         }
+        file_props::place(hwnd, s);
         announce(hwnd, s);
         let _ = InvalidateRect(Some(hwnd), None, false);
     }

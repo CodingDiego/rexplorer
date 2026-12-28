@@ -837,7 +837,9 @@ unsafe fn pane_accel(app: *mut App, msg: &MSG, focus: HWND) -> bool {
     let bars = [(*app).nav, (*app).tools, (*app).cmdbar].contains(&focus);
     // The preview's text, reached by a click, is no trap: Tab and F6 leave it. Its other keys stay its own.
     let leaves_preview = matches!(VIRTUAL_KEY(msg.wParam.0 as u16), VK_TAB | VK_F6) && inside((*app).panes.preview);
-    bars || leaves_preview || focus == (*app).search || focus == (*app).sidebar || focus == (*app).strip || focus == (*app).crumbs || (panes && !edit_keeps_tab(msg))
+    // On a value of the details pane plain keys are the pane's (F2 edits the value, not the file's name).
+    let details = focus == (*app).panes.preview && (msg.message == WM_SYSKEYDOWN || GetKeyState(VK_CONTROL.0 as i32) < 0);
+    bars || leaves_preview || details || focus == (*app).search || focus == (*app).sidebar || focus == (*app).strip || focus == (*app).crumbs || (panes && !edit_keeps_tab(msg))
 }
 
 /// Tab in an Edit (a rename in the tree or the embedded view) is the Edit's: it commits and edits the next item.
