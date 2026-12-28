@@ -309,7 +309,7 @@ unsafe fn refresh_control(app: *mut App) {
     if let Some(s) = state(h) {
         relayout(h, s);
         let _ = InvalidateRect(Some(h), None, false);
-        access::event(EVENT_OBJECT_REORDER, h, None);
+        access::win_event(EVENT_OBJECT_REORDER, h, None);
     }
 }
 
@@ -736,8 +736,8 @@ unsafe fn announce(hwnd: HWND, s: &State) {
     if GetFocus() == hwnd
         && let Some(i) = focus_index(s)
     {
-        access::event(EVENT_OBJECT_FOCUS, hwnd, Some(i));
-        access::event(EVENT_OBJECT_SELECTION, hwnd, Some(i));
+        access::win_event(EVENT_OBJECT_FOCUS, hwnd, Some(i));
+        access::win_event(EVENT_OBJECT_SELECTION, hwnd, Some(i));
     }
 }
 
@@ -1109,7 +1109,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
         WM_PAINT => paint(hwnd, s),
-        WM_GETOBJECT if access::is_client(lparam) => return s.acc.get_or_insert_with(|| access::Server::new(hwnd)).answer(wparam),
+        WM_GETOBJECT if access::is_client(lparam) => return s.acc.get_or_insert_with(|| access::Server::new(hwnd)).answer(wparam, lparam),
         access::WM_ACC_ITEMS if access::own_send(hwnd, msg, lparam) => {
             acc_tree(hwnd, s, &mut *(lparam.0 as *mut access::Tree));
             return LRESULT(1);

@@ -391,10 +391,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             return LRESULT(0);
         }
         WM_ERASEBKGND => return LRESULT(1),
-        WM_GETOBJECT if access::is_client(lparam) => {
+        WM_GETOBJECT if access::is_object(lparam) => {
             let st = state(hwnd);
             if !st.is_null() {
-                return (*st).acc.get_or_insert_with(|| access::Server::new(hwnd)).answer(wparam);
+                return (*st).acc.get_or_insert_with(|| access::Server::new(hwnd)).answer(wparam, lparam);
             }
         }
         access::WM_ACC_ITEMS if access::own_send(hwnd, msg, lparam) => {

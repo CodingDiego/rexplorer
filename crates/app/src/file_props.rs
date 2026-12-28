@@ -469,7 +469,13 @@ mod tests {
             (*s).props.values = vec![value(Field::Title, "", true), value(Field::Subject, "fixed", false), value(Field::Comments, "one\r\ntwo", true), value(Field::Rating, "3", true)];
             assert!(has_editable(pane));
             let acc = object(pane);
-            assert_eq!(kids(&acc).into_iter().map(|k| k.name).collect::<Vec<_>>(), ["a.jpg", "Size: 5 KB", "Title: Add text", "Subject: fixed", "Comments: one two", "Rating: 3 of 5 stars"]);
+            let lines = ["a.jpg", "Size: 5 KB", "Title: Add text", "Subject: fixed", "Comments: one two", "Rating: 3 of 5 stars"];
+            assert_eq!(kids(&acc).into_iter().map(|k| k.name).collect::<Vec<_>>(), lines);
+            assert_eq!(uia_kids(pane).into_iter().map(|k| k.0).collect::<Vec<_>>(), lines, "the same rows through UI Automation");
+            assert!(uia_act(pane, "Subject: fixed", UIA_InvokePatternId).is_err());
+            uia_act(pane, "Title: Add text", UIA_InvokePatternId).unwrap();
+            let edit = (*s).props.edit.as_ref().expect("Invoke opens the edit").hwnd;
+            SendMessageW(pane, PV_END_EDIT, Some(WPARAM(0)), Some(LPARAM(edit.0 as isize)));
 
             let key = |k: VIRTUAL_KEY| SendMessageW(pane, WM_KEYDOWN, Some(WPARAM(k.0 as usize)), None);
             let on = || (*s).props.focused();

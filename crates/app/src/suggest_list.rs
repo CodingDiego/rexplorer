@@ -331,7 +331,7 @@ unsafe fn show(app: *mut App, edit: HWND, mut rows: Vec<Row>, keep: bool) {
     if keep { s.list.refill(rows, n) } else { s.list.set(rows, n) }
     let _ = SetWindowPos(popup, Some(HWND_TOP), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     let _ = InvalidateRect(Some(popup), None, false);
-    access::event(EVENT_OBJECT_REORDER, popup, None);
+    access::win_event(EVENT_OBJECT_REORDER, popup, None);
 }
 
 /// Closes the list, if open. A screen reader's focus on a row goes back to the box.
@@ -346,7 +346,7 @@ pub(crate) unsafe fn close(app: *mut App) {
     (*app).suggest.hot = None;
     let _ = ShowWindow((*app).suggest.popup, SW_HIDE);
     if std::mem::take(&mut (*app).suggest.on_row) {
-        access::event(EVENT_OBJECT_FOCUS, edit, None);
+        access::win_event(EVENT_OBJECT_FOCUS, edit, None);
     }
 }
 
@@ -356,8 +356,8 @@ unsafe fn moved(app: *mut App) {
     let _ = InvalidateRect(Some(popup), None, false);
     if let Some(i) = (*app).suggest.list.selected() {
         (*app).suggest.on_row = true;
-        access::event(EVENT_OBJECT_FOCUS, popup, Some(i));
-        access::event(EVENT_OBJECT_SELECTION, popup, Some(i));
+        access::win_event(EVENT_OBJECT_FOCUS, popup, Some(i));
+        access::win_event(EVENT_OBJECT_SELECTION, popup, Some(i));
     }
 }
 
@@ -369,7 +369,7 @@ unsafe fn scroll(app: *mut App, rows: i32) {
 /// The user changed the box text.
 unsafe fn typed(app: *mut App, edit: HWND) {
     if std::mem::take(&mut (*app).suggest.on_row) {
-        access::event(EVENT_OBJECT_FOCUS, edit, None);
+        access::win_event(EVENT_OBJECT_FOCUS, edit, None);
     }
     let text = window_text(edit);
     if text.is_empty() { close(app) } else { offer(app, edit, &text) }
@@ -517,7 +517,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             return LRESULT(0);
         }
-        WM_GETOBJECT if access::is_client(lparam) => return (*app).suggest.acc.get_or_insert_with(|| access::Server::new(hwnd)).answer(wparam),
+        // MSAA only: the rows take the focus while the keyboard is in the address box, and UI Automation clients drop
+        // such an event. Its events are `win_event`s, as reading the tree marks the rows as served.
+        WM_GETOBJECT if access::is_client(lparam) => return (*app).suggest.acc.get_or_insert_with(|| access::Server::new(hwnd)).answer(wparam, lparam),
         access::WM_ACC_ITEMS if access::own_send(hwnd, msg, lparam) => {
             acc_tree(app, hwnd, &mut *(lparam.0 as *mut access::Tree));
             return LRESULT(1);

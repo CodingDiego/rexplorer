@@ -2891,6 +2891,138 @@ Run-Check 'accessibility-uia' {
   } finally { Remove-Fresh }
 }
 
+# The controls' own UI Automation providers, driven by a native client in a process of its own (smoke-uia.ps1 -Serve):
+# for the tabs, sidebar, crumbs, toolbars, status bar, Home, preview and details pane and palette, the control type of the control and
+# of each item, a name on each, the patterns each kind offers, and one action per pattern with its effect in the window.
+Run-Check 'uia-patterns' {
+  $dir = Join-Path $env:TEMP "rexplorer-smoke-uia-$PID"
+  New-Item -ItemType Directory -Path (Join-Path $dir 'inner') -Force | Out-Null
+  Set-Content -Path (Join-Path $dir 'inner\a.txt') -Value 'rexplorer uia smoke'
+  $bmp = New-Object Drawing.Bitmap 64, 48; $bmp.Save((Join-Path $dir 'inner\a.jpg'), [Drawing.Imaging.ImageFormat]::Jpeg); $bmp.Dispose()
+  $si = New-Object Diagnostics.ProcessStartInfo 'powershell', ('-NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $PSScriptRoot 'smoke-uia.ps1') + '" -Serve')
+  $si.UseShellExecute = $false; $si.RedirectStandardOutput = $true; $si.RedirectStandardInput = $true; $si.CreateNoWindow = $true
+  $si.StandardOutputEncoding = [Text.Encoding]::UTF8
+  $client = [Diagnostics.Process]::Start($si)
+  # In a UTF-8 console (a hosted runner's) .NET starts the client's input with a byte order mark: on a line of its own.
+  $client.StandardInput.WriteLine()
+  $ask = { param($h, $what, $item)
+    $client.StandardInput.WriteLine("$([int64]$h) $what $item")
+    while ($true) {
+      $line = $client.StandardOutput.ReadLineAsync()
+      if (-not $line.Wait(20000)) { throw "no UI Automation answer to '$what $item' within 20 s" }
+      if ($null -eq $line.Result) { throw 'the UI Automation client ended' }
+      if ($line.Result -eq '.') { break }
+      if ($line.Result -like 'error *') { throw "'$what $item': $($line.Result)" }
+      $line.Result
+    } }
+  $read = { param($h) , @(& $ask $h 'read' 0 | ForEach-Object { $f = $_ -split '\|', 5; [pscustomobject]@{ Type = [int]$f[0]; Can = $f[1]; Sel = $f[2] -eq 'True'; Open = $f[3]; Name = $f[4] } }) }
+  # Child index (the control itself is entry 0 of a read) of the first item that $test holds for.
+  $find = { param($h, $test) $r = & $read $h; for ($i = 1; $i -lt $r.Count; $i++) { if (& $test $r[$i]) { return $i - 1 } }; throw "no such item among '$(@($r | ForEach-Object Name) -join "', '")'" }
+  $class = { param($cls) [W]::FindWindowEx($script:main, [IntPtr]::Zero, $cls, [NullString]::Value) }
+  $titled = { param($name) Wait-Until { (Get-Title $script:main) -like "$name*" } 5000 }
+  $bad = New-Object Collections.ArrayList; $d = New-Object Collections.ArrayList
+  # UIA ControlType ids: Button 50000, List 50008, ListItem 50007, StatusBar 50017, Tab 50018, TabItem 50019, Text 50020,
+  # ToolBar 50021, Pane 50033, and the patterns each item type must offer (a state's own pattern may come on top).
+  $shape = { param($what, $h, $type, $kinds)
+    $r = & $read $h
+    $own = @($r | Select-Object -Skip 1 | Where-Object { $kinds.ContainsKey($_.Type) })
+    $off = @($r | Select-Object -Skip 1 | Where-Object { -not $kinds.ContainsKey($_.Type) -and $_.Type -notin 50004, 50014, 50030 } | ForEach-Object { "$($_.Type) '$($_.Name)'" })
+    $off += @($own | Where-Object { -not $_.Name -or $_.Can -notmatch $kinds[$_.Type] } | ForEach-Object { "$($_.Type) '$($_.Name)' offers '$($_.Can)'" })
+    if ($r[0].Type -ne $type -or -not $r[0].Name -or -not $own -or $off) { $null = $bad.Add("${what}: type $($r[0].Type) '$($r[0].Name)', $($own.Count) items, wrong: $($off -join ', ')") }
+    else { $null = $d.Add("$what $($own.Count)") } }
+  $does = { param($what, $ok) if ($ok) { $null = $d.Add($what) } else { $null = $bad.Add("no effect: $what (title '$(Get-Title $script:main)')") } }
+  try {
+    if (-not (Launch-Fresh (Join-Path $dir 'inner'))) { return @('FAIL', 'no main window within 5 s') }
+    $null = & $titled 'inner'
+    $tabs = & $class 'RexTabs'; $crumbs = & $class 'RexCrumbs'; $status = & $class 'RexStatus'; $sb = Get-Sidebar; $bar = Get-CmdBar
+    if (-not (Wait-Until { [int][W]::SendMessage($sb, 0x8041, [IntPtr]1, [IntPtr]::Zero) -ge 0 } 20000)) { return @('FAIL', 'the sidebar listed no rows within 20 s') }
+    $null = Send-Command 24   # the preview pane, on a.txt (End)
+    $null = [W]::PostMessage((Get-List $script:main), 0x100, [IntPtr]0x23, [IntPtr]::Zero)
+    Start-Sleep -Milliseconds 600
+    & $shape 'tabs' $tabs 50018 @{ 50019 = '^s$'; 50000 = '^i$' }
+    & $shape 'sidebar' $sb 50008 @{ 50007 = '^is$' }
+    & $shape 'crumbs' $crumbs 50021 @{ 50000 = '^ie$' }
+    & $shape 'command bar' $bar 50021 @{ 50000 = '^i[et]?$' }
+    & $shape 'navigation bar' ([W]::ChildAnswering($script:main, 'RexToolbar', 0x8044, 1)) 50021 @{ 50000 = '^i[et]?$' }
+    & $shape 'status bar' $status 50017 @{ 50020 = '^$'; 50000 = '^it?$' }
+    & $shape 'preview pane' (& $class 'RexPreview') 50033 @{ 50020 = '^$' }
+    # Windows adds a control's child windows to our items: the previewed text's box (Edit 50004 or Document 50030).
+    & $does 'the preview keeps its text box' (Wait-Until { (& $read (& $class 'RexPreview')) | Where-Object { $_.Type -in 50004, 50030 } } 3000)
+    # The details pane (68) on a.jpg: the values kept in the file (0x8055: where value i is), and Invoke edits one.
+    $null = Send-Command 68
+    Select-Rows (Get-List $script:main) @('a.jpg') 'a.jpg'
+    $pane = & $class 'RexPreview'
+    if (-not (Wait-Until { [int64][W]::SendMessage($pane, 0x8055, [IntPtr]5, [IntPtr]::Zero) -ge 0 } 5000)) { return @('FAIL', "a .jpg's six values are not in the details pane") }
+    & $shape 'details pane' $pane 50033 @{ 50020 = '^$'; 50000 = '^i$' }
+    & $ask $pane 'invoke' (& $find $pane { param($e) $e.Name -like 'Title:*' })
+    & $does 'Invoke on a value of the details pane opens its edit' (Wait-Until { [W]::VisibleEdit($pane) -ne [IntPtr]::Zero } 3000)
+    # Crumbs, on a path short enough to show the parent's: Invoke goes there.
+    Go-Address (Join-Path $env:SystemRoot 'System32'); $null = & $titled 'System32'
+    $leaf = Split-Path $env:SystemRoot -Leaf
+    $null = Wait-Until { (& $read $crumbs) | Where-Object Name -eq $leaf } 3000
+    & $ask $crumbs 'invoke' (& $find $crumbs { param($e) $e.Name -eq $leaf })
+    & $does 'Invoke on a crumb goes there' (& $titled $leaf)
+    # Tabs: the New tab button, then SelectionItem on tab 1 and on tab 2.
+    & $ask $tabs 'invoke' (& $find $tabs { param($e) $e.Type -eq 50000 })
+    & $does 'Invoke on New tab opens one' (Wait-Until { @((& $read $tabs) | Where-Object Type -eq 50019).Count -eq 2 -and (Get-Title $script:main) -notlike "$leaf*" } 5000)
+    $second = Get-Title $script:main
+    & $ask $tabs 'select' 0
+    & $does 'Select on tab 1 switches to it' ((& $titled $leaf) -and (& $read $tabs)[1].Sel)
+    & $ask $tabs 'select' 1
+    & $does 'Select on tab 2 switches to it' ((Wait-Until { (Get-Title $script:main) -eq $second } 5000) -and (& $read $tabs)[2].Sel)
+    # Home: Select marks an item and stays, Invoke opens it.
+    $hp = Get-HomePage
+    if (Wait-Until { [W]::IsWindowVisible($hp) } 3000) {
+      & $shape 'Home' $hp 50008 @{ 50007 = '^is$'; 50019 = '^s$' }
+      # A tile, which is a folder: a recent row would open its file in another program.
+      $tiles = [int][W]::SendMessage($hp, 0x8052, [IntPtr]::Zero, [IntPtr]::Zero) -shr 16
+      $tile = & $find $hp { param($e) $e.Type -eq 50007 -and -not $e.Sel }
+      if ($tile -ge $tiles) { return @('FAIL', "Home has no free tile ($tiles tiles)") }
+      & $ask $hp 'select' $tile
+      & $does 'Select on a Home item marks it' (Wait-Until { (& $read $hp)[$tile + 1].Sel -and [W]::IsWindowVisible($hp) } 3000)
+      & $ask $hp 'invoke' $tile
+      & $does 'Invoke on a Home item opens it' (Wait-Until { -not [W]::IsWindowVisible($hp) } 5000)
+    } else { $null = $bad.Add('no Home page') }
+    # Sidebar: Invoke on one row, Select on another.
+    foreach ($act in 'invoke', 'select') {
+      $before = Get-Title $script:main
+      $row = & $find $sb { param($e) -not $e.Sel -and -not ($before -like "$($e.Name)*") }
+      & $ask $sb $act $row
+      & $does "$act on a sidebar row goes there" (Wait-Until { (Get-Title $script:main) -ne $before -and (& $read $sb)[$row + 1].Sel } 8000)
+    }
+    # A command bar menu: Expand opens it, the state says so, Collapse closes it. (A crumb's needs the foreground.)
+    Go-Address (Join-Path $dir 'inner'); $null = & $titled 'inner'
+    $menuItem = & $find $bar { param($e) $e.Can -match 'e' }
+    & $ask $bar 'expand' $menuItem
+    $up = (Wait-Menu 10000) -ne [IntPtr]::Zero
+    $open = (& $read $bar)[$menuItem + 1].Open
+    & $ask $bar 'collapse' $menuItem
+    $gone = Wait-Until { [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32768') -eq [IntPtr]::Zero } 3000
+    & $does "Expand on a menu button opens its menu (up=$up, state=$open), Collapse closes it (gone=$gone)" ($up -and $open -eq '1' -and $gone -and (& $read $bar)[$menuItem + 1].Open -eq '0')
+    # The user opens another menu later: the button Expand was used on does not read as open again.
+    & $ask $bar 'expand' $menuItem; $up = (Wait-Menu 10000) -ne [IntPtr]::Zero; Close-Menu
+    $first = (& $read $bar)[$menuItem + 1].Name
+    & $ask $bar 'invoke' (& $find $bar { param($e) $e.Can -match 'e' -and $e.Name -ne $first })
+    $up = $up -and (Wait-Menu 10000) -ne [IntPtr]::Zero
+    $stale = (& $read $bar)[$menuItem + 1].Open; Close-Menu
+    & $does "'$first' reads closed while another button's menu is up (up=$up, state=$stale)" ($up -and $stale -eq '0')
+    # Status bar: the Large icons button changes the view (LVM_GETVIEW).
+    $view = { [int][W]::SendMessage((Get-List $script:main), 0x108F, [IntPtr]::Zero, [IntPtr]::Zero) }; $was = & $view
+    & $ask $status 'invoke' (& $find $status { param($e) $e.Type -eq 50000 -and $e.Can -notmatch 't' })
+    & $does 'Invoke on a status bar view button changes the view' (Wait-Until { (& $view) -ne $was } 3000)
+    # The palette (CMD_PALETTE 14): Select moves its highlight and picks nothing.
+    $null = Send-Command 14
+    $script:pal = [IntPtr]::Zero
+    $null = Wait-Until { $script:pal = [Fit]::Top([uint32]$script:cur.Id, 'RexPalette'); $script:pal -ne [IntPtr]::Zero } 5000
+    $null = Wait-Until { @((& $read $script:pal) | Where-Object Type -eq 50007).Count -ge 2 } 5000
+    & $shape 'palette' $script:pal 50008 @{ 50007 = '^is$' }
+    & $does 'the palette keeps its search box' ((& $read $script:pal) | Where-Object Type -eq 50004)
+    & $ask $script:pal 'select' (& $find $script:pal { param($e) $e.Type -eq 50007 -and -not $e.Sel })
+    & $does 'Select on a palette row highlights it' (Wait-Until { $on = @((& $read $script:pal) | Where-Object { $_.Type -eq 50007 }); -not $on[0].Sel -and $on[1].Sel } 3000)
+    if ($bad.Count) { @('FAIL', ($bad -join '; ')) } else { @('PASS', ($d -join '; ')) }
+  } finally { try { $client.StandardInput.Close(); if (-not $client.WaitForExit(2000)) { $client.Kill() } } catch {}; Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
 # What a managed System.Windows.Automation client reads (#118), through Get-ManagedKids: the items of the tabs, crumbs,
 # command bar, sidebar and Home, by the same names, in the same order, as MSAA's shown items.
 Run-Check 'accessibility-managed' {

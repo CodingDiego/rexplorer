@@ -460,6 +460,7 @@ unsafe fn acc_tree(hwnd: HWND, s: &State, t: &mut access::Tree) {
             rect: rect(hwnd, s, i),
             action: rexplorer_core::i18n::tr("tb.action_press"),
             shortcut,
+            expands: b.opens_menu(),
             ..Default::default()
         });
     }
@@ -718,12 +719,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     let Some(s) = state(hwnd) else { return DefWindowProcW(hwnd, msg, wparam, lparam) };
     match msg {
         WM_ERASEBKGND => return LRESULT(1),
-        WM_GETOBJECT if access::is_client(lparam) => return s.acc.get_or_insert_with(|| access::Server::new(hwnd)).answer(wparam),
+        WM_GETOBJECT if access::is_object(lparam) => return s.acc.get_or_insert_with(|| access::Server::new(hwnd)).answer(wparam, lparam),
         access::WM_ACC_ITEMS if access::own_send(hwnd, msg, lparam) => {
             acc_tree(hwnd, s, &mut *(lparam.0 as *mut access::Tree));
             return LRESULT(1);
         }
-        access::WM_ACC_INVOKE => {
+        access::WM_ACC_INVOKE | access::WM_ACC_EXPAND => {
             let cmd = nth_button(&s.buttons, wparam.0).map(|i| &s.buttons[i]).filter(|b| b.enabled).map(|b| b.cmd);
             if let Some(cmd) = cmd {
                 by_key(|| command(hwnd, cmd));
@@ -1184,6 +1185,11 @@ mod tests {
             ACC_CMD.store(0, SeqCst);
             assert_eq!(invoke(&acc, 2).unwrap_err().code(), DISP_E_MEMBERNOTFOUND);
             assert_eq!(ACC_CMD.load(SeqCst), 0);
+            uia_act(tb, "Preview", UIA_ExpandCollapsePatternId).unwrap();
+            assert_eq!(ACC_CMD.load(SeqCst), 13, "Expand opens a menu button's menu");
+            assert!(uia_act(tb, "Back", UIA_ExpandCollapsePatternId).is_err());
+            assert!(uia_act(tb, "Forward", UIA_InvokePatternId).is_err(), "disabled");
+            assert_eq!(ACC_CMD.load(SeqCst), 13);
             let hk = hook();
             set_enabled(tb, 12, true);
             assert!(hk.take().contains(&(EVENT_OBJECT_STATECHANGE, tb, 2)));

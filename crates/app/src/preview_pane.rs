@@ -371,7 +371,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
-        WM_GETOBJECT if access::is_client(lparam) => (*s).acc.get_or_insert_with(|| access::Server::new(hwnd)).answer(wparam),
+        WM_GETOBJECT if access::is_object(lparam) => (*s).acc.get_or_insert_with(|| access::Server::new(hwnd)).answer(wparam, lparam),
         access::WM_ACC_ITEMS if access::own_send(hwnd, msg, lparam) => {
             acc_tree(hwnd, &*s, &mut *(lparam.0 as *mut access::Tree));
             LRESULT(1)
@@ -710,17 +710,15 @@ fn spoken(s: &State) -> Vec<String> {
 
 /// Raises NAMECHANGE for the pane (named by its first line) and for each line that changed since the last call.
 unsafe fn announce(hwnd: HWND, s: *mut State) {
-    let st = &mut *s;
-    let now = spoken(st);
-    if now == st.said {
+    let now = spoken(&*s);
+    if now == (*s).said {
         return;
     }
-    for (i, t) in now.iter().enumerate() {
-        if st.said.get(i) != Some(t) {
-            access::event(EVENT_OBJECT_NAMECHANGE, hwnd, Some(i));
-        }
+    let before = std::mem::replace(&mut (*s).said, now.clone());
+    // No borrow of the state from here on: a client that listens has `event` ask this window for its items.
+    for i in (0..now.len()).filter(|&i| before.get(i) != Some(&now[i])) {
+        access::event(EVENT_OBJECT_NAMECHANGE, hwnd, Some(i));
     }
-    st.said = now;
     access::event(EVENT_OBJECT_NAMECHANGE, hwnd, None);
 }
 
