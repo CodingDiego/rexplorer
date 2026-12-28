@@ -6,6 +6,9 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 
 ## Unreleased
 
+- The desktop icons view (`--desktop-icons`): a file made just as it starts now shows, its icon list has a name for
+  screen readers, and Rename always opens the name for editing.
+
 ## 1.5.0 - 2026-12-27
 
 Changes since 1.4.1.
