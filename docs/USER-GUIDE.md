@@ -928,6 +928,9 @@ folders, network drives and slow shell extensions can take a while. Wait, or pre
 tries again. If one path always hangs (for example a disconnected network share), open it in Windows Explorer with
 Ctrl+Shift+E.
 
+**A drive locked by BitLocker.** When you open it yourself, Windows' unlock prompt comes up. Once the drive is unlocked
+its files are listed. If you close the prompt, the status bar says the drive is locked; unlock it later and press F5.
+
 **"Access denied" or a share that wants a password.** When you open a folder yourself (a click, Enter, the address
 bar, the sidebar or the tree) and Windows refuses it, rexplorer asks Windows once more with its window, so Windows
 can ask you: "You don't currently have permission to access this folder" with Continue (which changes the folder's

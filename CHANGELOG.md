@@ -12,6 +12,8 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
   rating. Click a value, or press Enter or F2 on it; Enter writes it into the file, Esc leaves the file as it was.
 - Screen readers and other assistive tools can now act on the tabs, sidebar, address bar, Home, toolbars, status bar
   and command palette directly: select a tab, open a place, open a button's menu.
+- Opening a drive locked by BitLocker brings up Windows' unlock prompt and the status bar says the drive is locked. It
+  showed an empty folder before, while Explorer opened error windows.
 
 ## 1.5.0 - 2026-12-27
 

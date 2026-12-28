@@ -1472,7 +1472,7 @@ pub(crate) unsafe fn update_status(app: *mut App) {
     let mut left = statusbar::summary(count, held, selected, selected_bytes(app, selected));
     if let Some(Source::Shell(l)) = source(app)
         && let Some(e) = &l.denied {
-            left = trf("status.access_denied", &[("error", e)]);
+            left = nav::refusal(e);
         }
     if matches!(source(app), Some(Source::Shell(l)) if crate::places::is_network(&l.folder.parsing_name)) {
         left = crate::places::status(&left, count);

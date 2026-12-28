@@ -1205,11 +1205,7 @@ pub fn remove_tree(s: &Mutex<Session>, path: &str, dir: bool, cancel: &AtomicBoo
 /// Windows' own ssh.exe, by its absolute path under the system folder: a planted ssh.exe in the current folder or on
 /// PATH is never used.
 pub fn ssh_path() -> PathBuf {
-    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
-    let mut buf = [0u16; 260];
-    let n = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
-    let sys = if n > 0 && n < buf.len() { String::from_utf16_lossy(&buf[..n]) } else { r"C:\Windows\System32".into() };
-    Path::new(&sys).join("OpenSSH").join("ssh.exe")
+    crate::fallback::system_dir().join("OpenSSH").join("ssh.exe")
 }
 
 /// Whether Windows' optional feature "OpenSSH Client" is there.

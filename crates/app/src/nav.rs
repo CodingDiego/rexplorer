@@ -5,11 +5,12 @@ use super::*;
 use crate::places;
 use crate::source::Source;
 use crate::ui::{Entry, hinted};
+use rexplorer_core::folder::is_locked;
 use rexplorer_core::i18n::{tr, trf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
-use windows::Win32::Foundation::{E_ABORT, FILETIME, SYSTEMTIME};
+use windows::Win32::Foundation::{E_ABORT, FILETIME, FVE_E_LOCKED_VOLUME, SYSTEMTIME};
 use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_IFIRSTDAYOFWEEK, LOCALE_RETURN_NUMBER};
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime};
@@ -115,7 +116,7 @@ pub(crate) struct Listing {
     /// Home and Quick Access: what the Home page shows, built with the listing.
     pub home: Option<home::Content>,
     /// A filesystem folder the file system refuses to read (listed empty): why (the status bar says it).
-    pub denied: Option<String>,
+    pub denied: Option<std::io::Error>,
     /// This listing's own number: a reload (F5) is another listing.
     pub id: u64,
 }
@@ -394,10 +395,14 @@ pub(crate) unsafe fn navigate(app: *mut App, t: usize, target: Target, history: 
             let latest = latest.clone();
             move || latest.load(Ordering::Relaxed) != generation
         };
-        if let Some(target) = again.filter(|_| may_ask(&result) && !superseded())
-            && ask_again(target.clone(), hwnd, gone)
-        {
-            result = load(target, show, sort, &saved, &superseded);
+        if let Some(target) = again.filter(|_| !superseded()) {
+            let answered = match locked_drive(&result, |p| std::fs::read_dir(p).map(drop)) {
+                Some(drive) => rexplorer_core::folder::unlock_drive(&drive),
+                None => may_ask(&result) && ask_again(target.clone(), hwnd, gone),
+            };
+            if answered {
+                result = load(target, show, sort, &saved, &superseded);
+            }
         }
         // The folder shown came back empty or not at all: it may be gone. Asked here, never on the window's thread.
         let empty = match &result {
@@ -428,10 +433,32 @@ pub(crate) unsafe fn navigate(app: *mut App, t: usize, target: Target, history: 
 /// Whether Windows might ask about this failed load: a folder it would not list, or an error it can ask about.
 fn may_ask(result: &std::result::Result<Loaded, LoadError>) -> bool {
     match result {
-        Ok(Loaded { source: Source::Shell(l), .. }) => l.denied.is_some(),
+        // A locked volume has no question of this kind: Explorer's own box would only say "Access is denied".
+        Ok(Loaded { source: Source::Shell(l), .. }) => l.denied.as_ref().is_some_and(|e| !is_locked(e)),
         Err(e) => rexplorer_core::folder::windows_may_ask(e.err.code()),
         Ok(_) => false,
     }
+}
+
+/// The drive to unlock for this load, when BitLocker holds it locked (`read`: see `folder::locked_drive`).
+fn locked_drive(result: &std::result::Result<Loaded, LoadError>, read: impl Fn(&str) -> std::io::Result<()>) -> Option<String> {
+    let path = match result {
+        Ok(Loaded { source: Source::Shell(l), .. }) if l.denied.as_ref().is_some_and(is_locked) => &l.folder.parsing_name,
+        Err(e) if e.err.code() == FVE_E_LOCKED_VOLUME => &e.name,
+        _ => return None,
+    };
+    rexplorer_core::folder::locked_drive(path, read)
+}
+
+/// Whether the file system refuses a folder for a reason the status bar gives (`Listing::denied`): it may not be read,
+/// or its volume is locked. Any other failure leaves the folder to the embedded Explorer view.
+fn refuses(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied || is_locked(e)
+}
+
+/// The status bar's text for a folder that `refuses`.
+pub(crate) fn refusal(e: &std::io::Error) -> String {
+    if is_locked(e) { tr("status.locked").to_string() } else { trf("status.access_denied", &[("error", e)]) }
 }
 
 /// Opens `target` again through the same gate (`ShellFolder`) on a single-threaded apartment of its own, where the
@@ -555,13 +582,17 @@ fn load(target: Target, (show_hidden, show_protected): (bool, bool), sort: Optio
     let folder = match target {
         Target::Name(n) => ShellFolder::parse(&n)
             .or_else(|e| fallback_of(&n).map_or(Err(e), ShellFolder::parse))
-            .map_err(|err| LoadError { name: n, err })?,
+            .map_err(|err| {
+                // A path below a locked drive does not parse: the message names the lock, not what the shell made of it.
+                let locked = ui::is_fs_path(&n) && !ui::is_remote(&n) && std::fs::read_dir(&n).is_err_and(|e| is_locked(&e));
+                LoadError { name: n, err: if locked { FVE_E_LOCKED_VOLUME.into() } else { err } }
+            })?,
         Target::Pidl(p) | Target::Search(_, p) => ShellFolder::from_pidl(&p).map_err(|err| LoadError { name: String::new(), err })?,
     };
     let crumbs = crumbs_of(&folder);
     let icon = folder_icon(&folder.pidl);
-    // A filesystem folder Windows refuses to read (C:\System Volume Information): why, for the status bar.
-    let why = || ui::is_fs_path(&folder.parsing_name).then(|| std::fs::read_dir(&folder.parsing_name).err()).flatten().filter(|e| e.kind() == std::io::ErrorKind::PermissionDenied).map(|e| e.to_string());
+    // A filesystem folder Windows refuses to read (C:\System Volume Information, a locked drive): why, for the status bar.
+    let why = || ui::is_fs_path(&folder.parsing_name).then(|| std::fs::read_dir(&folder.parsing_name).err()).flatten().filter(refuses);
     // Listing Network can block for half a minute: the collector does it, and what it has found so far is shown.
     let listed = if places::is_network(&folder.parsing_name) { Ok(places::devices(&folder)) } else { folder.enumerate() };
     // Without the Windows index the shell's Gallery is empty: its pictures are walked instead (`fill_gallery`).
@@ -2750,6 +2781,25 @@ mod tests {
         let target = Target::Name(std::env::temp_dir().to_string_lossy().into_owned());
         assert!(ask_again(target.clone(), 0, || false), "a folder that lists, asked again");
         assert!(!ask_again(target, 0, || true), "given up: not listed, not asked");
+    }
+
+    #[test]
+    fn a_locked_drive_is_said_to_be_locked_and_asks_for_the_unlock_prompt_only() {
+        use std::io::Error;
+        let locked = Error::from_raw_os_error(FVE_E_LOCKED_VOLUME.0);
+        // Not a refusal, the load went to the embedded Explorer view, and from there to Explorer itself.
+        assert!(refuses(&locked) && refuses(&Error::from_raw_os_error(5)));
+        assert!(!refuses(&Error::from_raw_os_error(21)), "not ready: as before");
+        assert!(refusal(&locked).contains("BitLocker"));
+        assert!(!refusal(&Error::from_raw_os_error(5)).contains("BitLocker"));
+        let read = |p: &str| if p == r"R:\" { Err(Error::from_raw_os_error(FVE_E_LOCKED_VOLUME.0)) } else { Ok(()) };
+        let failed = |name: &str, code: windows::core::HRESULT| -> std::result::Result<Loaded, LoadError> { Err(LoadError { name: name.into(), err: code.into() }) };
+        let below = failed(r"R:\docs", FVE_E_LOCKED_VOLUME);
+        assert_eq!(locked_drive(&below, read).as_deref(), Some(r"R:\"));
+        assert!(!may_ask(&below), "the shell is not asked as well");
+        let refused = failed(r"R:\docs", windows::core::HRESULT::from_win32(5));
+        assert_eq!(locked_drive(&refused, read), None);
+        assert!(may_ask(&refused), "a refusal keeps its own question");
     }
 
     #[test]
