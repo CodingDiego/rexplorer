@@ -987,7 +987,16 @@ fn a_child_that_cannot_join_its_job_is_ended() {
     let before: Vec<u32> = children_of(std::process::id()).into_iter().filter(|(_, n)| n == "ping.exe").map(|(p, _)| p).collect();
     let e = start_in_job(Command::new("ping.exe").args(["-n", "30", "127.0.0.1"]), &Job(0)).unwrap_err();
     assert!(e.to_string().starts_with(crate::i18n::trf("err.sftp_job", &[("error", &"")]).trim_end_matches(").")), "{e}");
-    let left: Vec<u32> = children_of(std::process::id()).into_iter().filter(|(p, n)| n == "ping.exe" && !before.contains(p)).map(|(p, _)| p).collect();
+    // An ended process can stay in the process list for a moment after `wait` returns (seen on a hosted runner): it
+    // gets 5 s to leave. A ping that was not ended would run for 30 s.
+    let until = Instant::now() + Duration::from_secs(5);
+    let left = loop {
+        let left: Vec<u32> = children_of(std::process::id()).into_iter().filter(|(p, n)| n == "ping.exe" && !before.contains(p)).map(|(p, _)| p).collect();
+        if left.is_empty() || Instant::now() >= until {
+            break left;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
     assert!(left.is_empty(), "{left:?}");
 }
 
