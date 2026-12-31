@@ -91,7 +91,7 @@ pub(crate) unsafe fn on_notify(app: *mut App, lparam: LPARAM) -> LRESULT {
             }
         }
         LVN_BEGINDRAG | LVN_BEGINRDRAG => match BESIDE.take() {
-            Some((i, from)) if hdr.code == LVN_BEGINDRAG => select_band(app, i, from),
+            Some((i, from, before)) if hdr.code == LVN_BEGINDRAG => select_band(app, i, from, before),
             _ => begin_drag(app),
         },
         NM_CUSTOMDRAW => {
@@ -719,8 +719,9 @@ pub(crate) unsafe fn begin_drag(app: *mut App) {
 }
 
 thread_local! {
-    /// During a left press: the unselected item it landed beside the name of, and the client point.
-    static BESIDE: Cell<Option<(usize, POINT)>> = const { Cell::new(None) };
+    /// During a left press: the unselected item it landed beside the name of, the client point, and with Ctrl or Shift
+    /// what was selected before it (a press with Shift changes that before the drag starts).
+    static BESIDE: Cell<Option<(usize, POINT, Vec<usize>)>> = const { Cell::new(None) };
     /// The drag-select being drawn: its list and client rectangle.
     static BAND: Cell<Option<(isize, RECT)>> = const { Cell::new(None) };
 }
@@ -782,8 +783,8 @@ fn touched(n: usize, r: &RECT, rows: bool, down: Option<bool>, at: impl Fn(usize
 }
 
 /// Drag-selects from the client point `from`, beside the name of item `row`, until the button is up: the items the
-/// rectangle touches are selected, with Ctrl flipped; with Ctrl or Shift the others stay selected.
-unsafe fn select_band(app: *mut App, row: usize, from: POINT) {
+/// rectangle touches are selected, with Ctrl flipped; the others are left as they were `before`.
+unsafe fn select_band(app: *mut App, row: usize, from: POINT, before: Vec<usize>) {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL};
     let list = (*app).list;
     let Some(view) = dual::pane_of(app, list).map(|p| p.views.view) else { return };
@@ -792,25 +793,30 @@ unsafe fn select_band(app: *mut App, row: usize, from: POINT) {
     let (n, start) = (count(), at(row));
     let height = (start.bottom - start.top).max(16);
     let flip = GetKeyState(VK_CONTROL.0 as i32) < 0;
-    // The press selected `row`.
-    let base: std::collections::BTreeSet<usize> = selected_indices(list).into_iter().filter(|&i| i != row).collect();
-    let mut got = std::collections::BTreeSet::from([row]);
+    let base = std::collections::BTreeSet::from_iter(before);
+    // What the first step looks at: the press itself selected `row`, with Shift a whole range.
+    let mut got: std::collections::BTreeSet<usize> = selected_indices(list).into_iter().chain(base.iter().copied()).collect();
     let columns = view == views::View::List;
     // A folded group's rows have no place of their own; `unselect_folded` lets go of any it takes.
     let order = listing(app).is_none_or(|l| l.folded.is_empty()).then_some(!columns);
+    // Another folder, or this one read again.
+    let shown = || (count(), listing(app).map(|l| l.items.as_ptr() as usize));
+    let start_shown = shown();
     let mut to = from;
     crate::watchdog::modal(); // its own loop until the release
     SetCapture(list);
     SetTimer(Some(list), BAND_TIMER, if columns { 250 } else { 60 }, None);
     let mut msg = MSG::default();
     // Ends too when something takes the mouse, or when the folder's items change under it.
-    while GetCapture() == list && count() == n {
+    while GetCapture() == list && shown() == start_shown {
         if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
             PostQuitMessage(msg.wParam.0 as i32);
             break;
         }
         match msg.message {
             WM_LBUTTONUP => break,
+            // The release never came (another desktop took it).
+            WM_MOUSEMOVE if msg.wParam.0 & windows::Win32::System::SystemServices::MK_LBUTTON.0 as usize == 0 => break,
             WM_MOUSEMOVE if msg.hwnd == list => to = POINT { x: msg.lParam.0 as i16 as i32, y: (msg.lParam.0 >> 16) as i16 as i32 },
             WM_TIMER if msg.hwnd == list && msg.wParam.0 == BAND_TIMER => {
                 let area = list_scroll_area(list);
@@ -823,7 +829,8 @@ unsafe fn select_band(app: *mut App, row: usize, from: POINT) {
                 }
                 SendMessageW(list, LVM_SCROLL, Some(WPARAM(dx as usize)), Some(LPARAM(dy as isize)));
             }
-            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            // With Ctrl the wheel would change the view.
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL if msg.wParam.0 & windows::Win32::System::SystemServices::MK_CONTROL.0 as usize == 0 => {
                 DispatchMessageW(&msg);
             }
             WM_KEYFIRST..=WM_KEYLAST | WM_MOUSEFIRST..=WM_MOUSELAST => continue,
@@ -843,8 +850,8 @@ unsafe fn select_band(app: *mut App, row: usize, from: POINT) {
         }
         got = now;
         let area = list_scroll_area(list);
-        let shown = RECT { left: r.left.max(area.left - 1), top: r.top.max(area.top), right: r.right.min(area.right + 1), bottom: r.bottom.min(area.bottom + 1) };
-        BAND.set(Some((list.0 as isize, shown)));
+        let visible = RECT { left: r.left.max(area.left - 1), top: r.top.max(area.top), right: r.right.min(area.right + 1), bottom: r.bottom.min(area.bottom + 1) };
+        BAND.set(Some((list.0 as isize, visible)));
         let _ = InvalidateRect(Some(list), None, false);
     }
     let _ = KillTimer(Some(list), BAND_TIMER);
@@ -3164,7 +3171,8 @@ pub(crate) unsafe extern "system" fn subclass(hwnd: HWND, msg: u32, wparam: WPAR
     }
     // Explorer box-selects when a drag starts on an unselected item beside its name (a selected one drags from anywhere).
     if msg == WM_LBUTTONDOWN {
-        BESIDE.set(beside_name(app, pt).map(|i| (i, pt)));
+        let keeps = wparam.0 & (windows::Win32::System::SystemServices::MK_CONTROL.0 | windows::Win32::System::SystemServices::MK_SHIFT.0) as usize != 0;
+        BESIDE.set(beside_name(app, pt).map(|i| (i, pt, if keeps { selected_indices(hwnd) } else { Vec::new() })));
     }
     if msg == WM_MOUSEMOVE {
         if !(*app).panes.hover_tracking {

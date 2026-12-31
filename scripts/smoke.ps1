@@ -170,12 +170,12 @@ public static class W {
   }
   // Set by Drag when it was cut short and had nowhere of `pid`'s to release: the button is still down.
   public static bool Stuck;
-  // A real mouse drag (SendInput): press at (x1, y1), `steps` moves over `ms` to (x2, y2), release. Every event is
+  // A real mouse drag (SendInput): press at (x1, y1), `steps` moves over `ms` to (x2, y2), release after `hold` ms. Every event is
   // sent only while process `pid` owns the foreground, and the press and every release only where Ours is true;
   // false when that stopped. A drag cut short is released at the last point it passed that was over `pid`'s window
   // (re-checked there), so a drop lands only in rexplorer; if that point is no longer ours it is not released at
   // all and Stuck is set.
-  public static bool Drag(uint pid, int x1, int y1, int x2, int y2, int steps, int ms) {
+  public static bool Drag(uint pid, int x1, int y1, int x2, int y2, int steps, int ms, int hold) {
     Stuck = false;
     if (!OwnsForeground(pid) || !Ours(pid, x1, y1)) return false;
     Mouse(0, x1, y1); System.Threading.Thread.Sleep(50);
@@ -189,7 +189,7 @@ public static class W {
       Mouse(0, x, y);
       if (Ours(pid, x, y)) { lx = x; ly = y; }
     }
-    System.Threading.Thread.Sleep(100);
+    System.Threading.Thread.Sleep(hold);
     if (!OwnsForeground(pid) || !Ours(pid, x2, y2)) return Abort(pid, lx, ly);
     Mouse(0x0004, x2, y2);
     return true;
@@ -1659,7 +1659,7 @@ Run-Check 'dnd' {
     $x1 = $src.L + 40; $y1 = [int](($src.T + $src.B) / 2); $x2 = $dst.L + 40; $y2 = [int](($dst.T + $dst.B) / 2)
     # Real input: sent event by event while this process owns the foreground, pressed and
     # released only over its window.
-    if (-not [W]::Drag([uint32]$script:cur.Id, $x1, $y1, $x2, $y2, 8, 400)) {
+    if (-not [W]::Drag([uint32]$script:cur.Id, $x1, $y1, $x2, $y2, 8, 400, 100)) {
       if ([W]::Stuck) { return @('FAIL', 'DRAG CUT SHORT WITH THE MOUSE BUTTON STILL DOWN: no point of the drag is over rexplorer any more, so it was not released anywhere; rexplorer is closed to end the drag, then click once to release the button') }
       return @('SKIP', 'foreground or the window under the cursor left rexplorer; the drag stopped and, if pressed, was released over rexplorer')
     }
@@ -1683,11 +1683,11 @@ Run-Check 'rubber-band' {
   $dir = Join-Path $env:TEMP "rexplorer-smoke-band-$PID"
   New-Item -ItemType Directory -Path (Join-Path $dir 'a folder with a long name') -Force | Out-Null
   1..5 | ForEach-Object { Set-Content -Path (Join-Path $dir "f$_.txt") -Value 'x' }
-  1..60 | ForEach-Object { Set-Content -Path (Join-Path $dir ('g{0:D2}.txt' -f $_)) -Value 'x' }
+  1..200 | ForEach-Object { Set-Content -Path (Join-Path $dir ('g{0:D3}.txt' -f $_)) -Value 'x' }
   $cursor = New-Object W+POINT; $null = [W]::GetCursorPos([ref]$cursor)
   try {
     if (-not (Launch-Fresh $dir)) { return @('FAIL', 'no main window within 5 s') }
-    if (-not (Wait-Until { (Get-Count $script:main) -eq 66 } 4000)) { return @('FAIL', "count=$(Get-Count $script:main)") }
+    if (-not (Wait-Until { (Get-Count $script:main) -eq 206 } 4000)) { return @('FAIL', "count=$(Get-Count $script:main)") }
     # 'dnd' may have moved the mouse just before.
     if (-not (Wait-Until { [W]::IdleMs() -ge 5000 } 60000)) { return @('SKIP', 'the PC is in use: no 5 s without input in 60 s') }
     if (-not (Set-Foreground $script:main)) { return @('SKIP', 'could not activate') }
@@ -1695,7 +1695,7 @@ Run-Check 'rubber-band' {
     # Drags from item $from to item $to, $x1 and $x2 px from their left edges; gives the selected rows and the files left.
     $drag = { param($from, $x1, $to, $x2)
       $a = [W]::ItemRect($list, $from); $b = [W]::ItemRect($list, $to)
-      if (-not [W]::Drag([uint32]$script:cur.Id, $a.L + $x1, [int](($a.T + $a.B) / 2), $b.L + $x2, [int](($b.T + $b.B) / 2), 10, 400)) { throw 'the drag was cut short' }
+      if (-not [W]::Drag([uint32]$script:cur.Id, $a.L + $x1, [int](($a.T + $a.B) / 2), $b.L + $x2, [int](($b.T + $b.B) / 2), 10, 400, 100)) { throw 'the drag was cut short' }
       Start-Sleep -Milliseconds 300
       "$((0..5 | Where-Object { ([int][W]::SendMessage($list, 0x102C, [IntPtr]$_, [IntPtr]2)) -band 2 }) -join ','), $(& $files) files" }
     $files = { @(Get-ChildItem $dir -Filter 'f*.txt').Count }
@@ -1705,12 +1705,12 @@ Run-Check 'rubber-band' {
     [W]::SetItemState($list, -1, 0, 2)
     $out.column = & $drag 2 ($namew + $gap) 4 ($namew + 3 * $gap)
     [W]::SetItemState($list, -1, 0, 2)
-    # Down onto the status bar, slowly: the list has rows below its edge.
+    # Down onto the status bar and held there: the list has rows below its edge.
     $a = [W]::ItemRect($list, 3); $w = New-Object W+RECT; $null = [W]::GetWindowRect($list, [ref]$w)
-    if (-not [W]::Drag([uint32]$script:cur.Id, $a.L + $namew - $gap, [int](($a.T + $a.B) / 2), $a.L + $namew, $w.B + $gap, 60, 3000)) { throw 'the drag was cut short' }
+    if (-not [W]::Drag([uint32]$script:cur.Id, $a.L + $namew - $gap, [int](($a.T + $a.B) / 2), $a.L + $namew, $w.B + $gap, 20, 600, 1500)) { throw 'the drag was cut short' }
     Start-Sleep -Milliseconds 300
     $top = [int][W]::SendMessage($list, 0x1027, [IntPtr]::Zero, [IntPtr]::Zero); $page = [int][W]::SendMessage($list, 0x1028, [IntPtr]::Zero, [IntPtr]::Zero)
-    $on = @(0..65 | Where-Object { ([int][W]::SendMessage($list, 0x102C, [IntPtr]$_, [IntPtr]2)) -band 2 })
+    $on = @(0..205 | Where-Object { ([int][W]::SendMessage($list, 0x102C, [IntPtr]$_, [IntPtr]2)) -band 2 })
     # Rows 3 to the last one in view, none left out.
     $out.scroll = $top -gt 0 -and $on[0] -eq 3 -and $on.Count -eq $on[-1] - 2 -and $on[-1] -ge $top + $page - 1
     $seen = "top=$top page=$page selected $($on[0])-$($on[-1]) ($($on.Count))"
