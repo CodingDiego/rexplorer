@@ -2983,12 +2983,11 @@ pub(crate) unsafe extern "system" fn subclass(hwnd: HWND, msg: u32, wparam: WPAR
         show_menu(app, on_item, Some(menu_point(hwnd, on_item.then_some(focus as usize))));
         return LRESULT(0);
     }
-    // Explorer box-selects when a drag starts on an unselected row's other columns (a selected row drags from any
-    // column); a full-row ListView would drag the item. So such a press reaches the ListView with full-row select
-    // off: to it the press is on blank space and a drag draws a marquee. A timer that fires inside the marquee's
-    // loop turns full-row back on, else the marquee would only take rows whose name it touches. A press released
-    // without a drag runs again with full-row on, as a click on the row. shortcut: a drag from blank space right of
-    // a name drags the item, unlike Explorer; measure the name's text width if that matters.
+    // Explorer box-selects when a drag starts on an unselected row beside its name, in the Name column or another (a
+    // selected row drags from anywhere); a full-row ListView would drag the item. So such a press reaches the ListView
+    // with full-row select off: to it the press is on blank space and a drag draws a marquee. A timer that fires inside
+    // the marquee's loop turns full-row back on, else the marquee would only take rows whose name it touches. A press
+    // released without a drag runs again with full-row on, as a click on the row.
     let full = LVS_EX_FULLROWSELECT as usize;
     if msg == WM_TIMER && wparam.0 == MARQUEE_TIMER {
         let _ = KillTimer(Some(hwnd), MARQUEE_TIMER);
@@ -3036,8 +3035,18 @@ pub(crate) unsafe extern "system" fn subclass(hwnd: HWND, msg: u32, wparam: WPAR
         let mut ht = LVHITTESTINFO { pt, ..Default::default() };
         SendMessageW(hwnd, LVM_SUBITEMHITTEST, None, Some(LPARAM(&mut ht as *mut _ as isize)));
         let selected = ht.iItem >= 0 && SendMessageW(hwnd, LVM_GETITEMSTATE, Some(WPARAM(ht.iItem as usize)), Some(LPARAM(LVIS_SELECTED.0 as isize))).0 != 0;
-        if ht.iItem >= 0 && ht.iSubItem > 0 && !selected {
+        // With full-row off the list itself tells the check box, icon and name from the blank beside them.
+        let beside = ht.iItem >= 0 && !selected && {
             SendMessageW(hwnd, LVM_SETEXTENDEDLISTVIEWSTYLE, Some(WPARAM(full)), Some(LPARAM(0)));
+            let mut at = LVHITTESTINFO { pt, ..Default::default() };
+            SendMessageW(hwnd, LVM_HITTEST, None, Some(LPARAM(&mut at as *mut _ as isize)));
+            let blank = !on_item(&at);
+            if !blank {
+                SendMessageW(hwnd, LVM_SETEXTENDEDLISTVIEWSTYLE, Some(WPARAM(full)), Some(LPARAM(full as isize)));
+            }
+            blank
+        };
+        if beside {
             SetTimer(Some(hwnd), MARQUEE_TIMER, 1, None);
             let r = DefSubclassProc(hwnd, msg, wparam, lparam);
             let _ = KillTimer(Some(hwnd), MARQUEE_TIMER);

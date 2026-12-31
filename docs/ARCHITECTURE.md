@@ -293,8 +293,8 @@ do it inline.
 | `TIMER_COLUMNS` | 12 | 100 ms (`list.rs:1030`, `:1483`) | A column was resized or dragged: remember the layout |
 | `TIMER_TREE_SYNC` | 13 | 1 ms (`nav.rs:769`) | Select the folder just shown in the folder tree (`panes::sync_tree`) after the listing has painted, so navigation never waits for the tree |
 
-Controls and the desktop-icons window keep a few small timers of their own (for example `ICON_TIMER` and
-`RENAME_TIMER` in `home.rs`, `MARQUEE_TIMER` in `list.rs`, `HOVER_TIMER` in `tabs.rs`, `HOLD_TIMER` (press and
+Controls and the desktop-icons window keep a few small timers of their own (for example `ICON_TIMER`,
+`RENAME_TIMER` and `BAND_TIMER` in `home.rs`, `MARQUEE_TIMER` in `list.rs`, `HOVER_TIMER` in `tabs.rs`, `HOLD_TIMER` (press and
 hold on Back / Forward) in `toolbar.rs`, `TIMER_RELOAD` in `desktop_icons.rs`).
 
 ## Custom controls
