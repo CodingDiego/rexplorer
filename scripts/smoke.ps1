@@ -14,7 +14,7 @@
 # Safety: the app runs on a scratch %APPDATA% and %LOCALAPPDATA% (so the crash check's minidump lands there),
 # scratch install folder, Start menu and Startup folders and scratch registry base, all removed and the environment
 # restored at the end; it is driven by window messages to its own windows. The scratch profiles say language=en,
-# since the checks read English text. The one real input (the dnd check's mouse drag) is sent only after 5 s with
+# since the checks read English text. The real input (the mouse drags of dnd and rubber-band) is sent only after 5 s with
 # no keyboard or mouse input, only while the foreground window belongs to the process this script started, and the
 # button is pressed and released only over that process's window. The
 # clipboard is restored after the checks that use it, only Explorer windows showing a folder this script created
@@ -143,6 +143,7 @@ public static class W {
   [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
+  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
   [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int dx, dy; public uint data, flags, time; public IntPtr extra; }
   [StructLayout(LayoutKind.Sequential)] struct INPUT { public uint type; public MOUSEINPUT mi; }  // 40 bytes on x64, as SendInput checks
   [DllImport("user32.dll")] static extern uint SendInput(uint n, INPUT[] inputs, int size);
@@ -169,12 +170,12 @@ public static class W {
   }
   // Set by Drag when it was cut short and had nowhere of `pid`'s to release: the button is still down.
   public static bool Stuck;
-  // A real mouse drag (SendInput): press at (x1, y1), `steps` moves over `ms` to (x2, y2), release. Every event is
+  // A real mouse drag (SendInput): press at (x1, y1), `steps` moves over `ms` to (x2, y2), release after `hold` ms. Every event is
   // sent only while process `pid` owns the foreground, and the press and every release only where Ours is true;
   // false when that stopped. A drag cut short is released at the last point it passed that was over `pid`'s window
   // (re-checked there), so a drop lands only in rexplorer; if that point is no longer ours it is not released at
   // all and Stuck is set.
-  public static bool Drag(uint pid, int x1, int y1, int x2, int y2, int steps, int ms) {
+  public static bool Drag(uint pid, int x1, int y1, int x2, int y2, int steps, int ms, int hold) {
     Stuck = false;
     if (!OwnsForeground(pid) || !Ours(pid, x1, y1)) return false;
     Mouse(0, x1, y1); System.Threading.Thread.Sleep(50);
@@ -188,7 +189,7 @@ public static class W {
       Mouse(0, x, y);
       if (Ours(pid, x, y)) { lx = x; ly = y; }
     }
-    System.Threading.Thread.Sleep(100);
+    System.Threading.Thread.Sleep(hold);
     if (!OwnsForeground(pid) || !Ours(pid, x2, y2)) return Abort(pid, lx, ly);
     Mouse(0x0004, x2, y2);
     return true;
@@ -464,6 +465,7 @@ $DesktopOnly = @{
   'share'           = 'takes the foreground and needs the shell''s share sheet'
   'menu-share'      = 'takes the foreground and needs the shell''s share sheet'
   'dnd'             = 'real mouse input over the foreground window'
+  'rubber-band'     = 'real mouse input over the foreground window'
   'views-tip'       = 'moves the real pointer over the foreground window'
   'list-hover'      = 'moves the real pointer over the foreground window'
   'selection-inactive' = 'takes the foreground, which a hidden desktop does not have'
@@ -1655,9 +1657,9 @@ Run-Check 'dnd' {
     $dst = [W]::ItemRect($list, 0); $src = [W]::ItemRect($list, 1)
     if ($src.B -le $src.T -or $dst.B -le $dst.T) { return @('FAIL', 'LVM_GETITEMRECT gave no row rects') }
     $x1 = $src.L + 40; $y1 = [int](($src.T + $src.B) / 2); $x2 = $dst.L + 40; $y2 = [int](($dst.T + $dst.B) / 2)
-    # The only real input in the script: sent event by event while this process owns the foreground, pressed and
+    # Real input: sent event by event while this process owns the foreground, pressed and
     # released only over its window.
-    if (-not [W]::Drag([uint32]$script:cur.Id, $x1, $y1, $x2, $y2, 8, 400)) {
+    if (-not [W]::Drag([uint32]$script:cur.Id, $x1, $y1, $x2, $y2, 8, 400, 100)) {
       if ([W]::Stuck) { return @('FAIL', 'DRAG CUT SHORT WITH THE MOUSE BUTTON STILL DOWN: no point of the drag is over rexplorer any more, so it was not released anywhere; rexplorer is closed to end the drag, then click once to release the button') }
       return @('SKIP', 'foreground or the window under the cursor left rexplorer; the drag stopped and, if pressed, was released over rexplorer')
     }
@@ -1671,6 +1673,67 @@ Run-Check 'dnd' {
     Remove-Fresh
     if (Test-Path $moved) { Move-Item $moved $file -Force -ErrorAction SilentlyContinue }
     Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+  }
+}
+
+Run-Check 'rubber-band' {
+  # A left drag that starts beside a name selects the items it crosses and moves no file: in Details from the blank part
+  # of the Name column and from another column, and in List from the blank part of a cell. Held below the list it scrolls and goes on selecting. Anywhere on a selected item it
+  # drags the files (onto the folder in row 0 here); 'dnd' drags one by its name. Real mouse input, as there.
+  $dir = Join-Path $env:TEMP "rexplorer-smoke-band-$PID"
+  New-Item -ItemType Directory -Path (Join-Path $dir 'a folder with a long name') -Force | Out-Null
+  1..5 | ForEach-Object { Set-Content -Path (Join-Path $dir "f$_.txt") -Value 'x' }
+  1..200 | ForEach-Object { Set-Content -Path (Join-Path $dir ('g{0:D3}.txt' -f $_)) -Value 'x' }
+  # A runner's mouse and screen are its own: there, not running is a failure (it went unnoticed twice).
+  $not = if ($env:CI) { 'FAIL' } else { 'SKIP' }
+  $cursor = New-Object W+POINT; $null = [W]::GetCursorPos([ref]$cursor)
+  try {
+    if (-not (Launch-Fresh $dir)) { return @('FAIL', 'no main window within 5 s') }
+    if (-not (Wait-Until { (Get-Count $script:main) -eq 206 } 4000)) { return @('FAIL', "count=$(Get-Count $script:main)") }
+    # 'dnd' may have moved the mouse just before.
+    if (-not (Wait-Until { [W]::IdleMs() -ge 5000 } 60000)) { return @($not, 'the PC is in use: no 5 s without input in 60 s') }
+    if (-not (Set-Foreground $script:main)) { return @($not, 'could not activate') }
+    # Small enough for its status bar to be on any screen, clear of the taskbar.
+    if (-not ('RexSmoke.Move' -as [type])) { Add-Type -Namespace RexSmoke -Name Move -MemberDefinition '[DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hh, bool repaint);' }
+    $null = [RexSmoke.Move]::MoveWindow($script:main, 20, 20, 900, 560, $true); Start-Sleep -Milliseconds 300
+    $list = Get-List $script:main; $dpi = [W]::GetDpiForWindow($list)
+    # Drags from item $from to item $to, $x1 and $x2 px from their left edges; gives the selected rows and the files left.
+    $drag = { param($from, $x1, $to, $x2)
+      $a = [W]::ItemRect($list, $from); $b = [W]::ItemRect($list, $to)
+      if (-not [W]::Drag([uint32]$script:cur.Id, $a.L + $x1, [int](($a.T + $a.B) / 2), $b.L + $x2, [int](($b.T + $b.B) / 2), 10, 400, 100)) { throw 'the drag was cut short' }
+      Start-Sleep -Milliseconds 300
+      "$((0..5 | Where-Object { ([int][W]::SendMessage($list, 0x102C, [IntPtr]$_, [IntPtr]2)) -band 2 }) -join ','), $(& $files) files" }
+    $files = { @(Get-ChildItem $dir -Filter 'f*.txt').Count }
+    $gap = [int](12 * $dpi / 96)
+    $namew = [int][W]::SendMessage($list, 0x101D, [IntPtr]::Zero, [IntPtr]::Zero)
+    $out = [ordered]@{ name = & $drag 1 ($namew - $gap) 3 ($namew - 3 * $gap) }
+    [W]::SetItemState($list, -1, 0, 2)
+    $out.column = & $drag 2 ($namew + $gap) 4 ($namew + 3 * $gap)
+    [W]::SetItemState($list, -1, 0, 2)
+    # Down onto the status bar and held there: the list has rows below its edge.
+    $a = [W]::ItemRect($list, 3); $w = New-Object W+RECT; $null = [W]::GetWindowRect($list, [ref]$w)
+    if (-not [W]::Drag([uint32]$script:cur.Id, $a.L + $namew - $gap, [int](($a.T + $a.B) / 2), $a.L + $namew, $w.B + $gap, 20, 600, 1500)) { throw 'the drag was cut short' }
+    Start-Sleep -Milliseconds 300
+    $top = [int][W]::SendMessage($list, 0x1027, [IntPtr]::Zero, [IntPtr]::Zero); $page = [int][W]::SendMessage($list, 0x1028, [IntPtr]::Zero, [IntPtr]::Zero)
+    $on = @(0..205 | Where-Object { ([int][W]::SendMessage($list, 0x102C, [IntPtr]$_, [IntPtr]2)) -band 2 })
+    # Rows 3 to the last one in view, none left out.
+    $out.scroll = $top -gt 0 -and $on[0] -eq 3 -and $on.Count -eq $on[-1] - 2 -and $on[-1] -ge $top + $page - 1
+    $seen = "top=$top page=$page selected $($on[0])-$($on[-1]) ($($on.Count))"
+    [W]::SetItemState($list, -1, 0, 2); $null = [W]::SendMessage($list, 0x1013, [IntPtr]::Zero, [IntPtr]::Zero)
+    $null = Send-Command 65; Start-Sleep -Milliseconds 500
+    $r = [W]::ItemRect($list, 1); $cell = $r.R - $r.L
+    $out.list = & $drag 1 ($cell - $gap) 3 ($cell - 3 * $gap)
+    $null = & $drag 2 ($cell - $gap) 0 (4 * $gap)
+    $out.moved = Wait-Until { (& $files) -eq 2 } 3000
+    $d = ($out.GetEnumerator() | ForEach-Object { "$($_.Key)=[$($_.Value)]" }) -join ' '
+    if ($d -eq 'name=[1,2,3, 5 files] column=[2,3,4, 5 files] scroll=[True] list=[1,2,3, 5 files] moved=[True]') { @('PASS', "$d $seen") } else { @('FAIL', "$d $seen") }
+  } catch {
+    if ([W]::Stuck) { return @('FAIL', 'the drag was cut short with the mouse button still down: rexplorer is closed to end it, then click once to release the button') }
+    if ($_.Exception.Message -eq 'the drag was cut short') { return @($not, 'foreground or the window under the cursor left rexplorer; the button was released over rexplorer') }
+    throw
+  } finally {
+    if (-not [W]::Stuck) { $null = [W]::SetCursorPos($cursor.X, $cursor.Y) }
+    Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
   }
 }
 

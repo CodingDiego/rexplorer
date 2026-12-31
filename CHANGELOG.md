@@ -6,6 +6,11 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 
 ## Unreleased
 
+- Click and drag selects files again when it starts beside a name, in the Details, List and Small icons views. In 1.6.0
+  it selected nothing or dragged the file.
+- Click and drag selects tiles and files on Home, which had no drag-select at all. Ctrl flips what it crosses, Shift
+  adds to the selection, and the page scrolls while the pointer is held above or below it.
+
 ## 1.6.0 - 2026-12-28
 
 Changes since 1.5.0.

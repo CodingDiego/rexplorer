@@ -31,8 +31,8 @@ use windows::Win32::UI::Accessibility::{ROLE_SYSTEM_LIST, ROLE_SYSTEM_LISTITEM, 
 use windows::Win32::UI::Controls::{NMHDR, SetScrollInfo, WC_EDITW, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetDoubleClickTime, GetFocus, GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_A, VK_CONTROL, VK_DOWN, VK_END,
-    VK_DELETE, VK_ESCAPE, VK_F2, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
+    GetCapture, GetDoubleClickTime, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VIRTUAL_KEY, VK_A, VK_CONTROL, VK_DOWN, VK_END, VK_DELETE, VK_ESCAPE, VK_F2, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::Shell::Common::SHELLDETAILS;
 use windows::Win32::UI::Shell::{DefSubclassProc, IShellFolder, IShellFolder2, SetWindowSubclass};
@@ -68,6 +68,8 @@ static ICONS: crate::mailbox::Mailbox<(u64, usize, HBITMAP)> = crate::mailbox::M
 const ICON_TIMER: usize = 1;
 /// Click-again rename: fires one double-click time after the release.
 const RENAME_TIMER: usize = 2;
+/// Scrolls while a drag-select is held above or below the page.
+const BAND_TIMER: usize = 3;
 /// wparam: 0 cancels the rename edit, 1 commits it (a key), 2 commits it (the edit lost the focus).
 const HM_END_EDIT: u32 = WM_APP + 0x51;
 
@@ -578,6 +580,37 @@ impl Fonts {
     }
 }
 
+/// A drag-select: from a left press on blank space to its release.
+struct Band {
+    /// The press, in content coordinates (it stays on the page when that scrolls).
+    from: (i32, i32),
+    /// The pointer, in client coordinates.
+    to: (i32, i32),
+    /// The selection it changes: what was selected before a press with Ctrl or Shift, else nothing.
+    base: Vec<bool>,
+    /// Ctrl: the entries it crosses flip instead of being added.
+    flip: bool,
+    /// The pointer passed the drag size: until then it is a click.
+    on: bool,
+}
+
+impl Band {
+    /// In content coordinates, on a page scrolled by `scroll`.
+    fn rect(&self, scroll: i32) -> RECT {
+        let ((x, y), (px, py)) = (self.from, (self.to.0, self.to.1 + scroll));
+        RECT { left: x.min(px), top: y.min(py), right: x.max(px) + 1, bottom: y.max(py) + 1 }
+    }
+
+    /// What is selected when it covers `r` and entry `e` is at `at(e)`.
+    fn picks(&self, r: &RECT, at: impl Fn(usize) -> RECT) -> Vec<bool> {
+        let hit = |e: usize| {
+            let a = at(e);
+            a.left < r.right && r.left < a.right && a.top < r.bottom && r.top < a.bottom
+        };
+        self.base.iter().enumerate().map(|(e, &was)| if self.flip { was != hit(e) } else { was || hit(e) }).collect()
+    }
+}
+
 struct State {
     content: Content,
     filter: Filter,
@@ -603,6 +636,7 @@ struct State {
     inactive: bool,
     /// Client point of a left press on an entry (no Ctrl); a drag starts when the pointer leaves it.
     press: Option<(i32, i32)>,
+    band: Option<Band>,
     /// The already-selected entry whose name the current press landed on: a rename candidate.
     again: Option<usize>,
     /// The entry RENAME_TIMER will rename.
@@ -699,6 +733,7 @@ pub fn create(parent: HWND, id: usize) -> Result<HWND> {
             hover: None,
             inactive: false,
             press: None,
+            band: None,
             again: None,
             rename_at: None,
             tracking: false,
@@ -763,6 +798,7 @@ pub fn set_content(hwnd: HWND, mut content: Content) {
         end_edit(hwnd, s, 0);
         // A press or a pending rename names an entry position, which may now hold another item.
         s.press = None;
+        end_band(hwnd, s);
         cancel_rename(hwnd, s);
         let mut old: HashMap<(bool, String), HBITMAP> = HashMap::new();
         let n_old = s.content.tiles.len();
@@ -1147,6 +1183,50 @@ unsafe fn entry_at(hwnd: HWND, s: &State, lparam: LPARAM) -> Option<usize> {
     (0..s.count()).find(|&e| inside(&entry_rect(&l, s.content.tiles.len(), e)))
 }
 
+/// Whether client x `x` is right of what row `e` (not a tile) says in its first column: blank space, as in Explorer.
+unsafe fn beside_name(hwnd: HWND, s: &State, e: usize, x: i32) -> bool {
+    let Some(entry) = s.entry(e).filter(|_| e >= s.content.tiles.len()) else { return false };
+    let name = name_rect(hwnd, s, e);
+    let dc = GetDC(Some(hwnd));
+    let old = SelectObject(dc, ui_font(s).into());
+    let wide = [&entry.name, &entry.subtitle].map(|t| {
+        let mut size = windows::Win32::Foundation::SIZE::default();
+        let _ = GetTextExtentPoint32W(dc, &t.encode_utf16().collect::<Vec<_>>(), &mut size);
+        size.cx
+    });
+    SelectObject(dc, old);
+    ReleaseDC(Some(hwnd), dc);
+    x >= name.right.min(name.left + wide[0].max(wide[1]))
+}
+
+/// The drag-select follows the pointer (or the page scrolled under it): selects what it covers.
+unsafe fn move_band(hwnd: HWND, s: &mut State) {
+    let Some(b) = s.band.as_ref().filter(|b| b.on) else { return };
+    // Another filter's rows are shown now.
+    if b.base.len() != s.count() {
+        return end_band(hwnd, s);
+    }
+    let l = current_layout(hwnd, s);
+    let picks = b.picks(&b.rect(s.scroll), |e| entry_rect(&l, s.content.tiles.len(), e));
+    let _ = InvalidateRect(Some(hwnd), None, false);
+    if picks != s.selected {
+        s.selected = picks;
+        notify(hwnd, HN_SELCHANGE, 0);
+    }
+}
+
+/// Ends a drag-select and keeps what it selected.
+unsafe fn end_band(hwnd: HWND, s: &mut State) {
+    // Taken before ReleaseCapture, whose WM_CAPTURECHANGED comes back here.
+    if s.band.take().is_some() {
+        let _ = KillTimer(Some(hwnd), BAND_TIMER);
+        if GetCapture() == hwnd {
+            let _ = ReleaseCapture();
+        }
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
 /// Accessible child index of entry `e` when `nt` tiles come first: the three pills sit between the tiles and the rows.
 fn acc_index(nt: usize, e: usize) -> usize {
     if e < nt { e } else { e + PILLS.len() }
@@ -1483,7 +1563,40 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let delta = (wparam.0 >> 16) as i16 as i32;
             let y = s.scroll - delta * 3 * scale(ROW_H, theme::text_dpi(GetDpiForWindow(hwnd))) / 120;
             scroll_to(hwnd, s, y);
+            move_band(hwnd, s);
         }
+        WM_MOUSEMOVE if s.band.is_some() => {
+            let (x, y) = (lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32);
+            // The release never came (another window took it).
+            if wparam.0 & 1 == 0 {
+                end_band(hwnd, s);
+                return LRESULT(0);
+            }
+            let scroll = s.scroll;
+            if let Some(b) = s.band.as_mut() {
+                b.to = (x, y);
+                if !b.on && ((x - b.from.0).abs() > GetSystemMetrics(SM_CXDRAG) || (y + scroll - b.from.1).abs() > GetSystemMetrics(SM_CYDRAG)) {
+                    b.on = true;
+                    s.hover = None;
+                    SetTimer(Some(hwnd), BAND_TIMER, 50, None);
+                }
+            }
+            move_band(hwnd, s);
+        }
+        WM_TIMER if wparam.0 == BAND_TIMER => {
+            let Some(y) = s.band.as_ref().map(|b| b.to.1) else { return LRESULT(0) };
+            let past = if y < 0 { y } else { (y - client(hwnd).bottom + 1).max(0) };
+            let was = s.scroll;
+            if past != 0 {
+                scroll_to(hwnd, s, was + past);
+            }
+            if s.scroll != was {
+                move_band(hwnd, s);
+            }
+        }
+        WM_CAPTURECHANGED => end_band(hwnd, s),
+        // Another folder is shown: the selection is not Home's any more.
+        WM_SHOWWINDOW if wparam.0 == 0 => end_band(hwnd, s),
         WM_MOUSEMOVE => {
             if let Some((px, py)) = s.press {
                 let (x, y) = (lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32);
@@ -1514,6 +1627,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
             cancel_rename(hwnd, s);
             s.press = None;
+            end_band(hwnd, s);
             s.pill = None;
             let _ = SetFocus(Some(hwnd));
             if msg == WM_LBUTTONDOWN {
@@ -1546,6 +1660,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     cx >= r.left && cx < r.right && cy >= r.top && cy < r.bottom
                 }
             });
+            // Explorer box-selects from blank space and from beside an unselected row's name; from anything else it drags.
+            if msg == WM_LBUTTONDOWN && hit.is_none_or(|e| !s.selected[e] && beside_name(hwnd, s, e, cx)) {
+                let base = if ctrl || shift { s.selected.clone() } else { vec![false; s.count()] };
+                s.band = Some(Band { from: (cx, cy + s.scroll), to: (cx, cy), base, flip: ctrl, on: false });
+                SetCapture(hwnd);
+            }
             match hit {
                 Some(e) if msg == WM_LBUTTONDOWN && ctrl => {
                     s.selected[e] = !s.selected[e];
@@ -1554,14 +1674,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // A right-click keeps a selection it lands in, as Explorer does.
                 Some(e) if msg == WM_RBUTTONDOWN && s.selected[e] => s.focus = Some(e),
                 _ if ctrl => {}
+                None if shift => {}
                 _ => select_only(s, hit),
             }
-            if !ctrl && hit.is_some() {
+            if !ctrl && hit.is_some() && s.band.is_none() {
                 s.press = Some((cx, cy));
             }
             let _ = InvalidateRect(Some(hwnd), None, false);
             announce(hwnd, s);
             notify(hwnd, HN_SELCHANGE, 0);
+        }
+        WM_LBUTTONUP if s.band.is_some() => {
+            let on = s.band.as_ref().is_some_and(|b| b.on);
+            end_band(hwnd, s);
+            if on {
+                // The keyboard goes on from what it selected.
+                if let Some(e) = s.selected.iter().position(|&b| b) {
+                    (s.focus, s.anchor) = (Some(e), Some(e));
+                }
+                announce(hwnd, s);
+                notify(hwnd, HN_SELCHANGE, 0);
+            }
         }
         WM_LBUTTONUP => {
             let again = s.again.take();
@@ -1581,8 +1714,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_LBUTTONDBLCLK => {
             cancel_rename(hwnd, s);
             s.press = None;
-            if let Some(index) = entry_at(hwnd, s, lparam).and_then(|e| s.entry(e)).map(|x| x.index) {
-                notify(hwnd, HN_ACTIVATE, index);
+            match entry_at(hwnd, s, lparam).and_then(|e| s.entry(e)).map(|x| x.index) {
+                Some(index) => notify(hwnd, HN_ACTIVATE, index),
+                // On blank space it is one more press, which a drag-select may follow.
+                None => return wndproc(hwnd, WM_LBUTTONDOWN, wparam, lparam),
             }
         }
         // Shift+F10 and the Menu key: the focused entry's menu, else the background's.
@@ -1750,6 +1885,24 @@ unsafe fn draw_bitmap(dc: HDC, bmp: HBITMAP, x: i32, y: i32, size: i32) {
     let _ = DeleteDC(src);
 }
 
+/// The drag-select's rectangle: a one pixel edge in the accent color over a thin wash of it (no wash in contrast themes).
+pub(crate) unsafe fn draw_band(dc: HDC, r: &RECT, t: &Theme) {
+    let brush = CreateSolidBrush(COLORREF(t.accent));
+    if t.contrast.is_none() {
+        let src = CreateCompatibleDC(Some(dc));
+        let bmp = CreateCompatibleBitmap(dc, 1, 1);
+        let old = SelectObject(src, bmp.into());
+        FillRect(src, &RECT { left: 0, top: 0, right: 1, bottom: 1 }, brush);
+        let bf = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 64, AlphaFormat: 0 };
+        let _ = AlphaBlend(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, src, 0, 0, 1, 1, bf);
+        SelectObject(src, old);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(src);
+    }
+    FrameRect(dc, r, brush);
+    let _ = DeleteObject(brush.into());
+}
+
 unsafe fn paint(hwnd: HWND, s: &mut State) {
     let mut ps = PAINTSTRUCT::default();
     let wdc = BeginPaint(hwnd, &mut ps);
@@ -1899,6 +2052,9 @@ unsafe fn paint(hwnd: HWND, s: &mut State) {
         over(dc, n + i, &pill);
     }
 
+    if let Some(b) = s.band.as_ref().filter(|b| b.on) {
+        draw_band(dc, &dy(b.rect(s.scroll)), t);
+    }
     theme::paint_card_corners(hwnd, hwnd, dc, t.background, None);
     let _ = BitBlt(wdc, 0, 0, cw, ch, Some(dc), 0, 0, SRCCOPY);
     SelectObject(dc, old_bmp);
@@ -2298,6 +2454,117 @@ mod tests {
         assert!(!to_pills(2, 0, 3, Some(0), VK_DOWN), "no tiles: Down stays in the rows");
         assert_eq!((from_pills(9, 7, 3, VK_UP), from_pills(9, 7, 3, VK_DOWN)), (Some(6), Some(7)));
         assert_eq!((from_pills(9, 6, 3, VK_UP), from_pills(6, 6, 3, VK_DOWN), from_pills(2, 0, 3, VK_UP)), (Some(3), None, None));
+    }
+
+    #[test]
+    fn a_drag_from_blank_space_selects() {
+        let _com = ComInit::sta();
+        let abs = ShellFolder::parse(std::env::temp_dir().to_str().unwrap()).unwrap().pidl;
+        let entry = |index: usize| Entry {
+            index,
+            key: format!("C:/{index}"),
+            name: format!("e{index}"),
+            subtitle: String::new(),
+            cells: Vec::new(),
+            sort_keys: Vec::new(),
+            abs: abs.clone(),
+            pinned: false,
+            recent: true,
+            shared: false,
+        };
+        unsafe {
+            let hinst = GetModuleHandleW(None).unwrap().into();
+            let wc = WNDCLASSW { lpfnWndProc: Some(acc_parent), hInstance: hinst, lpszClassName: w!("RexHomeBandParent"), ..Default::default() };
+            RegisterClassW(&wc);
+            let parent = CreateWindowExW(WINDOW_EX_STYLE(0), w!("RexHomeBandParent"), PCWSTR::null(), WS_OVERLAPPEDWINDOW, 0, 0, 1000, 700, None, None, Some(hinst), None).unwrap();
+            let h = create(parent, 9).unwrap();
+            let _ = MoveWindow(h, 0, 0, 956, 600, false);
+            set_content(h, Content { columns: vec!["Name".into(), "Size".into()], tiles: vec![entry(100), entry(101)], rows: (102..142).map(entry).collect() });
+            // A press on blank space, then the pointer over two tiles: both are selected as it moves, and no file is dragged.
+            let send = |msg: u32, keys: usize, x: i32, y: i32| SendMessageW(h, msg, Some(WPARAM(keys)), Some(LPARAM(((y as isize) << 16) | (x as isize & 0xFFFF))));
+            let picked = || (0..state(h).unwrap().count()).filter(|&e| state(h).unwrap().selected[e]).collect::<Vec<_>>();
+            let l = current_layout(h, state(h).unwrap());
+            assert!(l.per_row > 1 && state(h).unwrap().scroll == 0);
+            let (a, b) = (l.tiles[0], l.tiles[1]);
+            ACC_NOTES.with(|n| n.borrow_mut().clear());
+            send(WM_LBUTTONDOWN, 1, a.left - 4, a.top + 5);
+            assert_eq!(picked(), vec![], "a press alone selects nothing");
+            send(WM_MOUSEMOVE, 1, a.left + 20, a.top + 15);
+            assert_eq!(picked(), vec![0]);
+            send(WM_MOUSEMOVE, 1, b.left + 20, b.top + 15);
+            assert_eq!(picked(), vec![0, 1]);
+            send(WM_MOUSEMOVE, 1, a.left + 20, a.top + 15);
+            assert_eq!(picked(), vec![0], "a tile it leaves again is let go");
+            send(WM_LBUTTONUP, 0, a.left + 20, a.top + 15);
+            assert_eq!((picked(), selection(h).0, GetCapture() == h), (vec![0], vec![100], false));
+            assert!(ACC_NOTES.with(|n| n.borrow().iter().all(|n| n.0 == HN_SELCHANGE)), "no file is dragged");
+            // With Ctrl what it crosses flips, with Shift it is added (the key state is the thread's own).
+            let with = |key: VIRTUAL_KEY, x: i32| {
+                let mut keys = [0u8; 256];
+                keys[key.0 as usize] = 0x80;
+                windows::Win32::UI::Input::KeyboardAndMouse::SetKeyboardState(&keys).unwrap();
+                send(WM_LBUTTONDOWN, 1, a.left - 4, a.top + 5);
+                send(WM_MOUSEMOVE, 1, x, a.top + 15);
+                send(WM_LBUTTONUP, 0, x, a.top + 15);
+                windows::Win32::UI::Input::KeyboardAndMouse::SetKeyboardState(&[0u8; 256]).unwrap();
+                picked()
+            };
+            assert_eq!(with(VK_CONTROL, b.left + 20), vec![1], "Ctrl");
+            assert_eq!(with(VK_SHIFT, a.left + 20), vec![0, 1], "Shift");
+            // A recent file: beside its name it selects, from the name it drags the file.
+            let (n, r) = (l.tiles.len(), l.rows[0]);
+            let y = r.top + 5;
+            assert!(!beside_name(h, state(h).unwrap(), n, name_rect(h, state(h).unwrap(), n).left + 2));
+            assert!(beside_name(h, state(h).unwrap(), n, r.right - 5));
+            send(WM_LBUTTONDOWN, 1, r.right - 5, y);
+            assert_eq!(picked(), vec![n], "a click there selects the row");
+            ACC_NOTES.with(|n| n.borrow_mut().clear());
+            send(WM_MOUSEMOVE, 1, r.right - 45, y);
+            assert_eq!(picked(), vec![n]);
+            send(WM_LBUTTONUP, 0, r.right - 45, y);
+            assert!(!ACC_NOTES.with(|n| n.borrow().contains(&(HN_DRAG, 0))));
+            // From the name itself it is the file that is dragged.
+            select_only(state(h).unwrap(), None);
+            let x = name_rect(h, state(h).unwrap(), n).left + 2;
+            send(WM_LBUTTONDOWN, 1, x, y);
+            send(WM_MOUSEMOVE, 1, x + 40, y);
+            assert!(state(h).unwrap().band.is_none() && ACC_NOTES.with(|n| n.borrow().contains(&(HN_DRAG, 0))));
+            send(WM_LBUTTONUP, 0, x + 40, y);
+            // Held below the page it scrolls, and takes the rows that come into view.
+            select_only(state(h).unwrap(), None);
+            send(WM_LBUTTONDOWN, 1, r.right - 5, y);
+            send(WM_MOUSEMOVE, 1, r.right - 45, client(h).bottom + 50);
+            let seen = picked().len();
+            for _ in 0..5 {
+                SendMessageW(h, WM_TIMER, Some(WPARAM(BAND_TIMER)), None);
+            }
+            assert!(state(h).unwrap().scroll > 0 && picked().len() > seen && picked()[0] == n);
+            send(WM_LBUTTONUP, 0, r.right - 45, client(h).bottom + 50);
+            scroll_to(h, state(h).unwrap(), 0);
+            // A second press soon after one on blank space arrives as a double click.
+            send(WM_LBUTTONDBLCLK, 1, a.left - 4, a.top + 5);
+            send(WM_MOUSEMOVE, 1, a.left + 20, a.top + 15);
+            send(WM_LBUTTONUP, 0, a.left + 20, a.top + 15);
+            assert_eq!(picked(), vec![0]);
+            // It ends with the capture, a hidden page, a reload and a release it never saw.
+            for end in 0..4 {
+                send(WM_LBUTTONDOWN, 1, a.left - 4, a.top + 5);
+                send(WM_MOUSEMOVE, 1, a.left + 20, a.top + 15);
+                assert!(state(h).unwrap().band.is_some() && GetCapture() == h);
+                match end {
+                    0 => ReleaseCapture().unwrap(),
+                    1 => {
+                        SendMessageW(h, WM_SHOWWINDOW, Some(WPARAM(0)), None);
+                    }
+                    2 => set_content(h, Content { tiles: Vec::new(), rows: Vec::new(), columns: Vec::new() }),
+                    _ => {
+                        send(WM_MOUSEMOVE, 0, a.left + 30, a.top + 15);
+                    }
+                }
+                assert!(state(h).unwrap().band.is_none() && GetCapture() != h, "{end}");
+            }
+            DestroyWindow(parent).unwrap();
+        }
     }
 
     #[test]
