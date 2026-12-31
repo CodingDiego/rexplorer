@@ -1677,35 +1677,55 @@ Run-Check 'dnd' {
 }
 
 Run-Check 'rubber-band' {
-  # A left drag that starts beside a name selects the rows it crosses and moves no file: in Details from the blank part
-  # of the Name column and from another column, and in List from the blank part of a cell. From the name itself, and from
-  # anywhere on a selected row, it drags the file (onto the folder in row 0 here). Real mouse input, as 'dnd'.
+  # A left drag that starts beside a name selects the items it crosses and moves no file: in Details from the blank part
+  # of the Name column and from another column, and in List from the blank part of a cell. Held below the list it scrolls and goes on selecting. Anywhere on a selected item it
+  # drags the files (onto the folder in row 0 here); 'dnd' drags one by its name. Real mouse input, as there.
   $dir = Join-Path $env:TEMP "rexplorer-smoke-band-$PID"
-  New-Item -ItemType Directory -Path (Join-Path $dir 'a') -Force | Out-Null
+  New-Item -ItemType Directory -Path (Join-Path $dir 'a folder with a long name') -Force | Out-Null
   1..5 | ForEach-Object { Set-Content -Path (Join-Path $dir "f$_.txt") -Value 'x' }
+  1..60 | ForEach-Object { Set-Content -Path (Join-Path $dir ('g{0:D2}.txt' -f $_)) -Value 'x' }
   $cursor = New-Object W+POINT; $null = [W]::GetCursorPos([ref]$cursor)
   try {
     if (-not (Launch-Fresh $dir)) { return @('FAIL', 'no main window within 5 s') }
-    if (-not (Wait-Until { (Get-Count $script:main) -eq 6 } 4000)) { return @('FAIL', "count=$(Get-Count $script:main)") }
-    if ([W]::IdleMs() -lt 5000) { return @('SKIP', "someone used the keyboard or mouse $([W]::IdleMs()) ms ago; no input sent") }
+    if (-not (Wait-Until { (Get-Count $script:main) -eq 66 } 4000)) { return @('FAIL', "count=$(Get-Count $script:main)") }
+    # 'dnd' may have moved the mouse just before.
+    if (-not (Wait-Until { [W]::IdleMs() -ge 5000 } 60000)) { return @('SKIP', 'the PC is in use: no 5 s without input in 60 s') }
     if (-not (Set-Foreground $script:main)) { return @('SKIP', 'could not activate') }
     $list = Get-List $script:main; $dpi = [W]::GetDpiForWindow($list)
-    $picked = { (0..5 | Where-Object { ([int][W]::SendMessage($list, 0x102C, [IntPtr]$_, [IntPtr]2)) -band 2 }) -join ',' }
-    # Drags from row $from at $x1 px to row $to at $x2 px (96 DPI, from the row's left edge); 'cut short' when it stopped.
+    # Drags from item $from to item $to, $x1 and $x2 px from their left edges; gives the selected rows and the files left.
     $drag = { param($from, $x1, $to, $x2)
       $a = [W]::ItemRect($list, $from); $b = [W]::ItemRect($list, $to)
-      if (-not [W]::Drag([uint32]$script:cur.Id, $a.L + [int]($x1 * $dpi / 96), [int](($a.T + $a.B) / 2), $b.L + [int]($x2 * $dpi / 96), [int](($b.T + $b.B) / 2), 10, 400)) { throw 'the drag was cut short' }
-      Start-Sleep -Milliseconds 300; & $picked }
-    $here = { @(Get-ChildItem $dir -File).Count }
-    $namew = [int]([W]::SendMessage($list, 0x101D, [IntPtr]::Zero, [IntPtr]::Zero)) * 96 / $dpi
-    $blank = & $drag 1 ($namew - 30) 3 ($namew - 60); $n1 = & $here
+      if (-not [W]::Drag([uint32]$script:cur.Id, $a.L + $x1, [int](($a.T + $a.B) / 2), $b.L + $x2, [int](($b.T + $b.B) / 2), 10, 400)) { throw 'the drag was cut short' }
+      Start-Sleep -Milliseconds 300
+      "$((0..5 | Where-Object { ([int][W]::SendMessage($list, 0x102C, [IntPtr]$_, [IntPtr]2)) -band 2 }) -join ','), $(& $files) files" }
+    $files = { @(Get-ChildItem $dir -Filter 'f*.txt').Count }
+    $gap = [int](12 * $dpi / 96)
+    $namew = [int][W]::SendMessage($list, 0x101D, [IntPtr]::Zero, [IntPtr]::Zero)
+    $out = [ordered]@{ name = & $drag 1 ($namew - $gap) 3 ($namew - 3 * $gap) }
     [W]::SetItemState($list, -1, 0, 2)
-    $cell = & $drag 2 ($namew + 20) 4 ($namew + 40); $n2 = & $here
-    # Row 2 is selected now: a drag from its blank part takes the three selected files into the folder.
-    $null = & $drag 2 ($namew - 30) 0 40
-    $moved = Wait-Until { (& $here) -eq 2 } 3000
-    $d = "details, $([int]$namew) px Name column: from its blank part [$blank] (want 1,2,3) files=$n1; from the next column [$cell] (want 2,3,4) files=$n2; from a selected row's blank part moved=$moved"
-    if ($blank -eq '1,2,3' -and $n1 -eq 5 -and $cell -eq '2,3,4' -and $n2 -eq 5 -and $moved) { @('PASS', $d) } else { @('FAIL', $d) }
+    $out.column = & $drag 2 ($namew + $gap) 4 ($namew + 3 * $gap)
+    [W]::SetItemState($list, -1, 0, 2)
+    # Down onto the status bar, slowly: the list has rows below its edge.
+    $a = [W]::ItemRect($list, 3); $w = New-Object W+RECT; $null = [W]::GetWindowRect($list, [ref]$w)
+    if (-not [W]::Drag([uint32]$script:cur.Id, $a.L + $namew - $gap, [int](($a.T + $a.B) / 2), $a.L + $namew, $w.B + $gap, 60, 3000)) { throw 'the drag was cut short' }
+    Start-Sleep -Milliseconds 300
+    $top = [int][W]::SendMessage($list, 0x1027, [IntPtr]::Zero, [IntPtr]::Zero); $page = [int][W]::SendMessage($list, 0x1028, [IntPtr]::Zero, [IntPtr]::Zero)
+    $on = @(0..65 | Where-Object { ([int][W]::SendMessage($list, 0x102C, [IntPtr]$_, [IntPtr]2)) -band 2 })
+    # Rows 3 to the last one in view, none left out.
+    $out.scroll = $top -gt 0 -and $on[0] -eq 3 -and $on.Count -eq $on[-1] - 2 -and $on[-1] -ge $top + $page - 1
+    $seen = "top=$top page=$page selected $($on[0])-$($on[-1]) ($($on.Count))"
+    [W]::SetItemState($list, -1, 0, 2); $null = [W]::SendMessage($list, 0x1013, [IntPtr]::Zero, [IntPtr]::Zero)
+    $null = Send-Command 65; Start-Sleep -Milliseconds 500
+    $r = [W]::ItemRect($list, 1); $cell = $r.R - $r.L
+    $out.list = & $drag 1 ($cell - $gap) 3 ($cell - 3 * $gap)
+    $null = & $drag 2 ($cell - $gap) 0 (4 * $gap)
+    $out.moved = Wait-Until { (& $files) -eq 2 } 3000
+    $d = ($out.GetEnumerator() | ForEach-Object { "$($_.Key)=[$($_.Value)]" }) -join ' '
+    if ($d -eq 'name=[1,2,3, 5 files] column=[2,3,4, 5 files] scroll=[True] list=[1,2,3, 5 files] moved=[True]') { @('PASS', "$d $seen") } else { @('FAIL', "$d $seen") }
+  } catch {
+    if ([W]::Stuck) { return @('FAIL', 'the drag was cut short with the mouse button still down: rexplorer is closed to end it, then click once to release the button') }
+    if ($_.Exception.Message -eq 'the drag was cut short') { return @('SKIP', 'foreground or the window under the cursor left rexplorer; the button was released over rexplorer') }
+    throw
   } finally {
     if (-not [W]::Stuck) { $null = [W]::SetCursorPos($cursor.X, $cursor.Y) }
     Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue

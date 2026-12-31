@@ -1714,8 +1714,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_LBUTTONDBLCLK => {
             cancel_rename(hwnd, s);
             s.press = None;
-            if let Some(index) = entry_at(hwnd, s, lparam).and_then(|e| s.entry(e)).map(|x| x.index) {
-                notify(hwnd, HN_ACTIVATE, index);
+            match entry_at(hwnd, s, lparam).and_then(|e| s.entry(e)).map(|x| x.index) {
+                Some(index) => notify(hwnd, HN_ACTIVATE, index),
+                // On blank space it is one more press, which a drag-select may follow.
+                None => return wndproc(hwnd, WM_LBUTTONDOWN, wparam, lparam),
             }
         }
         // Shift+F10 and the Menu key: the focused entry's menu, else the background's.
@@ -1884,7 +1886,7 @@ unsafe fn draw_bitmap(dc: HDC, bmp: HBITMAP, x: i32, y: i32, size: i32) {
 }
 
 /// The drag-select's rectangle: a one pixel edge in the accent color over a thin wash of it (no wash in contrast themes).
-unsafe fn draw_band(dc: HDC, r: &RECT, t: &Theme) {
+pub(crate) unsafe fn draw_band(dc: HDC, r: &RECT, t: &Theme) {
     let brush = CreateSolidBrush(COLORREF(t.accent));
     if t.contrast.is_none() {
         let src = CreateCompatibleDC(Some(dc));
@@ -2539,6 +2541,11 @@ mod tests {
             assert!(state(h).unwrap().scroll > 0 && picked().len() > seen && picked()[0] == n);
             send(WM_LBUTTONUP, 0, r.right - 45, client(h).bottom + 50);
             scroll_to(h, state(h).unwrap(), 0);
+            // A second press soon after one on blank space arrives as a double click.
+            send(WM_LBUTTONDBLCLK, 1, a.left - 4, a.top + 5);
+            send(WM_MOUSEMOVE, 1, a.left + 20, a.top + 15);
+            send(WM_LBUTTONUP, 0, a.left + 20, a.top + 15);
+            assert_eq!(picked(), vec![0]);
             // It ends with the capture, a hidden page, a reload and a release it never saw.
             for end in 0..4 {
                 send(WM_LBUTTONDOWN, 1, a.left - 4, a.top + 5);

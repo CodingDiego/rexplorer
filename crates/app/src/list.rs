@@ -90,7 +90,10 @@ pub(crate) unsafe fn on_notify(app: *mut App, lparam: LPARAM) -> LRESULT {
                 views::on_cache_hint(app, &mut p, nm.iFrom, nm.iTo);
             }
         }
-        LVN_BEGINDRAG | LVN_BEGINRDRAG => begin_drag(app),
+        LVN_BEGINDRAG | LVN_BEGINRDRAG => match BESIDE.take() {
+            Some((i, from)) if hdr.code == LVN_BEGINDRAG => select_band(app, i, from),
+            _ => begin_drag(app),
+        },
         NM_CUSTOMDRAW => {
             let Some(mut p) = dual::pane_of(app, hdr.hwndFrom) else { return LRESULT(0) };
             return LRESULT(draw_item(app, &mut p, &mut *(lparam.0 as *mut NMLVCUSTOMDRAW)) as isize);
@@ -713,6 +716,143 @@ pub(crate) unsafe fn begin_drag(app: *mut App) {
     if let Err(e) = r {
         message((*app).hwnd, &trf("err.drag", &[("error", &e)]));
     }
+}
+
+thread_local! {
+    /// During a left press: the unselected item it landed beside the name of, and the client point.
+    static BESIDE: Cell<Option<(usize, POINT)>> = const { Cell::new(None) };
+    /// The drag-select being drawn: its list and client rectangle.
+    static BAND: Cell<Option<(isize, RECT)>> = const { Cell::new(None) };
+}
+
+/// The unselected item of the focused list whose name the client point is beside: right of its text, or in another
+/// Details column. The ListView takes the whole cell for the name (with the Explorer theme, full-row select or not), so
+/// it would drag the item. The other views' items are icons and tiles, which drag as a whole.
+unsafe fn beside_name(app: *mut App, pt: POINT) -> Option<usize> {
+    let list = (*app).list;
+    let mut p = dual::pane_of(app, list)?;
+    let hit = match p.views.view {
+        views::View::Details => LVM_SUBITEMHITTEST,
+        views::View::List | views::View::Small => LVM_HITTEST,
+        _ => return None,
+    };
+    let mut ht = LVHITTESTINFO { pt, ..Default::default() };
+    SendMessageW(list, hit, None, Some(LPARAM(&mut ht as *mut _ as isize)));
+    let i = usize::try_from(ht.iItem).ok().filter(|_| on_item(&ht))?;
+    if SendMessageW(list, LVM_GETITEMSTATE, Some(WPARAM(i)), Some(LPARAM(LVIS_SELECTED.0 as isize))).0 != 0 {
+        return None;
+    }
+    if ht.iSubItem > 0 && p.views.view == views::View::Details {
+        return Some(i);
+    }
+    let name = HSTRING::from(source::row_text_in(app, &mut p, i, 0));
+    let width = SendMessageW(list, windows::Win32::UI::Controls::LVM_GETSTRINGWIDTHW, None, Some(LPARAM(name.as_ptr() as isize))).0 as i32;
+    (pt.x > item_rect(list, i, LVIR_LABEL).left + 2 * NATIVE_PAD + width).then_some(i)
+}
+
+unsafe fn item_rect(list: HWND, i: usize, part: u32) -> RECT {
+    let mut r = RECT { left: part as i32, ..Default::default() };
+    SendMessageW(list, LVM_GETITEMRECT, Some(WPARAM(i)), Some(LPARAM(&mut r as *mut _ as isize)));
+    r
+}
+
+/// The first of `0..n` for which `past` holds; it must hold for all after it.
+fn first(n: usize, past: impl Fn(usize) -> bool) -> usize {
+    let (mut lo, mut hi) = (0, n);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if past(mid) { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+
+/// The items of `n` that `r` touches, each at `at(i)`. A Details row (`rows`) is as wide as the list. `down`: items come
+/// in order from the top (else from the left, as in the List view), so only those in reach are looked at; None: look at all.
+fn touched(n: usize, r: &RECT, rows: bool, down: Option<bool>, at: impl Fn(usize) -> RECT) -> std::collections::BTreeSet<usize> {
+    let near = match down {
+        Some(true) => first(n, |i| at(i).bottom > r.top)..first(n, |i| at(i).top >= r.bottom),
+        Some(false) => first(n, |i| at(i).right > r.left)..first(n, |i| at(i).left >= r.right),
+        None => 0..n,
+    };
+    near.filter(|&i| {
+        let a = at(i);
+        a.top < r.bottom && r.top < a.bottom && (rows || a.left < r.right && r.left < a.right)
+    })
+    .collect()
+}
+
+/// Drag-selects from the client point `from`, beside the name of item `row`, until the button is up: the items the
+/// rectangle touches are selected, with Ctrl flipped; with Ctrl or Shift the others stay selected.
+unsafe fn select_band(app: *mut App, row: usize, from: POINT) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL};
+    let list = (*app).list;
+    let Some(view) = dual::pane_of(app, list).map(|p| p.views.view) else { return };
+    let count = || SendMessageW(list, LVM_GETITEMCOUNT, None, None).0 as usize;
+    let at = |i: usize| item_rect(list, i, LVIR_BOUNDS);
+    let (n, start) = (count(), at(row));
+    let height = (start.bottom - start.top).max(16);
+    let flip = GetKeyState(VK_CONTROL.0 as i32) < 0;
+    // The press selected `row`.
+    let base: std::collections::BTreeSet<usize> = selected_indices(list).into_iter().filter(|&i| i != row).collect();
+    let mut got = std::collections::BTreeSet::from([row]);
+    let columns = view == views::View::List;
+    // A folded group's rows have no place of their own; `unselect_folded` lets go of any it takes.
+    let order = listing(app).is_none_or(|l| l.folded.is_empty()).then_some(!columns);
+    let mut to = from;
+    crate::watchdog::modal(); // its own loop until the release
+    SetCapture(list);
+    SetTimer(Some(list), BAND_TIMER, if columns { 250 } else { 60 }, None);
+    let mut msg = MSG::default();
+    // Ends too when something takes the mouse, or when the folder's items change under it.
+    while GetCapture() == list && count() == n {
+        if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            PostQuitMessage(msg.wParam.0 as i32);
+            break;
+        }
+        match msg.message {
+            WM_LBUTTONUP => break,
+            WM_MOUSEMOVE if msg.hwnd == list => to = POINT { x: msg.lParam.0 as i16 as i32, y: (msg.lParam.0 >> 16) as i16 as i32 },
+            WM_TIMER if msg.hwnd == list && msg.wParam.0 == BAND_TIMER => {
+                let area = list_scroll_area(list);
+                // How far past the edges the pointer is: the farther, the faster.
+                let past = |v: i32, lo: i32, hi: i32| if v < lo { (v - lo) / height - 1 } else if v >= hi { (v - hi) / height + 1 } else { 0 };
+                // The List view scrolls sideways, by columns.
+                let (dx, dy) = if columns { (past(to.x, area.left, area.right).signum(), 0) } else { (0, past(to.y, area.top, area.bottom) * height) };
+                if (dx, dy) == (0, 0) {
+                    continue;
+                }
+                SendMessageW(list, LVM_SCROLL, Some(WPARAM(dx as usize)), Some(LPARAM(dy as isize)));
+            }
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                DispatchMessageW(&msg);
+            }
+            WM_KEYFIRST..=WM_KEYLAST | WM_MOUSEFIRST..=WM_MOUSELAST => continue,
+            _ => {
+                DispatchMessageW(&msg);
+                continue;
+            }
+        }
+        // The start stays on its item when the list scrolls.
+        let s = at(row);
+        let (x, y) = (s.left + from.x - start.left, s.top + from.y - start.top);
+        let r = RECT { left: x.min(to.x), top: y.min(to.y), right: x.max(to.x) + 1, bottom: y.max(to.y) + 1 };
+        let now = touched(n, &r, view == views::View::Details, order, at);
+        for &i in got.symmetric_difference(&now) {
+            let on = if now.contains(&i) { !(flip && base.contains(&i)) } else { base.contains(&i) };
+            set_item_state(list, i, if on { LVIS_SELECTED } else { LIST_VIEW_ITEM_STATE_FLAGS(0) }, LVIS_SELECTED);
+        }
+        got = now;
+        let area = list_scroll_area(list);
+        let shown = RECT { left: r.left.max(area.left - 1), top: r.top.max(area.top), right: r.right.min(area.right + 1), bottom: r.bottom.min(area.bottom + 1) };
+        BAND.set(Some((list.0 as isize, shown)));
+        let _ = InvalidateRect(Some(list), None, false);
+    }
+    let _ = KillTimer(Some(list), BAND_TIMER);
+    if GetCapture() == list {
+        let _ = ReleaseCapture();
+    }
+    BAND.set(None);
+    let _ = InvalidateRect(Some(list), None, false);
 }
 
 /// The list row under the screen point, or -1.
@@ -2176,6 +2316,9 @@ unsafe fn draw_item(app: *mut App, p: &mut dual::PaneRef, cd: &mut NMLVCUSTOMDRA
         CDDS_POSTPAINT => {
             let list = p.list;
             end_row(cd.nmcd.hdc);
+            if let Some((_, r)) = BAND.get().filter(|b| b.0 == list.0 as isize) {
+                crate::home::draw_band(cd.nmcd.hdc, &r, &(*app).theme);
+            }
             theme::paint_card_corners(list, list, cd.nmcd.hdc, (*app).theme.background, Some((*app).theme.surface));
             CDRF_DODEFAULT
         }
@@ -2741,8 +2884,8 @@ unsafe fn group_menu(app: *mut App, id: usize, at: POINT) {
     }
 }
 
-/// The list's own timer that restores full-row select during a marquee (an id the ListView's own timers do not use).
-const MARQUEE_TIMER: usize = 0x5258;
+/// Scrolls during a drag-select (an id the ListView's own timers do not use).
+const BAND_TIMER: usize = 0x5258;
 
 /// The header is 32 px high (96 DPI) whatever the font asks for.
 /// Window property on the header: the hovered column + 1 (0 none). The header never reports CDIS_HOT to a
@@ -2983,17 +3126,6 @@ pub(crate) unsafe extern "system" fn subclass(hwnd: HWND, msg: u32, wparam: WPAR
         show_menu(app, on_item, Some(menu_point(hwnd, on_item.then_some(focus as usize))));
         return LRESULT(0);
     }
-    // Explorer box-selects when a drag starts on an unselected row beside its name, in the Name column or another (a
-    // selected row drags from anywhere); a full-row ListView would drag the item. So such a press reaches the ListView
-    // with full-row select off: to it the press is on blank space and a drag draws a marquee. A timer that fires inside
-    // the marquee's loop turns full-row back on, else the marquee would only take rows whose name it touches. A press
-    // released without a drag runs again with full-row on, as a click on the row.
-    let full = LVS_EX_FULLROWSELECT as usize;
-    if msg == WM_TIMER && wparam.0 == MARQUEE_TIMER {
-        let _ = KillTimer(Some(hwnd), MARQUEE_TIMER);
-        SendMessageW(hwnd, LVM_SETEXTENDEDLISTVIEWSTYLE, Some(WPARAM(full)), Some(LPARAM(full as isize)));
-        return LRESULT(0);
-    }
     // A click on a group header's chevron folds the group; nothing else of the header is a button (the list's own
     // hit test finds no group header on this list, measured).
     if msg == WM_LBUTTONDOWN {
@@ -3030,43 +3162,9 @@ pub(crate) unsafe extern "system" fn subclass(hwnd: HWND, msg: u32, wparam: WPAR
     if msg == WM_LBUTTONUP && FOLD_CLICK.swap(false, std::sync::atomic::Ordering::Relaxed) {
         return LRESULT(0);
     }
-    if msg == WM_LBUTTONDOWN && (*app).views.view == views::View::Details {
-        let pt = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
-        let mut ht = LVHITTESTINFO { pt, ..Default::default() };
-        SendMessageW(hwnd, LVM_SUBITEMHITTEST, None, Some(LPARAM(&mut ht as *mut _ as isize)));
-        let selected = ht.iItem >= 0 && SendMessageW(hwnd, LVM_GETITEMSTATE, Some(WPARAM(ht.iItem as usize)), Some(LPARAM(LVIS_SELECTED.0 as isize))).0 != 0;
-        // With full-row off the list itself tells the check box, icon and name from the blank beside them.
-        let beside = ht.iItem >= 0 && !selected && {
-            SendMessageW(hwnd, LVM_SETEXTENDEDLISTVIEWSTYLE, Some(WPARAM(full)), Some(LPARAM(0)));
-            let mut at = LVHITTESTINFO { pt, ..Default::default() };
-            SendMessageW(hwnd, LVM_HITTEST, None, Some(LPARAM(&mut at as *mut _ as isize)));
-            let blank = !on_item(&at);
-            if !blank {
-                SendMessageW(hwnd, LVM_SETEXTENDEDLISTVIEWSTYLE, Some(WPARAM(full)), Some(LPARAM(full as isize)));
-            }
-            blank
-        };
-        if beside {
-            SetTimer(Some(hwnd), MARQUEE_TIMER, 1, None);
-            let r = DefSubclassProc(hwnd, msg, wparam, lparam);
-            let _ = KillTimer(Some(hwnd), MARQUEE_TIMER);
-            SendMessageW(hwnd, LVM_SETEXTENDEDLISTVIEWSTYLE, Some(WPARAM(full)), Some(LPARAM(full as isize)));
-            // Where the button came up: the last message the ListView's mouse loop took.
-            let up = GetMessagePos();
-            let mut down = pt;
-            let _ = ClientToScreen(hwnd, &mut down);
-            let dragged = (up as i16 as i32 - down.x).abs() > GetSystemMetrics(SM_CXDRAG)
-                || ((up >> 16) as i16 as i32 - down.y).abs() > GetSystemMetrics(SM_CYDRAG);
-            if dragged {
-                return r;
-            }
-            // The ListView's click handling waits for a button-up; the first pass took the real one.
-            let mut queued = MSG::default();
-            if !PeekMessageW(&mut queued, Some(hwnd), WM_LBUTTONUP, WM_LBUTTONUP, PM_NOREMOVE).as_bool() {
-                let _ = PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(wparam.0 & !(windows::Win32::System::SystemServices::MK_LBUTTON.0 as usize)), lparam);
-            }
-            return DefSubclassProc(hwnd, msg, wparam, lparam);
-        }
+    // Explorer box-selects when a drag starts on an unselected item beside its name (a selected one drags from anywhere).
+    if msg == WM_LBUTTONDOWN {
+        BESIDE.set(beside_name(app, pt).map(|i| (i, pt)));
     }
     if msg == WM_MOUSEMOVE {
         if !(*app).panes.hover_tracking {
@@ -3090,6 +3188,9 @@ pub(crate) unsafe extern "system" fn subclass(hwnd: HWND, msg: u32, wparam: WPAR
     let mut ht = LVHITTESTINFO { pt: POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 }, ..Default::default() };
     let clicked = if msg == WM_LBUTTONDOWN { SendMessageW(hwnd, LVM_HITTEST, None, Some(LPARAM(&mut ht as *mut _ as isize))).0 } else { -1 };
     let r = DefSubclassProc(hwnd, msg, wparam, lparam);
+    if msg == WM_LBUTTONDOWN {
+        BESIDE.set(None);
+    }
     // A click is content with an item cut a little: its ring would stay cut.
     if clicked >= 0 && on_item(&ht) && (*app).views.view.has_captions() {
         SendMessageW(hwnd, LVM_ENSUREVISIBLE, Some(WPARAM(clicked as usize)), Some(LPARAM(0)));
@@ -3280,6 +3381,23 @@ unsafe fn copy_text(text: &str, dst: PWSTR, max: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_band_touches_the_items_it_crosses() {
+        // Details rows 20 px tall below a 30 px header; List columns of 3 items, 100 px wide.
+        let row = |i: usize| RECT { left: 0, top: 30 + i as i32 * 20, right: 50, bottom: 50 + i as i32 * 20 };
+        let cell = |i: usize| RECT { left: i as i32 / 3 * 100, top: i as i32 % 3 * 20, right: i as i32 / 3 * 100 + 100, bottom: i as i32 % 3 * 20 + 20 };
+        let band = |left, top, right, bottom| RECT { left, top, right, bottom };
+        for order in [Some(true), None] {
+            assert_eq!(Vec::from_iter(touched(1000, &band(300, 55, 301, 91), true, order, row)), [1, 2, 3], "a row is as wide as the list");
+            assert!(touched(5, &band(300, 131, 301, 140), true, order, row).is_empty(), "below the last row");
+        }
+        for order in [Some(false), None] {
+            assert_eq!(Vec::from_iter(touched(9, &band(150, 25, 201, 60), false, order, cell)), [4, 5, 7, 8]);
+        }
+        assert!(touched(0, &band(0, 0, 9, 9), true, Some(true), row).is_empty());
+    }
+
 
     #[test]
     fn long_names_keep_the_extension_and_the_last_four_characters() {
