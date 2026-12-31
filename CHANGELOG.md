@@ -6,10 +6,19 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 
 ## Unreleased
 
-- Click and drag selects files again when it starts beside a name, in the Details, List and Small icons views. In 1.6.0
-  it selected nothing or dragged the file.
-- Click and drag selects tiles and files on Home, which had no drag-select at all. Ctrl flips what it crosses, Shift
-  adds to the selection, and the page scrolls while the pointer is held above or below it.
+## 1.6.1 - 2026-12-31
+
+- Drag from the blank space beside a file name to select files in Details, List, and Small icons. Hold the
+  pointer past the edge to keep selecting as the list scrolls.
+- Drag to select tiles and recent files on Home. Ctrl toggles the items the box crosses, Shift adds to
+  the selection, and holding the pointer past the edge scrolls the page.
+- To move files, drag from a file name, an icon, or an already selected file.
+
+**Known gaps.** Hosted Windows mouse tests cover Details, List, edge scrolling, and moving files by dragging.
+Home was tested with simulated input. Small icons and Ctrl or Shift drag in the file list have no real-mouse
+coverage. Right-button box selection is unavailable. See the
+[Explorer parity checklist](https://github.com/CodingDiego/rexplorer/blob/master/docs/EXPLORER-PARITY.md)
+and the 1.6.0 entry for other known gaps.
 
 ## 1.6.0 - 2026-12-28
 
