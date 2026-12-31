@@ -1684,13 +1684,18 @@ Run-Check 'rubber-band' {
   New-Item -ItemType Directory -Path (Join-Path $dir 'a folder with a long name') -Force | Out-Null
   1..5 | ForEach-Object { Set-Content -Path (Join-Path $dir "f$_.txt") -Value 'x' }
   1..200 | ForEach-Object { Set-Content -Path (Join-Path $dir ('g{0:D3}.txt' -f $_)) -Value 'x' }
+  # A runner's mouse and screen are its own: there, not running is a failure (it went unnoticed twice).
+  $not = if ($env:CI) { 'FAIL' } else { 'SKIP' }
   $cursor = New-Object W+POINT; $null = [W]::GetCursorPos([ref]$cursor)
   try {
     if (-not (Launch-Fresh $dir)) { return @('FAIL', 'no main window within 5 s') }
     if (-not (Wait-Until { (Get-Count $script:main) -eq 206 } 4000)) { return @('FAIL', "count=$(Get-Count $script:main)") }
     # 'dnd' may have moved the mouse just before.
-    if (-not (Wait-Until { [W]::IdleMs() -ge 5000 } 60000)) { return @('SKIP', 'the PC is in use: no 5 s without input in 60 s') }
-    if (-not (Set-Foreground $script:main)) { return @('SKIP', 'could not activate') }
+    if (-not (Wait-Until { [W]::IdleMs() -ge 5000 } 60000)) { return @($not, 'the PC is in use: no 5 s without input in 60 s') }
+    if (-not (Set-Foreground $script:main)) { return @($not, 'could not activate') }
+    # Small enough for its status bar to be on any screen, clear of the taskbar.
+    if (-not ('RexSmoke.Move' -as [type])) { Add-Type -Namespace RexSmoke -Name Move -MemberDefinition '[DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hh, bool repaint);' }
+    $null = [RexSmoke.Move]::MoveWindow($script:main, 20, 20, 900, 560, $true); Start-Sleep -Milliseconds 300
     $list = Get-List $script:main; $dpi = [W]::GetDpiForWindow($list)
     # Drags from item $from to item $to, $x1 and $x2 px from their left edges; gives the selected rows and the files left.
     $drag = { param($from, $x1, $to, $x2)
@@ -1724,7 +1729,7 @@ Run-Check 'rubber-band' {
     if ($d -eq 'name=[1,2,3, 5 files] column=[2,3,4, 5 files] scroll=[True] list=[1,2,3, 5 files] moved=[True]') { @('PASS', "$d $seen") } else { @('FAIL', "$d $seen") }
   } catch {
     if ([W]::Stuck) { return @('FAIL', 'the drag was cut short with the mouse button still down: rexplorer is closed to end it, then click once to release the button') }
-    if ($_.Exception.Message -eq 'the drag was cut short') { return @('SKIP', 'foreground or the window under the cursor left rexplorer; the button was released over rexplorer') }
+    if ($_.Exception.Message -eq 'the drag was cut short') { return @($not, 'foreground or the window under the cursor left rexplorer; the button was released over rexplorer') }
     throw
   } finally {
     if (-not [W]::Stuck) { $null = [W]::SetCursorPos($cursor.X, $cursor.Y) }
