@@ -119,6 +119,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      # The project's own binary, checked against the hash pinned here: rustsec/audit-check compiled cargo-audit from
+      # source on every run. Dependabot does not see this version; bump it and the hash together. The advisories are
+      # fetched fresh each run. As before, a pull request fails on a vulnerability and master and the weekly run on a
+      # warning (unmaintained, unsound, yanked) too.
+      - name: cargo audit
+        env:
+          VERSION: 0.23.0
+          SHA256: 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
+          DENY: ${{ github.event_name != 'pull_request' && '--deny warnings' || '' }}
+        run: |
+          name=cargo-audit-x86_64-unknown-linux-musl-v$VERSION
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/audit.tgz" "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv$VERSION/$name.tgz"
+          echo "$SHA256  $RUNNER_TEMP/audit.tgz" | sha256sum -c
+          tar -xzf "$RUNNER_TEMP/audit.tgz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/$name/cargo-audit" audit $DENY
