@@ -1150,7 +1150,8 @@ pub(crate) unsafe fn on_search_batch(app: *mut App, batch: Box<SearchBatch>) {
     if wait {
         SetTimer(Some((*app).hwnd), TIMER_RESORT, SORT_EVERY_MS, None);
     } else {
-        sort_new_rows(app, t);
+        // Every tab: the timer is one for all, and this tab's batches may have kept putting it off.
+        on_resort_timer(app);
     }
 }
 
@@ -1227,8 +1228,9 @@ pub(crate) unsafe fn sort_search(app: *mut App, col: usize, desc: bool) {
     let list = (*app).list;
     // A rename names its row by position until LVN_ENDLABELEDIT is done, and the edit survives a row count change:
     // a sort now would put the new name on another file.
-    // shortcut: rows that arrive during a rename stay unsorted at the end until the next batch or header click.
+    // Rows that came during a rename wait for its end.
     if SendMessageW(list, LVM_GETEDITCONTROL, None, None).0 != 0 {
+        SetTimer(Some((*app).hwnd), TIMER_RESORT, SORT_EVERY_MS, None);
         return;
     }
     let Some(Source::Search(s)) = &mut cur(app).source else { return };
@@ -1773,7 +1775,7 @@ mod tests {
             icons: Vec::new(),
             sort: Some((1, true)),
             sorted_at: None,
-            unsorted: false,
+            unsorted: true,
             generation,
             running: true,
             shallow: false,
@@ -1808,6 +1810,7 @@ mod tests {
         assert_eq!(label, trf("tabs.search", &[("needle", &"needle")]));
         let k = &tab.kept[0];
         assert!(!k.listing.running && k.listing.cancel.load(Ordering::Relaxed), "a kept search is stopped");
+        assert!(!k.listing.unsorted, "its last rows are sorted in");
         assert_eq!((k.top, k.selected.as_slice(), k.listing.sort), (7, [r"C:\x\needle.txt".to_string()].as_slice(), Some((1, true))));
         for g in 2..=6 {
             tab.leave(Source::Search(listing(g)));
