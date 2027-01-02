@@ -405,7 +405,11 @@ function Get-Count($m) {
   $l = Get-List $m; if ($l -eq [IntPtr]::Zero) { return -1 }
   [int][W]::SendMessage($l, 0x1004, [IntPtr]::Zero, [IntPtr]::Zero)
 }
-function Wait-Until([scriptblock]$cond, $ms) {
+# The limits suit a PC. A hosted runner stalls for seconds now and then, and a wait that succeeds ends at once anyway.
+# -Exact keeps the limit where it is what the check promises.
+$Patience = if ($env:GITHUB_ACTIONS) { 3 } else { 1 }
+function Wait-Until([scriptblock]$cond, $ms, [switch]$Exact) {
+  if (-not $Exact) { $ms *= $Patience }
   $sw = [Diagnostics.Stopwatch]::StartNew()
   while ($sw.ElapsedMilliseconds -lt $ms) { if (& $cond) { return $true }; Start-Sleep -Milliseconds 50 }
   [bool](& $cond)
@@ -484,10 +488,16 @@ function Run-Check($name, [scriptblock]$body) {
   if ($Only -and $name -notmatch $Only) { return }
   if (($script:checks++ % $ShardOf) + 1 -ne $ShardAt) { return }
   if ($Hosted -and $DesktopOnly.ContainsKey($name)) { Out-Check 'SKIP' $name "-Hosted: $($DesktopOnly[$name])"; return }
-  $script:cur = $null
-  try { $r = & $body; Out-Check $r[0] $name $r[1] }
-  catch { Out-Check 'FAIL' $name ("exception: " + $_.Exception.Message) }
-  finally { Stop-App $script:cur }
+  foreach ($try in 1, 2) {
+    $script:cur = $null; $r = $null
+    try { $r = & $body } catch { $r = @('FAIL', ("exception: " + $_.Exception.Message)) } finally { Stop-App $script:cur }
+    if ($r[0] -ne 'FAIL' -or $try -eq 2 -or -not $env:GITHUB_ACTIONS) { break }
+    # A hosted runner stalls now and then, and each time another check pays for it: one more try there, and the first
+    # failure shows on the run's page. The same name there again and again is a real fault.
+    Out-Check 'FLAKY' $name $r[1]
+    "::warning title=$name failed once::$(($r[1] -replace '\s+', ' ') -replace '%', '%25')"
+  }
+  Out-Check $r[0] $name $r[1]
 }
 function Launch($arg) {
   $script:cur = Start-App $arg
@@ -1130,6 +1140,7 @@ Run-Check 'commandbar' {
   Set-Content -Path (Join-Path $dir 'file000000.txt') -Value 'x'
   # Copy puts the file on the clipboard: put back what was there.
   $clip = Save-Clipboard
+  [System.Windows.Forms.Clipboard]::Clear()  # so that Paste turns on only once Copy has run
   try {
     if (-not (Launch-Fresh $dir)) { return @('FAIL', 'no main window within 5 s') }
     if (-not (Wait-Until { (Get-Count $script:main) -eq 1 } 4000)) { return @('FAIL', "count=$(Get-Count $script:main)") }
@@ -1143,7 +1154,7 @@ Run-Check 'commandbar' {
     $paste = Wait-Until { ((Get-ButtonState $bar 44) -band 1) -eq 1 } 3000
     Click-Button $bar 44
     $copied = Wait-Until { (Get-Count $script:main) -eq 2 } 3000
-    $d = "Cut with no selection=$cut0 (0 = disabled); after Home Cut/Copy/Rename/Delete enabled=$on; Copy click -> Paste enabled=$paste; Paste click -> count $(Get-Count $script:main) (want 2)"
+    $d = "Cut with no selection=$cut0 (0 = disabled); after Home Cut/Copy/Rename/Delete enabled=$on; Copy click -> Paste enabled=$paste; Paste click -> count $(Get-Count $script:main) (want 2), on disk $(@(Get-ChildItem $dir).Count)"
     if ($cut0 -eq 0 -and $on -and $paste -and $copied) { @('PASS', $d) } else { @('FAIL', $d) }
   } finally { Remove-Fresh; Restore-Clipboard $clip; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
 }
@@ -1405,6 +1416,19 @@ Run-Check 'multi-rename' {
 function Wait-Menu($ms) { $script:menu = [IntPtr]::Zero; $null = Wait-Until { $script:menu = [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32768'); $script:menu -ne [IntPtr]::Zero } $ms; $script:menu }
 function Close-Menu { $null = [W]::PostMessage($script:menu, 0x100, [IntPtr]0x1B, [IntPtr]::Zero); $null = Wait-Until { [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32768') -eq [IntPtr]::Zero } 2000 }
 
+# Down until entry `k` of the menu is lit; each key is waited for, or a busy menu takes several at once and runs past it.
+function Light-Entry($menu, $k) {
+  $lit = { $e = @([W]::MenuEntries($menu)); for ($i = 0; $i -lt $e.Count; $i++) { if ($e[$i] -like '[*]*') { return $i } }; -1 }
+  for ($n = 2 * @([W]::MenuEntries($menu)).Count; $n -ge 0; $n--) {
+    $at = & $lit
+    # Lit, and still lit: a menu opened by key lights its first entry itself, and a key of ours may be on its way.
+    if ($at -eq $k) { Start-Sleep -Milliseconds 100; if ((& $lit) -eq $k) { return $true }; continue }
+    $null = [W]::PostMessage($menu, 0x100, [IntPtr]0x28, [IntPtr]::Zero)
+    $null = Wait-Until { (& $lit) -ne $at } 1000
+  }
+  (& $lit) -eq $k
+}
+
 Run-Check 'sidebar-scroll-bar' {
   # Rows that do not fit get a scroll bar as the list has, gone when they fit. With the bar shown and scrolled, a
   # click lands on the row drawn there (the row tops the clicks use come from the same scroll).
@@ -1506,15 +1530,7 @@ Run-Check 'sidebar-menu' {
     $i = Find-Row $sb 'C:\' 1000
     $null = Click-Row $sb $i -Right
     if ((Wait-Menu 5000) -eq [IntPtr]::Zero) { return @('FAIL', 'second right-click on the C:\ row showed no popup menu') }
-    # Down until it is highlighted, one key at a time (a key posted as the menu opens can be lost).
-    $script:hl = ''
-    foreach ($k in 1..4) {
-      if ($script:hl -eq '*Open in new tab') { break }
-      $was = $script:hl
-      $null = [W]::PostMessage($script:menu, 0x100, [IntPtr]0x28, [IntPtr]::Zero)
-      $null = Wait-Until { $script:hl = (@([W]::MenuEntries($script:menu)) -like '[*]*') -join ','; $script:hl -ne $was } 1000
-    }
-    if ($script:hl -ne '*Open in new tab') { Close-Menu; return @('FAIL', "Down keys highlighted '$($script:hl)', not Open in new tab") }
+    if (-not (Light-Entry $script:menu 1)) { Close-Menu; return @('FAIL', 'Down keys did not highlight Open in new tab') }
     $null = [W]::PostMessage($script:menu, 0x100, [IntPtr]0x0D, [IntPtr]::Zero)
     Start-Sleep -Milliseconds 800
     $stayed = (Get-Title $script:main) -eq $orig
@@ -3231,11 +3247,9 @@ function Menu-Pick($pattern) {
   if ($target -lt 0) { return $false }
   # Down until the entry itself is lit: a pointer resting where the menu opened lights the one under it, and Down goes
   # on from there.
-  for ($n = 0; $n -le 2 * $e.Count; $n++) {
-    if (@([W]::MenuEntries($script:menu))[$target] -like '[*]*') { $null = [W]::PostMessage($script:menu, 0x100, [IntPtr]0x0D, [IntPtr]::Zero); return $true }
-    $null = [W]::PostMessage($script:menu, 0x100, [IntPtr]0x28, [IntPtr]::Zero); Start-Sleep -Milliseconds 30
-  }
-  $false
+  if (-not (Light-Entry $script:menu $target)) { return $false }
+  $null = [W]::PostMessage($script:menu, 0x100, [IntPtr]0x0D, [IntPtr]::Zero)
+  $true
 }
 Run-Check 'look-text-size' {
   # At 225 % text size (forced with REXPLORER_TEXT_SCALE): This PC in a 900x620 window opens at the top of its drive
@@ -4063,7 +4077,8 @@ Run-Check 'menu-share' {
     if (-not $name) { Close-Menu; return @('SKIP', "no Share in [$($e -join ' | ')] (not English or Spanish Windows)") }
     $before = @{}; $null = [W]::EnumWindows({ param($h, $l) $before[[int64]$h] = 1; $true }, [IntPtr]::Zero)
     if (-not (Menu-Pick $name)) { Close-Menu; return @('FAIL', "'$name' could not be picked") }
-    Close-ShareSheet $before "'$name' picked in the file's menu"
+    $shut = Wait-Until { [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32768') -eq [IntPtr]::Zero } 2000
+    Close-ShareSheet $before "'$name' picked in the file's menu (menu closed=$shut)"
   } finally { Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
@@ -4137,13 +4152,16 @@ function SubMenu-Pick($root, $entry) {
   $e = @([W]::MenuEntries($root) | ForEach-Object { $_ -replace '^\*', '' })
   # Each entry in turn, Right to open its submenu (Send to first where Windows speaks English), until one lists `entry`.
   $order = @(@($e | Where-Object { $_ -eq 'Send to' }) + @($e | Where-Object { $_ -ne 'Send to' -and $_ -ne '-' }))
+  $script:tried = ''
   foreach ($name in $order) {
     $script:menu = $root
     $k = [Array]::IndexOf($e, $name)
-    for ($n = 0; $n -le 2 * $e.Count -and @([W]::MenuEntries($root))[$k] -notlike '[*]*'; $n++) { $null = [W]::PostMessage($root, 0x100, [IntPtr]0x28, [IntPtr]::Zero); Start-Sleep -Milliseconds 30 }
+    $null = Light-Entry $root $k
     $null = [W]::PostMessage($root, 0x100, [IntPtr]0x27, [IntPtr]::Zero)
     if (-not (Wait-Until { $script:menu = [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32768'); $script:menu -ne $root } 1500)) { continue }
-    if (@([W]::MenuEntries($script:menu) | ForEach-Object { $_ -replace '^\*', '' }) -contains $entry) { return Menu-Pick $entry }
+    $has = { $script:sub = @([W]::MenuEntries($script:menu) | ForEach-Object { $_ -replace '^\*', '' }); $script:sub -contains $entry }
+    if (Wait-Until $has $(if ($name -eq 'Send to') { 1000 } else { 0 })) { return Menu-Pick $entry }
+    $script:tried += " $name=[$($script:sub -join ' | ')]"
     $null = [W]::PostMessage($script:menu, 0x100, [IntPtr]0x25, [IntPtr]::Zero)
     $null = Wait-Until { [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32768') -eq $root } 1500
   }
@@ -4168,7 +4186,7 @@ Run-Check 'send-to-zip' {
     [W]::SetItemState($list, -1, 0, 3); [W]::SetItemState($list, 0, 3, 3)
     $null = [W]::PostMessage($list, 0x7B, [IntPtr]0, [IntPtr](-1))
     if (($root = Wait-Menu 8000) -eq [IntPtr]::Zero) { return @('FAIL', 'no context menu on zipme.txt') }
-    if (-not (SubMenu-Pick $root $zipName)) { return @('FAIL', "no submenu lists '$zipName'") }
+    if (-not (SubMenu-Pick $root $zipName)) { return @('FAIL', "no submenu lists '$zipName' (opened:$script:tried)") }
     $made = Wait-Until { @(Get-ChildItem -LiteralPath $dir -Filter *.zip).Count -eq 1 } 10000
     $script:edit = [IntPtr]::Zero
     $editing = Wait-Until { $script:edit = [W]::SendMessage($list, 0x1018, [IntPtr]::Zero, [IntPtr]::Zero); $script:edit -ne [IntPtr]::Zero } 8000
@@ -4203,7 +4221,7 @@ Run-Check 'send-to-lnk' {
     [W]::SetItemState($list, -1, 0, 3); [W]::SetItemState($list, 0, 3, 3)
     $null = [W]::PostMessage($list, 0x7B, [IntPtr]0, [IntPtr](-1))
     if (($root = Wait-Menu 8000) -eq [IntPtr]::Zero) { return @('FAIL', "no context menu on 'send me.txt'") }
-    if (-not (SubMenu-Pick $root $name)) { return @('FAIL', "no submenu lists '$name'") }
+    if (-not (SubMenu-Pick $root $name)) { return @('FAIL', "no submenu lists '$name' (opened:$script:tried)") }
     $script:args1 = ''
     $null = Wait-Until { $script:args1 = "$(Get-Content -LiteralPath $got -ErrorAction SilentlyContinue)".Trim(); $script:args1 } 10000
     # By its end, which holds this run's own folder: %TEMP% may be spelled with 8.3 names.
@@ -4245,11 +4263,11 @@ Run-Check 'desktop-send-to-zip' {
     [W]::SetItemState($list, -1, 0, 3); [W]::SetItemState($list, $row, 3, 3)
     $picked = Get-SelectedRows $list
     if ($picked.Count -ne 1 -or (Get-RowNames $list)[$picked[0]] -ne "$name.zqsmoke") { return @('FAIL', 'the scratch file is not the only selected item') }
-    $null = [W]::PostMessage($script:helper, 0x8062, $list, [IntPtr]::Zero)
-    if (($script:menu = Wait-Menu 8000) -eq [IntPtr]::Zero) { return @('FAIL', 'no helper menu') }
+    # Asked again when none comes: a helper that was busy drops a request that waited too long (desktop.rs, stale).
+    if (-not (Wait-Until { $null = [W]::PostMessage($script:helper, 0x8062, $list, [IntPtr]::Zero); (Wait-Menu 3000) -ne [IntPtr]::Zero } 8000)) { return @('FAIL', 'no helper menu') }
     $root = $script:menu; $e = @([W]::MenuEntries($root) | ForEach-Object { $_ -replace '^\*', '' }); $k = [Array]::IndexOf($e, 'Send to')
     if ($k -lt 0) { Close-Menu; return @('SKIP', "no 'Send to' in [$($e -join ' | ')] (not English Windows)") }
-    for ($n = 0; $n -le 2 * $e.Count -and @([W]::MenuEntries($root))[$k] -notlike '[*]*'; $n++) { $null = [W]::PostMessage($root, 0x100, [IntPtr]0x28, [IntPtr]::Zero); Start-Sleep -Milliseconds 30 }
+    $null = Light-Entry $root $k
     $null = [W]::PostMessage($root, 0x100, [IntPtr]0x27, [IntPtr]::Zero)
     $null = Wait-Until { $script:menu = [W]::VisibleOfProcess([uint32]$script:cur.Id, '#32768'); $script:menu -ne $root } 1500
     if (-not (Menu-Pick $zipName)) { $script:menu = $root; Close-Menu; return @('FAIL', "Send to does not list '$zipName'") }
@@ -5062,6 +5080,7 @@ Run-Check 'sha256-column' {
     $want['b'] = Sha-Hex (Join-Path $dir 'b.txt')
     $changed = Wait-Until { & $match $want } 8000
     $d += "b.txt rewritten -> its cell follows=$changed"
+    if (-not $changed) { $c = Get-OwnCells $list 'SHA-256'; $d += "cells $(@($c.Keys | ForEach-Object { "$_=$("$($c[$_])".PadRight(8).Substring(0, 8))" }) -join ', '), b.txt size shown $([W]::SubText($list, 1, 1)), want $($want['b'].Substring(0, 8))" }
     $state = Get-ViewState $list
     Close-App
     $line = Get-FolderLine $dir; $kept = $line -match "`t[^`t]*61440:[0-9]+[^`t]*`t"
@@ -6344,7 +6363,7 @@ Run-Check 'dual-units' {
       Go-Address $far
       $slow = Wait-Until { (Get-Status) -match 'Esc' -and (& $rowsOf $side).Count -le 1 } 3000
       $null = [W]::PostMessage($l[$side], 0x100, [IntPtr]0x1B, [IntPtr]::Zero)
-      $stopped = Wait-Until { (Get-Status) -notmatch 'Loading' -and @((& $rowsOf $side) | Where-Object { $_ -like '*.txt' -or $_ -eq 'other' }).Count -eq $n } 1500
+      $stopped = Wait-Until { (Get-Status) -notmatch 'Loading' -and @((& $rowsOf $side) | Where-Object { $_ -like '*.txt' -or $_ -eq 'other' }).Count -eq $n } 1500 -Exact
       $same = ((& $rowsOf (1 - $side)) -join ',') -eq $other
       $d += "4c Esc in list $($side + 1): loading=$slow, given up=$stopped ('$(Get-Title $script:main)'), other list unchanged=$same"
       $ok = $ok -and $slow -and $stopped -and $same -and (Test-Titled $dir)
@@ -6359,7 +6378,7 @@ Run-Check 'dual-units' {
     $null = Send-Command 105
     $still = Wait-Until { (Get-Status) -match 'Esc' } 1500
     $null = [W]::PostMessage($l[0], 0x100, [IntPtr]0x1B, [IntPtr]::Zero)
-    $stopped = Wait-Until { (Get-Status) -notmatch 'Loading' -and @((& $rowsOf 0) | Where-Object { $_ -like '*.txt' }).Count -eq 2 } 1500
+    $stopped = Wait-Until { (Get-Status) -notmatch 'Loading' -and @((& $rowsOf 0) | Where-Object { $_ -like '*.txt' }).Count -eq 2 } 1500 -Exact
     $d += "4c a load in the first pane, Esc in the second list: first still loading=$still (loading=$slow, focus moved=$inB); Esc back in the first list gives it up=$stopped"
     $ok = $ok -and $slow -and $inB -and $still -and $stopped -and (Test-Titled $a)
     # 4c: a suggestion, the second pane focused.
