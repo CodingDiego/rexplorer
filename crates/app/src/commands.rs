@@ -115,7 +115,10 @@ pub(crate) unsafe fn share(app: *mut App) {
 
 /// The share sheet over `hwnd` for `paths`; beeps when there are none or it does not open.
 pub(crate) unsafe fn share_files(hwnd: HWND, paths: Vec<String>) {
-    if paths.is_empty() || show_share_sheet(hwnd, paths).is_err() {
+    if paths.is_empty() {
+        let _ = MessageBeep(MB_OK);
+    } else if let Err(e) = show_share_sheet(hwnd, paths) {
+        rexplorer_core::crash::log(&format!("share sheet: {e}"));
         let _ = MessageBeep(MB_OK);
     }
 }

@@ -39,7 +39,8 @@ pub(crate) enum After {
 }
 
 pub(crate) struct Done {
-    names: Vec<String>,
+    /// Held until the window has the undo entry: a Ctrl+Z handled before that is told a delete still runs.
+    names: Claim,
     /// (original path, the Recycle Bin item) of each item Ctrl+Z can restore.
     pub(crate) recycled: Vec<(String, String)>,
     after: After,
@@ -57,24 +58,30 @@ pub(crate) fn running() -> bool {
     !running_names().is_empty()
 }
 
-/// Adds a delete of `names`; false when one of them is already being deleted (Delete held down, or pressed again while
+/// A delete's entry in `RUNNING`, taken out when dropped.
+struct Claim(Vec<String>);
+impl Drop for Claim {
+    fn drop(&mut self) {
+        running_names().retain(|n| *n != self.0);
+    }
+}
+
+/// Adds a delete of `names`; None when one of them is already being deleted (Delete held down, or pressed again while
 /// the confirmation waits behind the window).
-fn claim(names: &[String]) -> bool {
+fn claim(names: Vec<String>) -> Option<Claim> {
     let mut all = running_names();
     let taken: HashSet<&String> = all.iter().flatten().collect();
     if names.iter().any(|n| taken.contains(n)) {
-        return false;
+        return None;
     }
-    all.push(names.to_vec());
-    true
+    all.push(names.clone());
+    Some(Claim(names))
 }
 
 /// Deletes `what`, the items called `names`, and posts WM_DELETED to `hwnd` when it ended. False, and nothing done,
 /// when one of them is already being deleted.
 pub(crate) fn start(hwnd: HWND, names: Vec<String>, what: What, after: After) -> bool {
-    if !claim(&names) {
-        return false;
-    }
+    let Some(names) = claim(names) else { return false };
     let hwnd = hwnd.0 as isize;
     // The process outlives its window until the delete has ended.
     let job = crate::source::job_started();
@@ -93,9 +100,7 @@ pub(crate) fn start(hwnd: HWND, names: Vec<String>, what: What, after: After) ->
                 }
             }
         };
-        // Posted first: no undo gets in between the end of the delete and its entry.
-        let _ = DELETED.post(hwnd, WM_DELETED, Box::new(Done { names: names.clone(), recycled, after }));
-        running_names().retain(|n| *n != names);
+        let _ = DELETED.post(hwnd, WM_DELETED, Box::new(Done { names, recycled, after }));
     });
     true
 }
@@ -125,7 +130,7 @@ pub(crate) unsafe fn on_deleted(app: *mut App, done: Box<Done>) {
     (*app).undo.record(Op::Recycled(recycled));
     match after {
         After::Rows { tab, picks } => {
-            crate::nav::delete_over(app, &tab, &names);
+            crate::nav::delete_over(app, &tab, &names.0);
             crate::source::prune_search(app, &tab, &picks);
             crate::nav::refresh_home(app, &tab);
         }
@@ -142,12 +147,15 @@ mod tests {
     fn an_item_is_deleted_once_at_a_time() {
         let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let (ab, bc, c) = (n(&["claim-a", "claim-b"]), n(&["claim-b", "claim-c"]), n(&["claim-c"]));
-        assert!(claim(&ab));
+        let first = claim(ab).expect("nothing else deletes a or b");
+        assert!(claim(bc.clone()).is_none(), "b is being deleted");
+        let other = claim(c).expect("the refused delete claimed nothing");
+        // The delete has ended and its result waits for the window: Ctrl+Z has no entry to take yet.
+        let waiting = Done { names: first, recycled: Vec::new(), after: After::Desktop };
         assert!(running());
-        assert!(!claim(&bc), "b is being deleted");
-        assert!(claim(&c), "the refused delete claimed nothing");
-        running_names().retain(|n| *n != ab && *n != c);
-        assert!(claim(&bc));
-        running_names().retain(|n| *n != bc);
+        drop(other);
+        assert!(claim(bc.clone()).is_none(), "still held by the waiting result");
+        drop(waiting);
+        assert!(claim(bc).is_some());
     }
 }
