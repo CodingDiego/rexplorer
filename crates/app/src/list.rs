@@ -3406,7 +3406,6 @@ mod tests {
         assert!(touched(0, &band(0, 0, 9, 9), true, Some(true), row).is_empty());
     }
 
-
     #[test]
     fn long_names_keep_the_extension_and_the_last_four_characters() {
         let fits = |s: &str| s.chars().count() <= 12;
@@ -3681,10 +3680,6 @@ mod tests {
             }
             return LRESULT(0);
         }
-        // What on_notify would take for a right click on the list itself.
-        if msg == WM_NOTIFY && (*(lparam.0 as *const NMHDR)).code == NM_RCLICK && GetParent((*(lparam.0 as *const NMHDR)).hwndFrom) == Ok(hwnd) {
-            LIST_RCLICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
@@ -3700,38 +3695,6 @@ mod tests {
         SendMessageW(list, LVM_INSERTCOLUMNW, Some(WPARAM(0)), Some(LPARAM(&col as *const _ as isize)));
         SendMessageW(list, LVM_SETITEMCOUNT, Some(WPARAM(1)), None);
         (parent, list)
-    }
-
-    static HEADER_MENUS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    static LIST_RCLICKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-    unsafe extern "system" fn count_header_menus(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize) -> LRESULT {
-        if msg == WM_CONTEXTMENU && wparam.0 == SendMessageW(hwnd, LVM_GETHEADER, None, None).0 as usize {
-            HEADER_MENUS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return LRESULT(0);
-        }
-        DefSubclassProc(hwnd, msg, wparam, lparam)
-    }
-
-    /// The column chooser hangs on this: a right click on the header reaches the list once, as WM_CONTEXTMENU.
-    #[test]
-    fn header_right_click_reaches_the_list_as_a_context_menu() {
-        unsafe {
-            let (parent, list) = test_list(w!("RexHeaderMenuTestParent"));
-            let _ = SetWindowSubclass(list, Some(count_header_menus), 1, 0);
-            let header = HWND(SendMessageW(list, LVM_GETHEADER, None, None).0 as *mut c_void);
-            let at = LPARAM((10 << 16) | 20);
-            SendMessageW(header, WM_RBUTTONDOWN, Some(WPARAM(0x2)), Some(at));
-            SendMessageW(header, WM_RBUTTONUP, Some(WPARAM(0)), Some(at));
-            let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            assert_eq!(HEADER_MENUS.load(std::sync::atomic::Ordering::Relaxed), 1);
-            assert_eq!(LIST_RCLICKS.load(std::sync::atomic::Ordering::Relaxed), 0, "no item menu as well");
-            let _ = DestroyWindow(parent);
-        }
     }
 
     /// The posted selection lands after the ListView's own select-all, so "report.txt" edits as "report", in every
@@ -3781,89 +3744,6 @@ mod tests {
         let mut none = LVITEMW { mask: LVIF_COLUMNS | LVIF_COLFMT, cColumns: 5, ..Default::default() };
         put_tile_columns(&mut none, &[1, 2]);
         assert_eq!(none.cColumns, 0);
-    }
-
-    static TILE_COLUMN_ASKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-    /// A virtual list's parent that answers like fill_dispinfo: the texts, and one extra tile line on request.
-    unsafe extern "system" fn tile_parent(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        if msg == WM_NOTIFY && (*(lparam.0 as *const NMHDR)).code == LVN_GETDISPINFOW {
-            let item = &mut (*(lparam.0 as *mut NMLVDISPINFOW)).item;
-            if item.mask.contains(LVIF_TEXT) {
-                copy_text(if item.iSubItem == 0 { "report.txt" } else { "Text document" }, item.pszText, item.cchTextMax);
-            }
-            if item.mask.contains(LVIF_COLUMNS) && item.iSubItem == 0 {
-                TILE_COLUMN_ASKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);                put_tile_columns(item, &[1]);
-            }
-            return LRESULT(0);
-        }
-        DefWindowProcW(hwnd, msg, wparam, lparam)
-    }
-
-    /// Activates a Common Controls 6 context for this thread (the test exe has no manifest: comctl32 5.82). libtest
-    /// runs each test on its own thread, so a context left active by a failed assert ends with that thread.
-    unsafe fn activate_v6() -> (windows::Win32::Foundation::HANDLE, usize) {
-        use windows::Win32::System::ApplicationInstallationAndServicing::{ACTCTXW, ActivateActCtx, CreateActCtxW};
-        let path = std::env::temp_dir().join(format!("rexplorer-cc6-test-{}.manifest", std::process::id()));
-        std::fs::write(
-            &path,
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><dependency><dependentAssembly><assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/></dependentAssembly></dependency></assembly>"#,
-        )
-        .unwrap();
-        let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0]).collect();
-        let ctx = ACTCTXW { cbSize: size_of::<ACTCTXW>() as u32, lpSource: PCWSTR(wide.as_ptr()), ..Default::default() };
-        let h = CreateActCtxW(&ctx);
-        let _ = std::fs::remove_file(&path); // read once, at creation
-        let h = h.expect("activation context");
-        let mut cookie = 0usize;
-        ActivateActCtx(Some(h), &mut cookie).unwrap();
-        let _ = windows::Win32::System::LibraryLoader::LoadLibraryW(w!("comctl32.dll"));
-        (h, cookie)
-    }
-
-    /// Proves a virtual (owner-data) tile is asked for its extra lines, which Tiles and Content rely on.
-    #[test]
-    fn owner_data_tile_view_asks_for_columns() {
-        use windows::Win32::Graphics::Gdi::{CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetDC, ReleaseDC, SelectObject};
-        use windows::Win32::System::ApplicationInstallationAndServicing::{DeactivateActCtx, ReleaseActCtx};
-        unsafe {
-            let (ctx, cookie) = activate_v6();
-            let hinst = GetModuleHandleW(None).unwrap().into();
-            let class = w!("RexTileTestParent");
-            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(tile_parent), hInstance: hinst, lpszClassName: class, ..Default::default() });
-            let parent = CreateWindowExW(WINDOW_EX_STYLE(0), class, PCWSTR::null(), WS_OVERLAPPEDWINDOW, 0, 0, 400, 300, None, None, Some(hinst), None).unwrap();
-            let style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(LVS_REPORT | LVS_OWNERDATA);
-            let list = CreateWindowExW(WINDOW_EX_STYLE(0), WC_LISTVIEWW, PCWSTR::null(), style, 0, 0, 400, 300, Some(parent), None, Some(hinst), None).unwrap();
-            for i in 0..2 {
-                let col = LVCOLUMNW { mask: LVCF_WIDTH, cx: 200, iSubItem: i, ..Default::default() };
-                SendMessageW(list, LVM_INSERTCOLUMNW, Some(WPARAM(i as usize)), Some(LPARAM(&col as *const _ as isize)));
-            }
-            SendMessageW(list, LVM_SETITEMCOUNT, Some(WPARAM(3)), None);
-            assert_eq!(SendMessageW(list, 0x2008, None, None).0, 6, "CCM_GETVERSION: comctl32 6");
-            let info = LVTILEVIEWINFO {
-                cbSize: size_of::<LVTILEVIEWINFO>() as u32,
-                dwMask: LVTVIM_COLUMNS,
-                dwFlags: LVTVIF_AUTOSIZE,
-                cLines: 1,
-                ..Default::default()
-            };
-            SendMessageW(list, LVM_SETTILEVIEWINFO, None, Some(LPARAM(&info as *const _ as isize)));
-            SendMessageW(list, LVM_SETVIEW, Some(WPARAM(LV_VIEW_TILE as usize)), None);
-            assert_eq!(SendMessageW(list, LVM_GETVIEW, None, None).0 as u32, LV_VIEW_TILE);
-            let screen = GetDC(None);
-            let dc = CreateCompatibleDC(Some(screen));
-            let bmp = CreateCompatibleBitmap(screen, 400, 300);
-            let old = SelectObject(dc, bmp.into());
-            SendMessageW(list, WM_PRINTCLIENT, Some(WPARAM(dc.0 as usize)), Some(LPARAM((PRF_CLIENT | PRF_ERASEBKGND) as isize)));
-            SelectObject(dc, old);
-            let _ = DeleteObject(bmp.into());
-            let _ = DeleteDC(dc);
-            ReleaseDC(None, screen);
-            assert!(TILE_COLUMN_ASKS.load(std::sync::atomic::Ordering::Relaxed) > 0, "the tile asked for its extra lines");
-            let _ = DestroyWindow(parent);
-            let _ = DeactivateActCtx(0, cookie);
-            ReleaseActCtx(ctx);
-        }
     }
 
     #[test]

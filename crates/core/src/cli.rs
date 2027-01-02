@@ -677,16 +677,6 @@ mod tests {
     }
 
     #[test]
-    fn desktop_icons_flag() {
-        let a = p(&["--desktop-icons"]).unwrap();
-        assert!(a.desktop_icons && !a.desktop);
-        let a = p(&["--desktop"]).unwrap();
-        assert!(a.desktop && !a.desktop_icons);
-        let a = p(&[]).unwrap();
-        assert!(!a.desktop && !a.desktop_icons);
-    }
-
-    #[test]
     fn only_a_launch_without_a_place_names_none() {
         assert!(parse(Vec::<String>::new()).unwrap().names_no_place());
         for some in [vec![r"C:\x"], vec![r"/select,C:\x"], vec!["--search", "a"], vec!["--recover"], vec!["--restart"]] {

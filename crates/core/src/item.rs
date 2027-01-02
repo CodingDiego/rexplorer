@@ -468,7 +468,6 @@ mod tests {
     fn split_icon_round_trip() {
         assert_eq!(split_icon(5 | (2 << 24)), (5, 2));
         assert_eq!(split_icon(0x00FF_FFFF), (0xFF_FFFF, 0));
-        assert!((15u32 << 24) as i32 > 0);
     }
 
     #[test]

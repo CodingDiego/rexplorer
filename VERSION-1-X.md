@@ -185,6 +185,8 @@ speech log on a hosted runner, and nobody has listened.
   with check boxes), so it stays the `FOF_RENAMEONCOLLISION` stand-in; it was driven live on 2026-11-13.
   *Status 2026-11-14:* ticked. `data_ops.rs` holds 12 tests (three suite runs, no failure); the new one forces
   Windows' older conflict dialog, which the test helper now answers too.
+  *Note 2027-01-02:* the seven tests that ran only the shell's own copy and move (Replace, Keep both, Skip, Cancel, both
+  dialogs) are gone: none of them called rexplorer's code. The drop with a conflict and the run_sync tests in `undo.rs` stay.
 - [x] **[blocker] Undo and redo.** ([#27](https://github.com/CodingDiego/rexplorer/issues/27)) Explorer users rely on Ctrl+Z. *Done when:* Ctrl+Z undoes the last copy, move, rename,
   delete-to-Recycle-Bin and new item through the shell's undo (or an equivalent), and Ctrl+Y redoes.
   *Status 2026-11-10:* now also recorded: drops on the sidebar, crumbs, tabs and Home (`list.rs:545-572`), the

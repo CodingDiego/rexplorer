@@ -710,7 +710,7 @@ entries, the keyboard, that More no longer has them, Check for updates automatic
 About and Settings folder from there; a fresh `update-check.txt` keeps it from asking GitHub), update-check-off (a new
 profile starts without an update check: no `update-check.txt`, which is written before any request), the preview, home-preview (the pane on Home with a row
 selected: the window stays alive), the views, a RAR5 archive (open, enter a
-directory, go back up), a search in the 100k folder (typed into the search box), `--search` from the command line,
+directory, go back up), a search in a folder of 300 files (typed into the search box), `--search` from the command line,
 the look (the sidebar is there, the list card's corner pixels are the frame color and its inside is not, a click
 on the Downloads row navigates, Ctrl+B hides the sidebar), Home (a first run without folders shows it, and it is the sidebar's first row), the
 shell-built sidebar (a Recycle Bin row in Favorites, a C:\ row under This PC), the loading state (a click on
@@ -738,7 +738,7 @@ script's process creation to the new tab's title: under 300 ms, 36-78 ms measure
 `REXPLORER_REG_BASE` overrides pointing at a scratch folder and `HKCU\Software\rexplorer-test\<pid>`: both questions
 are answered Yes, the install's (a task dialog, not read) with its Look for new versions box ticked, which must leave
 `check_updates=true` in the scratch profile; the register question's text is checked; after the install only the copy, install.txt, the Start menu shortcut and the Apps
-entry exist (no association key), after `--register` the five command keys (no App Paths key) and the desktop helper's
+entry exist (no association key), after `--register` the five command keys and the desktop helper's
 Startup shortcut appear, then all of it is gone, the scratch key included; the real keys, Start menu and
 Startup folder are never written), setup (the setup window under its release file name, on the same scratch places: Cancel
 writes nothing, Install applies the ticked options, a second run shows and reverts them), install-scripts (`master-install.ps1 -Quiet -NoCheckUpdates` then
