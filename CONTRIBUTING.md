@@ -14,10 +14,12 @@ cargo test --release
 The core crate's tests run against the real shell. Tests that touch the registry use a throwaway key under
 `HKCU\Software\rexplorer-test-<pid>-...` and remove it; keep new tests that way.
 
-`scripts\smoke.ps1` drives the real `target\release\rexplorer.exe` (about a minute, three the first time while it
-makes its 100,000-file folder; `-Only <regex>` for a subset). It runs every instance on a scratch `%APPDATA%` and
+`scripts\smoke.ps1` drives the real `target\release\rexplorer.exe` (about six minutes, and more the first time while
+`perf` makes its 100,000-file folder; `-Only <regex>` for a subset, `-Shard 1/3` for a third). It runs every instance on a scratch `%APPDATA%` and
 `%LOCALAPPDATA%`, so it does not touch your settings. CI runs all of it but the two time budgets, real mouse input included
-(see the README), then `scripts\budgets.ps1` with hosted values.
+(see the README), in three parallel parts, with `scripts\budgets.ps1` and its hosted values beside them.
+There, waits are three times longer and a check that fails gets one more try; the first failure shows as a warning
+on the run's page. A check that keeps showing up there has a real fault.
 
 To keep using the PC meanwhile, run either through `scripts\headless.ps1`, for example
 `scripts\headless.ps1 scripts\smoke.ps1`: it uses a hidden desktop, so no window appears or takes the focus.

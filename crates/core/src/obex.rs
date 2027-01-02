@@ -415,8 +415,12 @@ mod tests {
 
     /// Sends one file of `n` bytes to a receiver that answers as `answer` says.
     fn one(n: usize, answer: impl Fn(usize, u8) -> Option<Option<Vec<u8>>> + Send + 'static) -> (Result<(), Failure>, Seen) {
+        one_within(SHORT, n, answer)
+    }
+
+    fn one_within(patience: Duration, n: usize, answer: impl Fn(usize, u8) -> Option<Option<Vec<u8>>> + Send + 'static) -> (Result<(), Failure>, Seen) {
         let (s, seen) = receiver(1000, answer);
-        let r = Session::connect(s, SHORT, &|_| true).and_then(|mut s| {
+        let r = Session::connect(s, patience, &|_| true).and_then(|mut s| {
             s.put("a.txt", n as u64, &mut &bytes(n)[..])?;
             s.disconnect();
             Ok(())
@@ -660,6 +664,8 @@ mod tests {
 
     #[test]
     fn hostile_responses_are_refused() {
+        // Not SHORT: on a busy machine the receiver's thread answers later than that, and the send times out instead.
+        const LONG: Duration = Duration::from_secs(20);
         let bad: &[&[u8]] = &[
             &[SUCCESS, 0, 0], // shorter than its own head
             &[SUCCESS, 0, 2],
@@ -672,13 +678,13 @@ mod tests {
         ];
         for b in bad {
             for at in [0, 1, 6] {
-                let (r, _) = one(5000, move |i, _| (i == at).then(|| Some(b.to_vec())));
+                let (r, _) = one_within(LONG, 5000, move |i, _| (i == at).then(|| Some(b.to_vec())));
                 assert!(matches!(r, Err(Failure::BadReply)), "{b:?} at {at}: {r:?}");
             }
         }
         // CONNECT's own fields missing, and the right codes at the wrong time.
         for (at, b) in [(0, vec![SUCCESS, 0, 3]), (0, vec![SUCCESS, 0, 6, 0x10, 0, 4]), (0, vec![CONTINUE, 0, 3]), (1, vec![SUCCESS, 0, 3]), (6, vec![CONTINUE, 0, 3])] {
-            let (r, _) = one(5000, move |i, _| (i == at).then(|| Some(b.clone())));
+            let (r, _) = one_within(LONG, 5000, move |i, _| (i == at).then(|| Some(b.clone())));
             assert!(matches!(r, Err(Failure::BadReply)), "{at}: {r:?}");
         }
         // Headers nobody asked for are read over.

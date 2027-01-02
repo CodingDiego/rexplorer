@@ -1834,6 +1834,16 @@ pub(crate) unsafe fn refresh(app: *mut App) {
     if cur(app).loading.is_some() {
         return;
     }
+    if crate::preview_pane::writing() {
+        if crate::dual::lent(app) {
+            // TIMER_REFRESH would reload the focused pane instead of this one.
+            cur(app).dirty = true;
+            crate::arm_change(app, 100);
+        } else {
+            SetTimer(Some((*app).hwnd), TIMER_REFRESH, 100, None);
+        }
+        return;
+    }
     // A reload would end a rename in progress (a new item's, right after its creation): wait for it, unless its item
     // is gone from the disk (deleted or renamed elsewhere): that edit ends unsaved (on_end_edit drops it too).
     if SendMessageW((*app).list, LVM_GETEDITCONTROL, None, None).0 != 0 {

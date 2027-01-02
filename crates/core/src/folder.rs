@@ -713,16 +713,12 @@ mod tests {
             stable_sort_by(&mut got, |a, b| a.0.cmp(&b.0));
             assert_eq!(got, want, "{n}");
         }
-        // 100,000 rows against the standard sort, same comparison (the speed limit is 1.2 times).
+        // 100,000 rows against the standard sort, same comparison.
         let v: Vec<u64> = (0..100_000).map(|_| rnd()).collect();
-        let t = std::time::Instant::now();
         let mut a = v.clone();
         a.sort();
-        let std_time = t.elapsed();
-        let t = std::time::Instant::now();
         let mut b = v.clone();
         stable_sort_by(&mut b, |x, y| x.cmp(y));
-        let ours = t.elapsed();
         assert_eq!(a, b);
         // Counted in comparisons, which is what a shell listing pays for: random, and already in order.
         let count = |v: &[u64], ours: bool| {
@@ -732,7 +728,6 @@ mod tests {
             n
         };
         let (rs, ro, ss, so) = (count(&v, false), count(&v, true), count(&a, false), count(&a, true));
-        println!("100000 rows: sort_by {std_time:?}, stable_sort_by {ours:?}; comparisons random {rs} vs {ro}, in order {ss} vs {so}");
         assert!(ro as f64 <= rs as f64 * 1.2 && so <= ss * 2, "{rs} {ro} {ss} {so}");
     }
 
@@ -875,25 +870,36 @@ mod tests {
         let known: &[(&str, &str, usize)] = &[
             ("app/src/address_run.rs", "shell_open(", 1),  // what the user typed, by classify's rules; one caller
             ("app/src/bluetooth.rs", "ShellExecute", 1),   // the fixed page of Windows' Bluetooth settings
+            ("app/src/desktop.rs", "Command::new(", 1),    // rexplorer itself: Win+E on the desktop
+            ("app/src/instance.rs", "Command::new(", 1),   // rexplorer itself: a new window
             ("app/src/instance.rs", "ShellExecute", 2),    // the terminal by its full path; a file extracted from an archive
             ("app/src/main.rs", "open_in_explorer(", 2),   // the tab shown (Ctrl+Shift+E); --recover after ShellFolder::parse
             ("app/src/main.rs", "run_explorer(", 1),       // --recover with no place: Explorer's own start
             ("app/src/nav.rs", "unlock_drive(", 1),        // Windows' bdeunlock.exe, with a drive root and nothing else
+            ("app/src/setup.rs", "Command::new(", 1),      // the copy just installed, by its full path
             ("app/src/source.rs", "open_in_explorer(", 1), // a loaded place the embedded view could not show
             ("app/src/updates.rs", "ShellExecute", 1),     // the fixed release page
+            ("app/src/ui.rs", "Command::new(", 2),         // the installed copy with --desktop: after a take-over, after an update
             ("core/src/browser.rs", "BrowseToIDList(", 1), // a loaded place (Source::Browser)
+            ("core/src/crash.rs", "CreateProcessW(", 1),   // rexplorer itself, started again after a crash
+            ("core/src/elevation.rs", "CreateProcessAsUserW(", 1), // what rexplorer, elevated, hands to the plain user
+            ("core/src/elevation.rs", "CreateProcessWithTokenW(", 1), // the same, the first way tried
+            ("core/src/fallback.rs", "CreateProcessW(", 1), // Explorer by its full path
             ("core/src/fallback.rs", "ShellExecute", 2),   // open_in_explorer and shell_open themselves
             ("core/src/fallback.rs", "run_explorer(", 1),  // an `/idlist` command line, rebuilt by cli::forward_of
             ("core/src/fallback.rs", "shell_open(", 1),    // a command line that is one link alone (cli::forward_of)
+            ("core/src/folder.rs", "Command::new(", 1),    // bdeunlock.exe in the system folder (unlock_drive)
+            ("core/src/sftp.rs", "Command::new(", 1),      // Windows' ssh.exe by its full path
+            ("core/src/update.rs", "CreateProcessW(", 1),  // the exe just downloaded and checked
         ];
         let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
         let mut found = Vec::new();
-        for dir in ["app/src", "core/src"] {
-            for entry in std::fs::read_dir(crates.join(dir)).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "rs")) {
+        for dir in ["app/src", "core/src", "core/src/access"] {
+            for entry in std::fs::read_dir(crates.join(dir)).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "rs") && !e.path().ends_with("sftp_tests.rs")) {
                 let text = std::fs::read_to_string(entry.path()).unwrap();
                 let code = text.split("mod tests {").next().unwrap_or("");
                 let name = format!("{dir}/{}", entry.file_name().to_string_lossy());
-                for word in ["ShellExecute", "open_in_explorer(", "run_explorer(", "BrowseToIDList(", "shell_open(", "unlock_drive("] {
+                for word in ["ShellExecute", "open_in_explorer(", "run_explorer(", "BrowseToIDList(", "shell_open(", "unlock_drive(", "Command::new(", "CreateProcessW(", "CreateProcessAsUserW(", "CreateProcessWithTokenW("] {
                     let calls = code
                         .lines()
                         .map(str::trim_start)

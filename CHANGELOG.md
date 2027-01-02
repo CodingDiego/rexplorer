@@ -6,6 +6,12 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 
 ## Unreleased
 
+- Ctrl+Z pressed in the instant a delete ends now says that a delete is still running; before, it
+  could beep or undo the action before the delete.
+- Editing a file's title, tags or rating in the details pane keeps the file selected; now and then it was
+  deselected.
+- A share window that fails to open leaves its reason in `rexplorer.log`.
+
 ## 1.6.1 - 2026-12-31
 
 - Drag from the blank space beside a file name to select files in Details, List, and Small icons. Hold the

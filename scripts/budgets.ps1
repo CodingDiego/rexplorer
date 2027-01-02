@@ -81,7 +81,8 @@ function Median($v) { $s = @($v | Sort-Object); if ($s.Count -eq 0) { return -1 
 $results = @()
 function Judge($name, $values, $budget, $unit) {
   $m = Median $values
-  $ok = $m -ge 0 -and $m -le $budget
+  # A run that hit its time limit counts as -1: one is enough to fail, or the median would be that of the runs that worked.
+  $ok = $m -ge 0 -and $m -le $budget -and @($values | Where-Object { $_ -lt 0 }).Count -eq 0
   $script:results += $ok
   Write-Output ("{0} {1}: median {2:N1} {3} (budget {4} {3}; runs {5})" -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $name, $m, $unit, $budget, (($values | ForEach-Object { '{0:N0}' -f $_ }) -join ', '))
 }
@@ -99,7 +100,7 @@ try {
         if ($w -ne [IntPtr]::Zero -and [B]::Prop($w, 'rexplorer.painted') -ne 0) { $ms = $sw.Elapsed.TotalMilliseconds; break }
       }
     } finally { Stop-Rex $p }
-    if ($i -gt 0 -and $ms -ge 0) { $start += $ms }
+    if ($i -gt 0) { $start += $ms }
     Start-Sleep -Milliseconds 700
   }
   Judge 'start' $start $StartMs 'ms'
@@ -126,7 +127,7 @@ try {
     $list100k = @()
     for ($i = 0; $i -le $Runs; $i++) {
       $ms = Go $Big $BigN
-      if ($i -gt 0 -and $ms -ge 0) { $list100k += $ms }
+      if ($i -gt 0) { $list100k += $ms }
       $null = Go $Empty 0; Start-Sleep -Milliseconds 700
     }
     Judge "list ($BigN files)" $list100k $ListMs 'ms'

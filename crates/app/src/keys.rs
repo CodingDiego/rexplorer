@@ -166,8 +166,10 @@ mod tests {
         assert_eq!(of(CMD_NEW_TAB), vec![(FVIRTKEY.0 | FCONTROL.0, VK_Y.0)]);
         assert_eq!(of(CMD_REFRESH).len(), 2, "invalid entry keeps F5 and Ctrl+R");
         assert_eq!(of(CMD_CLOSE_TAB).len(), 1);
-        let t = apply(&defaults, &[("cmd.address".into(), "Ctrl+L, Alt+D, nope".into())]);
-        assert_eq!(t.iter().filter(|a| a.cmd == CMD_ADDRESS).count(), 2);
+        let t = apply(&defaults, &[("cmd.address".into(), "Ctrl+Alt+L, Ctrl+Alt+D, nope".into())]);
+        let on: Vec<_> = t.iter().filter(|a| a.cmd == CMD_ADDRESS).map(|a| (a.fVirt.0, a.key)).collect();
+        let both = FVIRTKEY.0 | FCONTROL.0 | FALT.0;
+        assert_eq!(on, [(both, VK_L.0), (both, VK_D.0)], "every chord of the list, and the bad one left out");
     }
 
     #[test]

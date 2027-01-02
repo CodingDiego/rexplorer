@@ -26,6 +26,7 @@ use windows::core::{GUID, HSTRING, PCWSTR, Result, w};
 
 #[path = "file_props.rs"]
 mod file_props;
+pub(crate) use file_props::writing;
 pub use file_props::has_editable;
 
 /// Reserved for the parent's notifications; the pane currently sends none.

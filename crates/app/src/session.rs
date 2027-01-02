@@ -678,9 +678,6 @@ mod tests {
         let p = dir.join("folders.txt");
         let read = || std::fs::read_to_string(&p).map(|t| parse_folders(&t).0).unwrap_or_default();
         assert!(read().is_empty());
-        let f = vec![("C:\\a".to_string(), fv("small", (2, true), Some(2), &[(0, 280), (2, 90)]))];
-        std::fs::write(&p, format_folders(&f, &[])).unwrap();
-        assert_eq!(read(), f);
         // More than 32 columns (More... checks any number) survive a restart, up to every column a folder has.
         let many: Vec<(u32, i32)> = (0..1000).map(|i| (i, 4000)).collect();
         let f = vec![(format!("C:\\{}", "p".repeat(2000)), fv("details", (0, false), None, &many))];

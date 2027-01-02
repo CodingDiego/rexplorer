@@ -498,7 +498,7 @@ try {
   foreach ($cmd in 86, 87, 89, 93, 115) {
     Send-Command $cmd
     Start-Sleep -Milliseconds 700
-    foreach ($cls in '#32770', 'RexRename', 'RexTags', 'RexConnect') { $w = [S]::Top($cls, [uint32]$app.Id, $true); if ($w -ne [IntPtr]::Zero) { $opened += "$cmd $cls"; $null = [S]::PostMessage($w, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) } }
+    foreach ($cls in '#32770', 'RexRenameSeveral', 'RexTagsNote', 'RexConnect') { $w = [S]::Top($cls, [uint32]$app.Id, $true); if ($w -ne [IntPtr]::Zero) { $opened += "$cmd $cls"; $null = [S]::PostMessage($w, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) } }
   }
   $usage = [S]::FindWindowEx($script:main, [IntPtr]::Zero, 'RexUsage', [NullString]::Value)
   $same = ([S]::Text($script:main) -eq $title) -and ((@([S]::Names($second)) -join ',') -eq $rows)
@@ -598,7 +598,7 @@ try {
   $f = [IO.File]::Create($huge); $f.SetLength(1GB); $f.Close()
   Clip { Set-Clipboard -LiteralPath $huge -ErrorAction Stop }
   Send-Command 44 # Paste
-  $null = Wait-Until { (In-Box @('sh', '-c', "ls -a $Docs | grep -c '^\.huge\.bin\.part-'")) -eq '1' } 20000
+  $uploading = Wait-Until { (In-Box @('sh', '-c', "ls -a $Docs | grep -c '^\.huge\.bin\.part-'")) -eq '1' } 20000
   $sshPids = @(Ssh-Of $app.Id)
   & docker --context $Context pause $Name *> $null
   # A second job, a Copy, waits behind the frozen upload: when the close ends the session it fails, and that error
@@ -612,7 +612,7 @@ try {
   $took = $sw.Elapsed.TotalSeconds
   $left = @(); $null = Wait-Until { $script:left = Alive $sshPids; $script:left.Count -eq 0 } 5000
   & docker --context $Context unpause $Name *> $null
-  Check ($exited -and $took -lt 15 -and $sshPids.Count -gt 0 -and $left.Count -eq 0) 'closed while the frozen server blocks an upload and a Copy waits, rexplorer and its ssh.exe end within seconds' ("rexplorer exited: $exited after {0:N1} s; ssh (pid@start) $($sshPids -join ', '); still running: $($left -join ', ')" -f $took)
+  Check ($uploading -and $exited -and $took -lt 15 -and $sshPids.Count -gt 0 -and $left.Count -eq 0) 'closed while the frozen server blocks an upload and a Copy waits, rexplorer and its ssh.exe end within seconds' ("upload running: $uploading; rexplorer exited: $exited after {0:N1} s; ssh (pid@start) $($sshPids -join ', '); still running: $($left -join ', ')" -f $took)
 
   $files = @(Get-ChildItem -Path (Join-Path $Work 'profile'), (Join-Path $Work 'local'), (Join-Path $Work 'temp') -Recurse -File -Force -ErrorAction SilentlyContinue)
   $hits = @($files | Where-Object { $b = [IO.File]::ReadAllBytes($_.FullName); ([Text.Encoding]::UTF8.GetString($b) + [Text.Encoding]::Unicode.GetString($b)).Contains($Secret) })
