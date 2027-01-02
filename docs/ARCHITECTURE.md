@@ -292,6 +292,7 @@ do it inline.
 | `TIMER_CHANGE` | 11 | 150 ms after the first notification (`main.rs:888`, `arm_change` at `main.rs:996`) | A shell change notification arrived. Reload at most once a second (`change_gate`), and again 500 ms later while a change reload is still running |
 | `TIMER_COLUMNS` | 12 | 100 ms (`list.rs:1030`, `:1483`) | A column was resized or dragged: remember the layout |
 | `TIMER_TREE_SYNC` | 13 | 1 ms (`nav.rs:769`) | Select the folder just shown in the folder tree (`panes::sync_tree`) after the listing has painted, so navigation never waits for the tree |
+| `TIMER_RESORT` | 16 | 250 ms (`source.rs`) | Rows came to a sorted search within 250 ms of its last sort: sort them in |
 
 Controls and the desktop-icons window keep a few small timers of their own (for example `ICON_TIMER`,
 `RENAME_TIMER` and `BAND_TIMER` in `home.rs`, `BAND_TIMER` in `list.rs`, `HOVER_TIMER` in `tabs.rs`, `HOLD_TIMER` (press and

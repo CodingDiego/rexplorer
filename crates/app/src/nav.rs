@@ -259,6 +259,10 @@ impl Tab {
             // The Gallery is a place: Back lists it again.
             Source::Search(mut s) if !s.gallery => {
                 s.stop();
+                // Kept as shown: no batch or timer reaches them from here on.
+                if let Some((c, d)) = s.sort.filter(|_| s.unsorted) {
+                    crate::source::sort_rows(&mut s, c, d);
+                }
                 let target = Target::Search(s.generation, s.root.clone());
                 self.kept.push(Kept { listing: s, top: self.top, selected: std::mem::take(&mut self.selected) });
                 if self.kept.len() > KEPT {

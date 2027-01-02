@@ -122,6 +122,8 @@ pub(crate) unsafe fn start(app: *mut App, t: usize, push: bool) {
         rows: Vec::new(),
         icons: Vec::new(),
         sort,
+        sorted_at: None,
+        unsorted: false,
         generation,
         running: true,
         shallow: false,
