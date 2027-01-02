@@ -29,7 +29,9 @@ impl Drop for Fixture {
 }
 
 fn fixture(tag: &str) -> Fixture {
-    let dir = std::env::temp_dir().join(format!("rexplorer-dataops-{}-{tag}", std::process::id()));
+    // The long form: the shell records long names, and a runner's %TEMP% is a short one (RUNNER~1).
+    let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let dir = Path::new(temp.to_string_lossy().trim_start_matches(r"\\?\")).join(format!("rexplorer-dataops-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("src")).unwrap();
     std::fs::create_dir_all(dir.join("dst")).unwrap();
@@ -116,12 +118,14 @@ fn delete_to_the_bin_comes_back() {
     std::fs::write(&a, "a").unwrap();
     let a_str = a.to_string_lossy().into_owned();
     // The app's Delete key: undo::recycle, here without UI.
-    let done = undo::recycle(HWND::default(), std::slice::from_ref(&a_str), true);
-    if done.is_empty() && !a.exists() {
+    if !undo::bin_takes(&a_str) {
+        assert!(std::env::var_os("CI").is_none(), "a runner has a Recycle Bin: this must not be skipped there");
         println!("skipped: no Recycle Bin");
         return;
     }
+    let done = undo::recycle(HWND::default(), std::slice::from_ref(&a_str), true);
     assert!(!a.exists());
+    assert_eq!(done.len(), 1, "what went to the bin is recorded, or Ctrl+Z has nothing to restore");
     assert_eq!(done[0].0, a_str);
     // Ctrl+Z puts it back with the bin's own verb.
     let back = undo::reverse(HWND::default(), vec![Op::Recycled(done)]);
@@ -143,27 +147,26 @@ fn rename_onto_an_existing_name_loses_nothing() {
     let d = fx.0.join("dst");
     std::fs::write(d.join("a.txt"), "a").unwrap();
     std::fs::write(d.join("b.txt"), "b").unwrap();
-    // Refused or renamed to a free name: either way b.txt keeps its content and a's content is still there.
+    // Renamed to a free name: b.txt keeps its content and a's content is still there.
     // F2 renames through ShellItem::rename (IShellFolder::SetNameOf), not IFileOperation: FOF_NO_UI would answer
     // the collision with "Yes to all" and overwrite b.txt, which the app never asks for. The shell asks, as Explorer
     // does, whether to rename to "b (2).txt"; the helper answers Yes.
     let (_, mut items) = rexplorer_core::folder::list(d.to_str().unwrap()).unwrap();
     let a_item = items.iter_mut().find(|i| i.parsing_name().to_lowercase().ends_with("a.txt")).unwrap();
     let answer = answer_dialog(6);
-    let _ = a_item.rename(HWND::default(), "b.txt", true);
+    let renamed = a_item.rename(HWND::default(), "b.txt", true);
     let asked = answer.join().unwrap_or(false);
+    assert!(asked, "the shell asked nothing, so no collision was tried: {renamed:?}");
     let t = tree(&d);
     assert_eq!(t.get("b.txt").map(String::as_str), Some("b"));
     assert!(t.values().any(|v| v == "a"), "{t:?}");
     // Undo of a rename never lands on a taken name either.
     let a = d.join("a.txt").to_string_lossy().into_owned();
-    assert!(!asked || !Path::new(&a).exists(), "Yes renames to a free name: {t:?}");
-    if !Path::new(&a).exists() {
-        let to = t.keys().find(|k| t[*k] == "a").map(|k| d.join(k).to_string_lossy().into_owned()).unwrap();
-        std::fs::write(&a, "taken").unwrap();
-        assert!(undo::reverse(HWND::default(), vec![Op::rename(a.clone(), to).unwrap()]).is_empty());
-        assert_eq!(std::fs::read_to_string(&a).unwrap(), "taken");
-    }
+    assert!(!Path::new(&a).exists(), "Yes renames to a free name: {t:?}");
+    let to = t.keys().find(|k| t[*k] == "a").map(|k| d.join(k).to_string_lossy().into_owned()).unwrap();
+    std::fs::write(&a, "taken").unwrap();
+    assert!(undo::reverse(HWND::default(), vec![Op::rename(a.clone(), to).unwrap()]).is_empty());
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "taken");
 }
 
 #[test]

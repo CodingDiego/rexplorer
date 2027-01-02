@@ -1321,6 +1321,12 @@ mod tests {
         }
     }
 
+    /// A PC whose bin is turned off cannot run the rest of the test. A runner has one: skipping there hides a fault.
+    fn skip_without_a_bin() {
+        assert!(std::env::var_os("CI").is_none(), "a runner has a Recycle Bin: this must not be skipped there");
+        println!("skipped: no Recycle Bin");
+    }
+
     fn fixture(tag: &str) -> Fixture {
         let dir = std::env::temp_dir().join(format!("rexplorer-undo-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2123,7 +2129,7 @@ mod tests {
         let r = reverse_with(HWND::default(), ops, true);
         let _bin = out_of_bin(&r);
         if r.is_empty() && Path::new(&want[0]).exists() {
-            println!("skipped: no Recycle Bin");
+            skip_without_a_bin();
             return;
         }
         assert!(want.iter().all(|w| !Path::new(w).exists()), "{r:?}");
@@ -2231,7 +2237,7 @@ mod tests {
         let (ops, report) = run_sync_with(HWND::default(), &steps, None, true, &|| {});
         let _old = out_of_bin(&ops);
         if !ops.iter().any(|o| matches!(o, Op::Recycled(_))) {
-            println!("skipped: no Recycle Bin ({report:?})");
+            skip_without_a_bin();
             return;
         }
         assert_eq!((report.copied, report.replaced, report.failed.len(), report.cancelled), (1, 1, 0, false), "{report:?}");
@@ -2275,7 +2281,7 @@ mod tests {
         let undone = reverse_with(HWND::default(), ops, true);
         let _copies = out_of_bin(&undone);
         if undone.is_empty() {
-            println!("skipped: no Recycle Bin");
+            skip_without_a_bin();
             return;
         }
         let mut left: Vec<String> = std::fs::read_dir(fx.0.join("dst")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
@@ -2348,7 +2354,7 @@ mod tests {
         let r = reverse_with(HWND::default(), vec![Op::Transfer(plan)], true);
         let _bin = out_of_bin(&r);
         if r.is_empty() && !Path::new(&dx).exists() {
-            println!("skipped: no Recycle Bin");
+            skip_without_a_bin();
             return;
         }
         assert!(Path::new(&sx).exists() && !Path::new(&dx).exists());
@@ -2520,7 +2526,7 @@ mod tests {
         let again = reverse_both(HWND::default(), log.take(false).expect("still undoable"), true);
         let _bin = out_of_bin(&again.done);
         if again.done.is_empty() && Path::new(&files[1]).exists() {
-            println!("skipped: no Recycle Bin");
+            skip_without_a_bin();
             return;
         }
         assert!(!Path::new(&files[1]).exists() && !Path::new(&files[2]).exists());
@@ -2542,7 +2548,7 @@ mod tests {
         let done = recycle(HWND::default(), &[gone, here.clone()], true);
         let _bin = OutOfBin(done.clone());
         if done.is_empty() && !Path::new(&here).exists() {
-            println!("skipped: no Recycle Bin");
+            skip_without_a_bin();
             return;
         }
         assert!(!Path::new(&here).exists(), "the file that exists still goes");

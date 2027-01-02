@@ -157,8 +157,8 @@ jobs:
         run: |
           diff <(cargo tree --color never --locked -e normal,no-proc-macro --prefix none --format '{p}' \
                    --target x86_64-pc-windows-msvc --target aarch64-pc-windows-msvc |
-                 sed 's/ (\*)$//' | grep -v -e ' (' -e '^$' | sed 's/ v/ /' | sort -u) \
-               <(sed -nE 's/^\| `([^`]+)` \| ([^ |]+) \|.*/\1 \2/p' THIRD-PARTY-NOTICES.md | sort -u)
+                 sed -E 's/ \(\*\)$//; s/ \([^)]*vendor.unrar-ng\)$//' | grep -v -e ' (' -e '^$' | sed 's/ v/ /' | sort -u) \
+               <(sed -nE 's/^\| `([^`]+)` \| ([^ |,]+)(, modified: [^|]*)? \|.*/\1 \2/p' THIRD-PARTY-NOTICES.md | sort -u)
 
   audit:
     runs-on: ubuntu-latest

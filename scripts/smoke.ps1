@@ -414,6 +414,10 @@ function Wait-Until([scriptblock]$cond, $ms, [switch]$Exact) {
   while ($sw.ElapsedMilliseconds -lt $ms) { if (& $cond) { return $true }; Start-Sleep -Milliseconds 50 }
   [bool](& $cond)
 }
+# A file the app may be replacing now: Get-Content keeps others from replacing it, and the app's save then fails.
+function Read-Shared($path) {
+  try { $r = New-Object IO.StreamReader ([IO.File]::Open($path, 'Open', 'Read', 'ReadWrite, Delete')); try { $r.ReadToEnd() } finally { $r.Dispose() } } catch { '' }
+}
 function Set-Foreground($m) {
   for ($i = 0; $i -lt 3; $i++) {
     try { [Microsoft.VisualBasic.Interaction]::AppActivate($script:cur.Id) } catch {}
@@ -483,6 +487,8 @@ if ($env:REXPLORER_HEADLESS) {
 $ShardAt, $ShardOf = $Shard -split '/' | ForEach-Object { [int]$_ }
 if ($ShardAt -gt $ShardOf) { throw "-Shard ${Shard}: there is no such part" }
 $script:checks = 0
+# A runner's mouse and screen are its own: there, a check of them that cannot run is a failure (it went unnoticed twice).
+$NoDesk = if ($env:CI -and -not $Hosted) { 'FAIL' } else { 'SKIP' }
 # Runs one check: $body returns @(status, detail). Process in $script:cur is always killed.
 function Run-Check($name, [scriptblock]$body) {
   if ($Only -and $name -notmatch $Only) { return }
@@ -491,9 +497,9 @@ function Run-Check($name, [scriptblock]$body) {
   foreach ($try in 1, 2) {
     $script:cur = $null; $r = $null
     try { $r = & $body } catch { $r = @('FAIL', ("exception: " + $_.Exception.Message)) } finally { Stop-App $script:cur }
-    if ($r[0] -ne 'FAIL' -or $try -eq 2 -or -not $env:GITHUB_ACTIONS) { break }
+    if ($r[0] -ne 'FAIL' -or $try -eq 2 -or -not $env:GITHUB_ACTIONS -or $env:GITHUB_REF_TYPE -eq 'tag') { break }
     # A hosted runner stalls now and then, and each time another check pays for it: one more try there, and the first
-    # failure shows on the run's page. The same name there again and again is a real fault.
+    # failure shows on the run's page. The same name there again and again is a real fault. A release gets no second try.
     Out-Check 'FLAKY' $name $r[1]
     "::warning title=$name failed once::$(($r[1] -replace '\s+', ' ') -replace '%', '%25')"
   }
@@ -1450,8 +1456,9 @@ Run-Check 'sidebar-scroll-bar' {
     $went = $false
     if ($pick -ge 0) {
       $null = Click-Row $sb $pick
-      $want = Split-Path $targets[$pick].TrimEnd('\') -Leaf; if (-not $want) { $want = $targets[$pick] }
-      $went = Wait-Until { (Get-Title $script:main) -like "*$($want.TrimEnd('\'))* - rexplorer" -or (Get-Status) -match 'item' } 5000
+      # The name the shell shows: Documents on disk is Documentos in the title of a Spanish Windows.
+      $want = (New-Object -ComObject Shell.Application).NameSpace($targets[$pick]).Self.Name
+      $went = Wait-Until { (Get-Title $script:main) -eq "$want - rexplorer" } 5000
     }
     $null = [RexSmoke.Move]::MoveWindow($script:main, 20, 10, 900, 2000, $true); Start-Sleep -Milliseconds 600
     # What the rows need, the space above the first (it has no heading) and below the last included, from their distances:
@@ -1559,7 +1566,7 @@ function Close-ShareSheet($before, $what) {
     $front = "in front: class $c of $((Get-Process -Id $fp -ErrorAction SilentlyContinue).ProcessName) $fp (the app is $($script:cur.Id)); running: $ours; log: $tail"
     # The app's own window still in front: the command opened nothing.
     if ($f -eq $script:main) { return @('FAIL', "$what`: no new window came to the foreground within 15 s; $front") }
-    if ($before.ContainsKey([int64]$f)) { return @('SKIP', "focus moved to another window during the check; $front") }
+    if ($before.ContainsKey([int64]$f)) { return @($NoDesk, "focus moved to another window during the check; $front") }
     return @('FAIL', "$what`: no new window came to the foreground within 15 s; $front")
   }
   $cls = New-Object System.Text.StringBuilder 128; $null = [W]::GetClassName($sheet, $cls, 128)
@@ -1571,7 +1578,7 @@ function Close-ShareSheet($before, $what) {
   # click). Any other new window is left as it is.
   $serverSheet = $sproc -eq 'explorer' -and "$cls" -eq 'ApplicationFrameWindow'
   if ([W]::GetWindow($sheet, 4) -ne $script:main -and $spid -ne $script:cur.Id -and $sproc -ne 'ShellExperienceHost' -and -not $serverSheet) {
-    return @('SKIP', "$what`: the new foreground window '$title' is not rexplorer's or the share host's; left open")
+    return @($NoDesk, "$what`: the new foreground window '$title' is not rexplorer's or the share host's; left open")
   }
   # WM_CLOSE to that one window (the sheet this click opened), not a key to whatever is in front.
   $null = [W]::PostMessage($sheet, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
@@ -1590,7 +1597,7 @@ Run-Check 'share' {
     $on = Wait-Until { ((Get-ButtonState $bar 49) -band 1) -eq 1 } 4000
     if (-not $on) { return @('FAIL', "Share state=$(Get-ButtonState $bar 49) with $file selected") }
     # The share sheet only opens over the foreground window.
-    if (-not (Set-Foreground $script:main)) { return @('SKIP', 'could not activate') }
+    if (-not (Set-Foreground $script:main)) { return @($NoDesk, 'could not activate') }
     $before = @{}; $null = [W]::EnumWindows({ param($h, $l) $before[[int64]$h] = 1; $true }, [IntPtr]::Zero)
     Click-Button $bar 49
     Close-ShareSheet $before 'Share enabled with a file selected; click'
@@ -1651,8 +1658,8 @@ Run-Check 'views-tip' {
     $tt = [W]::SendMessage($list, 0x104E, [IntPtr]::Zero, [IntPtr]::Zero)
     $tip = { if ([W]::IsWindowVisible($tt)) { try { [System.Windows.Automation.AutomationElement]::FromHandle($tt).Current.Name -replace "`r?`n", ' / ' } catch { '?' } } else { '<none>' } }
     $null = Wait-Until { [W]::IdleMs() -ge 5000 } 60000
-    if ([W]::IdleMs() -lt 5000) { return @('SKIP', 'the PC is in use: no 5 s without input in 60 s') }
-    if (-not (Set-Foreground $script:main)) { return @('SKIP', 'the window could not come to the front') }
+    if ([W]::IdleMs() -lt 5000) { return @($NoDesk, 'the PC is in use: no 5 s without input in 60 s') }
+    if (-not (Set-Foreground $script:main)) { return @($NoDesk, 'the window could not come to the front') }
     $r = [W]::ItemRect($list, 0); $x = $r.L + 30; $y = [int](($r.T + $r.B) / 2)
     $move = { param($px, $py) if (-not [W]::OwnsForeground($id) -or -not [W]::Ours($id, $px, $py)) { throw 'the window is not in front under the point any more' }; $null = [W]::SetCursorPos($px, $py) }
     & $move ($x - 20) $y; Start-Sleep -Milliseconds 100; & $move $x $y
@@ -1677,9 +1684,11 @@ Run-Check 'dnd' {
   try {
     if (-not (Launch-Fresh $dir)) { return @('FAIL', 'no main window within 5 s') }
     if (-not (Wait-Until { (Get-Count $script:main) -eq 2 } 4000)) { return @('FAIL', "count=$(Get-Count $script:main)") }
-    # Real input only on a PC nobody is using: the user's own clicks would fight the drag.
-    if ([W]::IdleMs() -lt 5000) { return @('SKIP', "someone used the keyboard or mouse $([W]::IdleMs()) ms ago; no input sent") }
-    if (-not (Set-Foreground $script:main)) { return @('SKIP', 'could not activate') }
+    # Real input only on a PC nobody is using: the user's own clicks would fight the drag. The check before may have moved
+    # the mouse.
+    $null = Wait-Until { [W]::IdleMs() -ge 5000 } 10000
+    if ([W]::IdleMs() -lt 5000) { return @($NoDesk, "someone used the keyboard or mouse $([W]::IdleMs()) ms ago; no input sent") }
+    if (-not (Set-Foreground $script:main)) { return @($NoDesk, 'could not activate') }
     # Row rects with LVM_GETITEMRECT through a buffer in the app's process (UI Automation sees no rows in this
     # list). Folders sort first: row 0 is the folder "target", row 1 the file.
     $list = Get-List $script:main
@@ -1690,7 +1699,7 @@ Run-Check 'dnd' {
     # released only over its window.
     if (-not [W]::Drag([uint32]$script:cur.Id, $x1, $y1, $x2, $y2, 8, 400, 100)) {
       if ([W]::Stuck) { return @('FAIL', 'DRAG CUT SHORT WITH THE MOUSE BUTTON STILL DOWN: no point of the drag is over rexplorer any more, so it was not released anywhere; rexplorer is closed to end the drag, then click once to release the button') }
-      return @('SKIP', 'foreground or the window under the cursor left rexplorer; the drag stopped and, if pressed, was released over rexplorer')
+      return @($NoDesk, 'foreground or the window under the cursor left rexplorer; the drag stopped and, if pressed, was released over rexplorer')
     }
     $ok = Wait-Until { (Test-Path $moved) -and -not (Test-Path $file) } 3000
     $at = New-Object W+POINT; $null = [W]::GetCursorPos([ref]$at)
@@ -1713,15 +1722,13 @@ Run-Check 'rubber-band' {
   New-Item -ItemType Directory -Path (Join-Path $dir 'a folder with a long name') -Force | Out-Null
   1..5 | ForEach-Object { Set-Content -Path (Join-Path $dir "f$_.txt") -Value 'x' }
   1..200 | ForEach-Object { Set-Content -Path (Join-Path $dir ('g{0:D3}.txt' -f $_)) -Value 'x' }
-  # A runner's mouse and screen are its own: there, not running is a failure (it went unnoticed twice).
-  $not = if ($env:CI) { 'FAIL' } else { 'SKIP' }
   $cursor = New-Object W+POINT; $null = [W]::GetCursorPos([ref]$cursor)
   try {
     if (-not (Launch-Fresh $dir)) { return @('FAIL', 'no main window within 5 s') }
     if (-not (Wait-Until { (Get-Count $script:main) -eq 206 } 4000)) { return @('FAIL', "count=$(Get-Count $script:main)") }
     # 'dnd' may have moved the mouse just before.
-    if (-not (Wait-Until { [W]::IdleMs() -ge 5000 } 60000)) { return @($not, 'the PC is in use: no 5 s without input in 60 s') }
-    if (-not (Set-Foreground $script:main)) { return @($not, 'could not activate') }
+    if (-not (Wait-Until { [W]::IdleMs() -ge 5000 } 60000)) { return @($NoDesk, 'the PC is in use: no 5 s without input in 60 s') }
+    if (-not (Set-Foreground $script:main)) { return @($NoDesk, 'could not activate') }
     # Small enough for its status bar to be on any screen, clear of the taskbar.
     if (-not ('RexSmoke.Move' -as [type])) { Add-Type -Namespace RexSmoke -Name Move -MemberDefinition '[DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hh, bool repaint);' }
     $null = [RexSmoke.Move]::MoveWindow($script:main, 20, 20, 900, 560, $true); Start-Sleep -Milliseconds 300
@@ -1758,7 +1765,7 @@ Run-Check 'rubber-band' {
     if ($d -eq 'name=[1,2,3, 5 files] column=[2,3,4, 5 files] scroll=[True] list=[1,2,3, 5 files] moved=[True]') { @('PASS', "$d $seen") } else { @('FAIL', "$d $seen") }
   } catch {
     if ([W]::Stuck) { return @('FAIL', 'the drag was cut short with the mouse button still down: rexplorer is closed to end it, then click once to release the button') }
-    if ($_.Exception.Message -eq 'the drag was cut short') { return @($not, 'foreground or the window under the cursor left rexplorer; the button was released over rexplorer') }
+    if ($_.Exception.Message -eq 'the drag was cut short') { return @($NoDesk, 'foreground or the window under the cursor left rexplorer; the button was released over rexplorer') }
     throw
   } finally {
     if (-not [W]::Stuck) { $null = [W]::SetCursorPos($cursor.X, $cursor.Y) }
@@ -2046,11 +2053,8 @@ Run-Check 'live-update-folder-gone' {
     Remove-Item (Join-Path $dir 'a') -Recurse -Force
     $leaf = Split-Path $dir -Leaf
     $moved = Wait-Until { (Get-Title $script:main) -eq "$leaf - rexplorer" } 5000
-    $byWatch = $moved
-    # F5 leads to the same code.
-    if (-not $moved) { $null = Send-Command 4; $moved = Wait-Until { (Get-Title $script:main) -eq "$leaf - rexplorer" } 5000 }
     $box = [W]::FindOfProcess([uint32]$script:cur.Id, '#32770')
-    $d = "after deleting a\b and a: by the change watch=$byWatch; title '$(Get-Title $script:main)', status '$(Get-Status)', message box=$($box -ne [IntPtr]::Zero)"
+    $d = "after deleting a\b and a: by the change watch=$moved; title '$(Get-Title $script:main)', status '$(Get-Status)', message box=$($box -ne [IntPtr]::Zero)"
     if ($moved -and $box -eq [IntPtr]::Zero) { @('PASS', $d) } else { @('FAIL', $d) }
   } finally { Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
 }
@@ -2077,7 +2081,7 @@ Run-Check 'session-restart-flag' {
     $null = Send-Command 31  # Ctrl+1
     $first = Wait-Until { (Get-Title $script:main) -eq "$(Split-Path $a -Leaf) - rexplorer" } 3000
     # A tab switch saves the session, which is where a window registers.
-    $saved = Wait-Until { (Get-Content -LiteralPath $ses -Raw) -match 'format=' } 5000
+    $saved = Wait-Until { (Read-Shared $ses) -match 'format=' } 5000
     $sb = New-Object System.Text.StringBuilder 1100; [uint32]$size = 1100; [uint32]$flags = 0
     $hr = [W]::GetApplicationRestartSettings($script:cur.Handle, $sb, [ref]$size, [ref]$flags)
     $d = "second tab active=$active, first tab there=$first; session saved=$saved; restart registration 0x{0:X8} (want not found)" -f $hr
@@ -2545,7 +2549,7 @@ Run-Check 'fit' {
     }
     # Tags and note (CMD_TAGS 115) needs a selection: the first row.
     $list = Get-List $script:main
-    $first = @(Get-RowNames $list)[0]
+    $first = (Get-RowNames $list)[0]
     Select-Rows $list @($first) $first
     $null = Send-Command 115
     $script:dlg = [IntPtr]::Zero
@@ -2626,7 +2630,9 @@ Run-Check 'network' {
     if (-not (Launch-Fresh 'shell:NetworkPlacesFolder')) { return @('FAIL', 'no main window within 5 s') }
     $worst = 0; $searching = $false; $sw = [Diagnostics.Stopwatch]::StartNew(); $n = 0
     while ($sw.ElapsedMilliseconds -lt 10000) {
-      $one = [Diagnostics.Stopwatch]::StartNew(); $null = [W]::SendMessage($script:main, 0, [IntPtr]::Zero, [IntPtr]::Zero); $worst = [Math]::Max($worst, $one.ElapsedMilliseconds); $n++
+      $one = [Diagnostics.Stopwatch]::StartNew(); $r = [IntPtr]::Zero
+      if ([W]::SendMessageTimeout($script:main, 0, [IntPtr]::Zero, [IntPtr]::Zero, 2, 2000, [ref]$r) -eq [IntPtr]::Zero) { return @('FAIL', "the window is gone or did not answer within 2 s (ping $($n + 1))") }
+      $worst = [Math]::Max($worst, $one.ElapsedMilliseconds); $n++
       if (-not $searching -and (Get-Status) -match 'Searching for devices') { $searching = $true }
       Start-Sleep -Milliseconds 100
     }
@@ -3399,10 +3405,12 @@ public static long[] Run(IntPtr list, int ms, string dir) {
   try {
     Launch-Grouped $dir
     $list = Get-List $script:main
-    $null = Wait-Until { (Get-Count $script:main) -eq 7 } 5000; Start-Sleep -Milliseconds 500
+    if (-not (Wait-Until { (Get-Count $script:main) -eq 7 } 5000)) { return @('FAIL', "the folder is not listed: count=$(Get-Count $script:main)") }
+    Start-Sleep -Milliseconds 500
     $r = [RexSmoke.Hammer]::Run($list, 3000, $dir)
-    $d = "asked=$($r[0]) answered-1=$($r[1])"
-    if ($r[0] -gt 0 -and $r[1] -eq 0) { @('PASS', $d) } else { @('FAIL', $d) }
+    $alive = (Get-Count $script:main) -eq 7
+    $d = "asked=$($r[0]) answered-1=$($r[1]); still listing 7 rows=$alive"
+    if ($r[0] -gt 0 -and $r[1] -eq 0 -and $alive) { @('PASS', $d) } else { @('FAIL', $d) }
   } finally { Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
@@ -4069,7 +4077,7 @@ Run-Check 'menu-share' {
     $list = Get-List $script:main
     if (-not (Wait-Until { (Get-Count $script:main) -eq 1 } 4000)) { return @('FAIL', "count=$(Get-Count $script:main)") }
     [W]::SetItemState($list, -1, 0, 3); [W]::SetItemState($list, 0, 3, 3)
-    if (-not (Set-Foreground $script:main)) { return @('SKIP', 'could not activate') }
+    if (-not (Set-Foreground $script:main)) { return @($NoDesk, 'could not activate') }
     $null = [W]::PostMessage($list, 0x7B, [IntPtr]0, [IntPtr](-1))
     if ((Wait-Menu 8000) -eq [IntPtr]::Zero) { return @('FAIL', 'no context menu on share-me.txt') }
     $e = @([W]::MenuEntries($script:menu) | ForEach-Object { $_ -replace '^\*', '' })
@@ -4337,12 +4345,12 @@ Run-Check 'search-options' {
     $has = ($e -contains 'Current folder only') -and ($e -contains 'All subfolders') -and ($e -contains 'Kind') -and ($e -contains 'Date modified') -and ($e -contains 'Size')
     $null = Menu-Pick 'Current folder only'
     $shallow = Wait-Until { (Get-Count $script:main) -eq 1 } 8000
-    $text = Get-Title $box
+    $text = [SuggestAcc]::Text($box)
     $null = Go-Address $dir
     $left = Wait-Until { -not (Get-Title $script:main).StartsWith('Search') } 3000
     $after = Get-ButtonState $bar 81
     $d = "button state: folder=$before, search=$during, folder again=$after; menu [$($e -join ' | ')]; Current folder only -> count $(Get-Count $script:main) (want 1)=$shallow, box '$text'"
-    if ($before -eq -1 -and $during -ne -1 -and $has -and $shallow -and $left -and $after -eq -1) { @('PASS', $d) } else { @('FAIL', $d) }
+    if ($text -eq 'zqscope' -and $before -eq -1 -and $during -ne -1 -and $has -and $shallow -and $left -and $after -eq -1) { @('PASS', $d) } else { @('FAIL', $d) }
   } finally { Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
@@ -4358,7 +4366,8 @@ Run-Check 'crumb-menu' {
     $e = @([W]::MenuEntries($script:menu) | ForEach-Object { $_.TrimStart('*') })
     $has = ($e -contains 'Copy address') -and ($e -contains 'Edit address')
     $null = Menu-Pick 'Edit address'
-    $edit = Wait-Until { [W]::VisibleEdit($script:main) -ne [IntPtr]::Zero } 3000
+    # ID_ADDR 100: the search box is an Edit too, and always shown.
+    $edit = Wait-Until { [W]::IsWindowVisible([W]::GetDlgItem($script:main, 100)) } 3000
     $d = "menu [$($e -join ' | ')]; Edit address showed the address box=$edit"
     if ($has -and $edit) { @('PASS', $d) } else { @('FAIL', $d) }
   } finally { Remove-Fresh }
@@ -4687,7 +4696,8 @@ Run-Check 'folder-view-tab-switch' {
     $d = "menu '$entries' fit=$fit; B tab=$inB, back to A=$inA; A line '$la'; B line '$lb'; A's column 2 on return=$shown"
     # The file keeps 96-DPI pixels: A's columns are written, and B's line (if any) is not A's columns.
     $cols = { param($l) ($l -split "`t")[4] }
-    if ($inB -and $inA -and $la -and (-not $lb -or (& $cols $lb) -ne (& $cols $la)) -and [Math]::Abs($shown - 333) -le 1) { @('PASS', $d) } else { @('FAIL', $d) }
+    $disk = if ((& $cols $la) -match '(?:^|,)2:(\d+)') { [int]$Matches[1] * [W]::GetDpiForWindow($script:main) / 96 } else { 0 }
+    if ($fit -and $inB -and $inA -and [Math]::Abs($disk - 333) -le 2 -and (-not $lb -or (& $cols $lb) -ne (& $cols $la)) -and [Math]::Abs($shown - 333) -le 1) { @('PASS', $d) } else { @('FAIL', $d) }
   } finally { Remove-Fresh; Remove-Item $a, $b -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
@@ -5055,7 +5065,7 @@ function Sha-Hex($path) { (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Ha
 
 Run-Check 'sha256-column' {
   # Off by default; picked from the header menu its cells (read over MSAA) are the files' SHA-256 digests; new contents
-  # give a new digest; the column and its place come back after a restart; the window's slowest message stays small.
+  # give a new digest; the column and its place come back after a restart. The slowest message is for the reader.
   $dir = Join-Path $env:TEMP "rexplorer-smoke-sha-$PID"
   Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
   New-Item -ItemType Directory -Path $dir -Force | Out-Null
@@ -5323,19 +5333,21 @@ Run-Check 'tags-note' {
     Compress-Archive -LiteralPath (Join-Path $dir 'b.txt') -DestinationPath $zip -Force
     $none = @()
     foreach ($place in @($zip, 'shell:MyComputerFolder')) {
+      $from = Get-Title $script:main
       Go-Address $place
-      $null = Wait-Until { (Get-Count $script:main) -ge 1 -and (Get-Title $script:main) -notlike 'rexplorer-smoke-tags-*' } 5000
+      $null = Wait-Until { (Get-Count $script:main) -ge 1 -and (Get-Title $script:main) -ne $from } 5000
       Start-Sleep -Milliseconds 800
-      $first = @(Get-RowNames $list)[0]
+      $first = (Get-RowNames $list)[0]
       Select-Rows $list @($first) $first
+      $one = $first -and (Get-SelectedRows $list).Count -eq 1
       $null = Send-Command 115
       Start-Sleep -Milliseconds 1200
       $opened = [W]::VisibleOfProcess([uint32]$script:cur.Id, 'RexTagsNote') -ne [IntPtr]::Zero
       if ($opened) { $null = [W]::PostMessage([W]::VisibleOfProcess([uint32]$script:cur.Id, 'RexTagsNote'), 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }
-      $none += "$(Split-Path $place -Leaf) '$first' opened=$opened"
+      $none += "$(Split-Path $place -Leaf) '$first' selected=$one opened=$opened"
     }
     Remove-Item $zip -Force -ErrorAction SilentlyContinue
-    $refused = @($none | Where-Object { $_ -like '*opened=True' }).Count -eq 0
+    $refused = @($none | Where-Object { $_ -notlike '*selected=True opened=False' }).Count -eq 0
     $d += "not offered: $($none -join ', ')"
     if ($closed -and $stored -and $unnamed.Count -eq 0 -and $off -and $p1 -and $p2 -and $shown -and $others -eq 1 -and $undone -and $redone -and $kept -and $moved -and $follows -and $found -and $rows -eq 'renamed.txt' -and $removed -and $refused) { @('PASS', ($d -join '; ')) } else { @('FAIL', ($d -join '; ')) }
   } finally { Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
@@ -5554,7 +5566,7 @@ Run-Check 'dual-pane' {
     $n1 = Get-AccName $l[0]; $n2 = Get-AccName $l[1]
     $unnamed = @(Get-Unnamed $script:main)
     $ses = Join-Path $script:fake 'rexplorer\session.txt'
-    $saved = Wait-Until { (Get-Content -LiteralPath $ses -Raw) -match 'split=1' } 5000
+    $saved = Wait-Until { (Read-Shared $ses) -match 'split=1' } 5000
     # Swap panes (102) trades places and keeps the focus; again puts them back.
     $null = Send-Command 102; Start-Sleep -Milliseconds 400
     $swapped = (Get-WinRect $l[0]).L -gt (Get-WinRect $l[1]).L -and (Test-Titled $a)
@@ -5572,13 +5584,13 @@ Run-Check 'dual-pane' {
     $null = Send-Command 101
     $null = Wait-Until { (Get-ShownLists).Count -eq 2 } 3000
     $null = Send-Command 105
-    $second = (Test-Titled $a) -and (Wait-Until { (Get-Content -LiteralPath $ses -Raw) -match 'split_focus=second' } 5000)
+    $second = (Test-Titled $a) -and (Wait-Until { (Read-Shared $ses) -match 'split_focus=second' } 5000)
     Stop-App $script:cur
     $rl = Relaunch-Dual
     $back = $rl -and (Wait-Until { $r = Get-ShownRows; (Get-ShownLists).Count -eq 2 -and $r -contains 'a.txt' -and $r -contains 'b.txt' } 6000) -and (Test-Titled $a)
     $bt = Get-Title $script:main; $bs = (Get-ShownLists).Count
     # The kill below skips the save at close: wait for the session saved with the split.
-    $null = Wait-Until { (Get-Content -LiteralPath $ses -Raw) -match 'split=1' } 5000; $bses = (Get-Content -LiteralPath $ses) -join ' / '
+    $null = Wait-Until { (Read-Shared $ses) -match 'split=1' } 5000; $bses = (Get-Content -LiteralPath $ses) -join ' / '
     Stop-App $script:cur
     # A plain start on a folder (the saved tabs not reopened): dual pane comes back, both panes on that folder.
     $plain = (Relaunch-Dual -folder $b) -and (Wait-Until { $s = Get-ShownLists; $s.Count -eq 2 -and ((Get-AccRows $s[0]) -contains 'b.txt') -and ((Get-AccRows $s[1]) -contains 'b.txt') } 6000)
@@ -6083,24 +6095,30 @@ Run-Check 'dual-engine-ui' {
     $before = Get-Status
     $null = Send-Command 103
     $seen = @{}; $answers = $true; $enabledWhile = $null; $closed = @()
+    # Done once nothing writes it: its full length can show before the data is there.
+    $bigDone = { try { [IO.File]::Open((Join-Path $b 'big.bin'), 'Open', 'Read', 'None').Dispose(); $true } catch { $false } }
     $t0 = [Environment]::TickCount
     while ([Environment]::TickCount - $t0 -lt 60000) {
       $o = [EngineUi]::Others([uint32]$script:cur.Id, $script:main)
       foreach ($w in $o) { $k = "$($w.Item2) owner=$(if ($w.Item3 -eq $script:main) { 'main' } else { $w.Item3 }) samethread=$($w.Item4 -eq [EngineUi]::Thread($script:main))"; $seen[$k] = 1 }
       if ($o.Count -gt 0) { $answers = $answers -and (Test-Answers); if ($null -eq $enabledWhile) { $enabledWhile = [W]::IsWindowEnabled($script:main) } }
-      # A conflict waits for an answer: the engine's window closed by WM_CLOSE (its Cancel).
-      if ($o.Count -gt 0 -and [Environment]::TickCount - $t0 -gt 8000) { foreach ($w in $o) { $null = [W]::PostMessage($w.Item1, 0x10, [IntPtr]::Zero, [IntPtr]::Zero); $closed += $w.Item2 } }
+      # A conflict waits for an answer: the engine's window closed by WM_CLOSE (its Cancel), once the big file is there,
+      # as the same close stops a copy still running.
+      if ($o.Count -gt 0 -and [Environment]::TickCount - $t0 -gt 8000 -and (& $bigDone)) { foreach ($w in $o) { $null = [W]::PostMessage($w.Item1, 0x10, [IntPtr]::Zero, [IntPtr]::Zero); $closed += $w.Item2 } }
       if ((Get-Status) -match 'other pane|skipped|Cancelled' -and $o.Count -eq 0) { break }
       Start-Sleep -Milliseconds 200
     }
     $status = Get-Status
     $enabled = [W]::IsWindowEnabled($script:main)
-    $inB = @(Get-ChildItem -LiteralPath $b | ForEach-Object { "$($_.Name)=$($_.Length)" }) -join ','
+    $list = { @(Get-ChildItem -LiteralPath $b | ForEach-Object { "$($_.Name)=$(if ($_.Name -eq 'clash.txt') { [IO.File]::ReadAllText($_.FullName) } else { $_.Length })" }) -join ',' }
+    $inB = & $list
     $null = Send-Command 63
     $null = Wait-Until { -not (Test-Path -LiteralPath (Join-Path $b 'big.bin')) } 8000
-    $after = @(Get-ChildItem -LiteralPath $b | ForEach-Object { "$($_.Name)=$($_.Length)" }) -join ','
+    $after = & $list
     $d = "windows [$(@($seen.Keys) -join '; ')]; main answered while up=$answers; main enabled while up=$enabledWhile; closed by WM_CLOSE [$($closed -join ',')]; status '$before' -> '$status'; enabled after=$enabled; second folder [$inB]; after Ctrl+Z [$after]"
-    if ($seen.Count -gt 0 -and $answers -and $enabled -and $status -ne $before) { @('PASS', $d) } else { @('FAIL', $d) }
+    # The big file landed and Ctrl+Z took it back; the other file of that name was never replaced.
+    $landed = $inB -eq 'big.bin=805306368,clash.txt=old' -and $after -eq 'clash.txt=old'
+    if ($seen.Count -gt 0 -and $answers -and $enabledWhile -and $enabled -and $landed -and $status -ne $before) { @('PASS', $d) } else { @('FAIL', $d) }
   } finally {
     Remove-Fresh
     Remove-Item $a, $b -Recurse -Force -ErrorAction SilentlyContinue
@@ -6176,8 +6194,8 @@ Run-Check 'dual-compare' {
 # Sync (CMD_SYNC 121, Ctrl+F9), first to second: the plan rows over MSAA, Run, the second folder then holds what the
 # first had newer or alone (whole folder copied, the older file replaced), what was only in the second is still there,
 # the clash is skipped; Ctrl+Z (63) puts the second folder back as it was, the replaced file's own bytes included.
-# A file the sync or its undo moves between the listing and the read reads as "?": the caller waits and reads again.
-function Get-Tree($dir) { @(Get-ChildItem -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue | Sort-Object FullName | ForEach-Object { $r = $_.FullName.Substring($dir.Length + 1); if ($_.PSIsContainer) { "$r\" } else { "$r=$(try { [IO.File]::ReadAllText($_.FullName) } catch { '?' })" } }) -join ', ' }
+# What the sync or its undo moves between the listing and the read matches nothing: the caller waits and reads again.
+function Get-Tree($dir) { try { @(Get-ChildItem -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue | Sort-Object FullName | ForEach-Object { $r = $_.FullName.Substring($dir.Length + 1); if ($_.PSIsContainer) { "$r\" } else { "$r=$(Read-Shared $_.FullName)" } }) -join ', ' } catch { '?' } }
 Run-Check 'dual-sync' {
   $a = Join-Path $env:TEMP "rexplorer-smoke-sync-a-$PID"; $b = Join-Path $env:TEMP "rexplorer-smoke-sync-b-$PID"
   New-Item -ItemType Directory -Path $a, $b, (Join-Path $a 'sub'), (Join-Path $b 'x') -Force | Out-Null
@@ -6259,8 +6277,8 @@ Run-Check 'dual-divider' {
     Start-Sleep -Milliseconds 300
     $k0 = Get-WinRect $l[0]; $k1 = Get-WinRect $l[1]
     $keyed = ($k0.R -gt $d0.R + 20) -and ($k1.L -gt $d1.L + 20)
-    $saved = Wait-Until { (Get-Content -LiteralPath (Join-Path $script:fake 'rexplorer\session.txt') -Raw) -match 'split_ratio=(\d+)' -and [int]$Matches[1] -ne 500 } 5000
-    $ratio = if ((Get-Content -LiteralPath (Join-Path $script:fake 'rexplorer\session.txt') -Raw) -match 'split_ratio=(\d+)') { $Matches[1] } else { '' }
+    $saved = Wait-Until { (Read-Shared (Join-Path $script:fake 'rexplorer\session.txt')) -match 'split_ratio=(\d+)' -and [int]$Matches[1] -ne 500 } 5000
+    $ratio = if ((Read-Shared (Join-Path $script:fake 'rexplorer\session.txt')) -match 'split_ratio=(\d+)') { $Matches[1] } else { '' }
     Stop-App $script:cur; Start-Sleep -Milliseconds 300
     if (-not (Relaunch-Dual)) { return @('FAIL', 'no main window after the restart') }
     $null = Wait-Until { (Get-ShownLists).Count -eq 2 } 5000
@@ -6560,21 +6578,21 @@ Run-Check 'selection-inactive' {
   try {
     if (-not (Launch-Rows $dir)) { return @('FAIL', "count=$(Get-Count $script:main)") }
     $list = Get-List $script:main
-    if (-not (Set-Foreground $script:main)) { return @('SKIP', 'could not activate') }
+    if (-not (Set-Foreground $script:main)) { return @($NoDesk, 'could not activate') }
     # Home selects row 0 and gives it the focus; a ring shows once the keyboard is in use.
     $null = [W]::PostMessage($list, 0x100, [IntPtr]0x24, [IntPtr]::Zero)
     $read = { $script:seen = Read-Rows $list 0, 2; $script:seen[0] }
     $null = Wait-Until { $r = & $read; $r.Edge -ne $r.Fill -and $r.Fill -ne $script:seen[1].Fill } 3000
     $on = $script:seen[0]; $plain = $script:seen[1].Fill
-    if (-not (Show-Back $dir)) { return @('SKIP', 'the other window could not come to the front') }
+    if (-not (Show-Back $dir)) { return @($NoDesk, 'the other window could not come to the front') }
     $null = Wait-Until { $r = & $read; $r.Fill -ne $on.Fill -and $r.Edge -eq $r.Fill } 3000
     $off = $script:seen[0]
     $left = [W]::GetForegroundWindow() -eq $script:back.main
-    if (-not (Hide-Back)) { return @('SKIP', 'the window did not come back to the front') }
+    if (-not (Hide-Back)) { return @($NoDesk, 'the window did not come back to the front') }
     $null = Wait-Until { $r = & $read; $r.Fill -eq $on.Fill -and $r.Edge -eq $on.Edge } 3000
     $again = $script:seen[0]
     $d = "row 0 selected: active $(& $show $on); another window in front $(& $show $off); active again $(& $show $again); an unselected row $plain"
-    if (-not $left) { return @('SKIP', "the front moved to a third window during the check; $d") }
+    if (-not $left) { return @($NoDesk, "the front moved to a third window during the check; $d") }
     if (@($on, $off, $again | Where-Object { $_.Fill -like '*+*' }).Count) { return @('FAIL', "a row is not one fill: $d") }
     $ring = $on.Edge -ne $on.Fill -and $off.Edge -eq $off.Fill
     $paler = $off.Fill -ne $plain -and (& $colour $off.Fill) -lt (& $colour $on.Fill)
@@ -6597,8 +6615,8 @@ Run-Check 'list-hover' {
     $list = Get-List $script:main; $id = [uint32]$script:cur.Id
     $null = [W]::PostMessage($list, 0x100, [IntPtr]0x24, [IntPtr]::Zero)
     $null = Wait-Until { [W]::IdleMs() -ge 5000 } 60000
-    if ([W]::IdleMs() -lt 5000) { return @('SKIP', 'the PC is in use: no 5 s without input in 60 s') }
-    if (-not (Set-Foreground $script:main)) { return @('SKIP', 'the window could not come to the front') }
+    if ([W]::IdleMs() -lt 5000) { return @($NoDesk, 'the PC is in use: no 5 s without input in 60 s') }
+    if (-not (Set-Foreground $script:main)) { return @($NoDesk, 'the window could not come to the front') }
     $move = {
       param($x, $y)
       if (-not [W]::OwnsForeground($id) -or -not [W]::Ours($id, $x, $y)) { throw 'cut: the window is not in front under the point any more' }
@@ -6652,7 +6670,7 @@ Run-Check 'list-hover' {
     $litLast = & $fills $rows $lit
     # The front goes to the other window with the pointer still over row 3. Row 0, selected, pales in the same picture.
     $sel = (Read-Rows $list 0).Fill
-    if (-not (Show-Back $dir)) { return @('SKIP', 'the other window could not come to the front') }
+    if (-not (Show-Back $dir)) { return @($NoDesk, 'the other window could not come to the front') }
     $away = & $fills (0..5) { param($f) $f[0] -ne $sel -and (& $none $f[1..5]) }
     if (-not [W]::Ours($id, $x, $y3)) { return @('FAIL', 'the other window covers row 3: the check does not test what it says') }
     $same = { param($f) @($f | Where-Object { $_ -ne $plain }).Count -eq 0 }
@@ -6670,7 +6688,7 @@ Run-Check 'list-hover' {
     if ($bad.Count) { @('FAIL', "$($bad -join '; ') | $d") } else { @('PASS', $d) }
   } catch {
     if ($_.Exception.Message -notlike 'cut: *') { throw }
-    @('SKIP', $_.Exception.Message.Substring(5))
+    @($NoDesk, $_.Exception.Message.Substring(5))
   } finally { $null = [W]::SetCursorPos($old.X, $old.Y); Remove-Rows $dir }
 }
 
