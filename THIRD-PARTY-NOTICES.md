@@ -58,15 +58,10 @@ under MIT; the MIT text is below. CI fails when this table and `Cargo.lock` disa
 
 | Crate | Version | License | Copyright |
 |---|---|---|---|
-| `aho-corasick` | 1.1.5 | Unlicense OR MIT | Copyright (c) 2015 Andrew Gallant |
 | `bitflags` | 2.13.2 | MIT OR Apache-2.0 | Copyright (c) 2014 The Rust Project Developers |
 | `libc` | 0.2.190 | MIT OR Apache-2.0 | Copyright (c) The Rust Project Developers |
-| `memchr` | 2.8.3 | Unlicense OR MIT | Copyright (c) 2015 Andrew Gallant |
-| `regex` | 1.13.1 | MIT OR Apache-2.0 | Copyright (c) 2014 The Rust Project Developers |
-| `regex-automata` | 0.4.18 | MIT OR Apache-2.0 | Copyright (c) 2014 The Rust Project Developers |
 | `regex-lite` | 0.1.9 | MIT OR Apache-2.0 | Copyright (c) 2014 The Rust Project Developers |
-| `regex-syntax` | 0.8.11 | MIT OR Apache-2.0 | Copyright (c) 2014 The Rust Project Developers |
-| `unrar-ng` | 0.7.7, modified: built from `vendor/unrar-ng` with one fix (`VENDORED.md` there) | MIT OR Apache-2.0 | The unrar.rs authors (Danyel Bayraktar, vjoki, ttys3) |
+| `unrar-ng` | 0.7.7, modified: built from `vendor/unrar-ng` with one fix and `regex-lite` for `regex` (`VENDORED.md` there) | MIT OR Apache-2.0 | The unrar.rs authors (Danyel Bayraktar, vjoki, ttys3) |
 | `unrar-ng-sys` | 0.7.7 | MIT OR Apache-2.0 (bindings; libunrar as above) | The unrar.rs authors (Danyel Bayraktar, ttys3) |
 | `widestring` | 1.2.1 | MIT OR Apache-2.0 | The widestring-rs authors |
 | `winapi` | 0.3.9 | MIT OR Apache-2.0 | Copyright (c) 2015-2018 The winapi-rs Developers |

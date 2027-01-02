@@ -1,6 +1,6 @@
 use crate::error::*;
 use crate::open_archive::{CursorBeforeHeader, List, ListSplit, OpenArchive, OpenMode, Process};
-use regex::Regex;
+use regex_lite::Regex;
 use std::borrow::Cow;
 use std::iter::repeat;
 use std::path::{Path, PathBuf};

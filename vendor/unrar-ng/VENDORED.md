@@ -1,7 +1,7 @@
 # unrar-ng 0.7.7, vendored with one fix
 
 Source: the `unrar-ng` 0.7.7 package from crates.io (https://github.com/ttys3/unrar.rs, MIT OR Apache-2.0; both
-license texts are beside this file). `src/` is the published `src/` unchanged except for the fix below, and
+license texts are beside this file). `src/` is the published `src/` unchanged except for the fix and the one import below, and
 `README.md` is its readme (the library includes it as its documentation); the examples and the changelog are not
 copied. `unrar-ng-sys` (the bundled C++ library) still comes from crates.io.
 
@@ -23,6 +23,12 @@ stack `archive::list` > `RARProcessFileW` > `MergeArchive` > `DllVolNotify` > `I
 `U16CString::from_ptr_truncate`, in about one of ten runs of the whole core test binary.
 
 The fix reads up to the string's terminating NUL (`from_ptr_str`), which `std::wstring::data()` always has.
+
+## regex-lite
+
+`src/archive.rs` takes `Regex` from `regex-lite`, which rexplorer-core already uses, and not from `regex`. Its two
+patterns only read the volume number at the end of a file name, and `regex` brought four more crates to compile. One
+difference: `\d` matches ASCII digits only, and RAR volume names have no others.
 
 ## When to drop this folder
 

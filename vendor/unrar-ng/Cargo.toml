@@ -33,8 +33,8 @@ path = "src/lib.rs"
 [dependencies.bitflags]
 version = "2"
 
-[dependencies.regex]
-version = "1"
+[dependencies.regex-lite]
+version = "0.1.9"
 
 [dependencies.unrar_ng_sys]
 version = "0.7.7"
