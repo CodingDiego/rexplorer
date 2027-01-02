@@ -3,7 +3,11 @@ name: CI
 on:
   push:
     branches: [master]
+    # No job reads these files. Not "**.md": the notices job checks THIRD-PARTY-NOTICES.md. A change that touches any
+    # other file too runs everything.
+    paths-ignore: &docs ["docs/**", "manifests/**", README.md, CHANGELOG.md, CONTRIBUTING.md, SECURITY.md, VERSION-1-X.md, "scripts/*.md", .github/release-notes.md]
   pull_request:
+    paths-ignore: *docs
   schedule:
     - cron: "0 6 * * 1" # weekly, so new advisories against the lockfile show up
 
