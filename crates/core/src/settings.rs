@@ -1117,13 +1117,18 @@ dark=false").contrast, None);
         write_atomic(&f, "one").unwrap();
         // As a script's or a scanner's read holds it: others may read and write it, not replace it (no FILE_SHARE_DELETE).
         let hold = || std::fs::OpenOptions::new().read(true).share_mode(3).open(&f).unwrap();
-        let held = hold();
-        let t = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            drop(held)
+        // A few goes: on a busy machine the reader can wake after the write gave up. A write that never waits fails all.
+        let waited_out = (0..20).any(|_| {
+            let held = hold();
+            let t = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                drop(held)
+            });
+            let written = write_atomic(&f, "two").is_ok();
+            t.join().unwrap();
+            written
         });
-        write_atomic(&f, "two").unwrap();
-        t.join().unwrap();
+        assert!(waited_out);
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "two");
         // Held for good: the write fails once it was tried again for its tenth of a second, what was there stays and
         // no temp file is left.

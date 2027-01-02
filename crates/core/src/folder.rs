@@ -713,16 +713,12 @@ mod tests {
             stable_sort_by(&mut got, |a, b| a.0.cmp(&b.0));
             assert_eq!(got, want, "{n}");
         }
-        // 100,000 rows against the standard sort, same comparison (the speed limit is 1.2 times).
+        // 100,000 rows against the standard sort, same comparison.
         let v: Vec<u64> = (0..100_000).map(|_| rnd()).collect();
-        let t = std::time::Instant::now();
         let mut a = v.clone();
         a.sort();
-        let std_time = t.elapsed();
-        let t = std::time::Instant::now();
         let mut b = v.clone();
         stable_sort_by(&mut b, |x, y| x.cmp(y));
-        let ours = t.elapsed();
         assert_eq!(a, b);
         // Counted in comparisons, which is what a shell listing pays for: random, and already in order.
         let count = |v: &[u64], ours: bool| {
@@ -732,7 +728,6 @@ mod tests {
             n
         };
         let (rs, ro, ss, so) = (count(&v, false), count(&v, true), count(&a, false), count(&a, true));
-        println!("100000 rows: sort_by {std_time:?}, stable_sort_by {ours:?}; comparisons random {rs} vs {ro}, in order {ss} vs {so}");
         assert!(ro as f64 <= rs as f64 * 1.2 && so <= ss * 2, "{rs} {ro} {ss} {so}");
     }
 

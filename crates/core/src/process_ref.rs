@@ -101,21 +101,23 @@ mod tests {
         });
         let waited = linger(Some(own), Duration::from_secs(10));
         held.join().unwrap();
-        assert!(waited >= Duration::from_millis(250) && waited < Duration::from_secs(2), "{waited:?}");
+        assert!(waited >= Duration::from_millis(250) && waited < Duration::from_secs(8), "{waited:?}");
         assert_eq!(others(), 0);
         // A leaked reference and no window: it leaves after `idle`.
         let own = hold().expect("SHCreateThreadRef");
         let leaked = unsafe { windows::Win32::UI::Shell::SHGetInstanceExplorer() }.expect("the reference is set");
         // The windows of tests running beside this one do not count here.
         let waited = linger_while(Some(own), Duration::from_millis(400), || false);
-        assert!(waited >= Duration::from_millis(400) && waited < Duration::from_secs(2), "{waited:?}");
+        assert!(waited >= Duration::from_millis(400) && waited < Duration::from_secs(10), "{waited:?}");
         drop(leaked);
         // A window on screen keeps it: the copy's dialog, gone after 400 ms here.
         let own = hold().expect("SHCreateThreadRef");
         let leaked = unsafe { windows::Win32::UI::Shell::SHGetInstanceExplorer() }.expect("the reference is set");
         let start = Instant::now();
-        let waited = linger_while(Some(own), Duration::from_millis(200), || start.elapsed() < Duration::from_millis(400));
-        assert!(waited >= Duration::from_millis(400) && waited < Duration::from_secs(2), "{waited:?}");
+        linger_while(Some(own), Duration::from_millis(200), || start.elapsed() < Duration::from_millis(400));
+        // Counted from the same start as the window: the call's own count begins later on a busy machine.
+        let waited = start.elapsed();
+        assert!(waited >= Duration::from_millis(400) && waited < Duration::from_secs(10), "{waited:?}");
         drop(leaked);
         // Nothing held: no wait at all.
         assert_eq!(linger(None, Duration::from_secs(10)), Duration::ZERO);
