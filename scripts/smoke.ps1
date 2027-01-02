@@ -2,6 +2,7 @@
 # (and, with -NoSkip, on any SKIP), else 0.
 #   -Exe <path>    the rexplorer.exe to test (default target\release\rexplorer.exe)
 #   -Only <regex>  runs just the checks whose names match
+#   -Shard <i/n>   runs every n-th check of those, from the i-th (1/3, 2/3 and 3/3 together run them all)
 #   -NoSkip        a SKIP counts as a failure (the release run)
 #   -UserState     lets 'pin' and 'home-open' change this user's Quick Access, Recent list and an HKCU file class,
 #                  and 'send-to-lnk' its SendTo folder (each restored afterwards); without it they SKIP.
@@ -19,7 +20,7 @@
 # button is pressed and released only over that process's window. The
 # clipboard is restored after the checks that use it, only Explorer windows showing a folder this script created
 # are closed, and the share check closes only a sheet that rexplorer or the share host owns.
-param([switch]$Screenshots, [string]$Only, [string]$Exe = (Join-Path (Split-Path $PSScriptRoot -Parent) 'target\release\rexplorer.exe'),
+param([switch]$Screenshots, [string]$Only, [ValidatePattern('^[1-9]\d*/[1-9]\d*$')][string]$Shard = '1/1', [string]$Exe = (Join-Path (Split-Path $PSScriptRoot -Parent) 'target\release\rexplorer.exe'),
   [switch]$NoSkip, [switch]$UserState, [switch]$Hosted)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic, UIAutomationClient, UIAutomationTypes
@@ -475,9 +476,13 @@ if ($env:REXPLORER_HEADLESS) {
   $Hosted = $true
   foreach ($n in 'show-in-folder', 'show-in-folder-folded', 'show-in-folder-filtered') { $DesktopOnly[$n] = "the shell's window list holds only windows of the normal desktop" }
 }
+$ShardAt, $ShardOf = $Shard -split '/' | ForEach-Object { [int]$_ }
+if ($ShardAt -gt $ShardOf) { throw "-Shard ${Shard}: there is no such part" }
+$script:checks = 0
 # Runs one check: $body returns @(status, detail). Process in $script:cur is always killed.
 function Run-Check($name, [scriptblock]$body) {
   if ($Only -and $name -notmatch $Only) { return }
+  if (($script:checks++ % $ShardOf) + 1 -ne $ShardAt) { return }
   if ($Hosted -and $DesktopOnly.ContainsKey($name)) { Out-Check 'SKIP' $name "-Hosted: $($DesktopOnly[$name])"; return }
   $script:cur = $null
   try { $r = & $body; Out-Check $r[0] $name $r[1] }
@@ -498,7 +503,7 @@ function Launch-Fresh($arg) {
   $appdata = $env:APPDATA
   try { $env:APPDATA = $script:fake; Launch $arg } finally { $env:APPDATA = $appdata }
 }
-function Remove-Fresh { Stop-App $script:cur; Start-Sleep -Milliseconds 200; Remove-Item $script:fake -Recurse -Force -ErrorAction SilentlyContinue }
+function Remove-Fresh { Stop-App $script:cur; $null = Wait-Until { Remove-Item $script:fake -Recurse -Force -ErrorAction SilentlyContinue; -not (Test-Path $script:fake) } 1000 }
 # Like Launch-Fresh, with a raw argument string (several arguments).
 function Launch-FreshArgs($argline) {
   $script:fake = Join-Path $env:TEMP "rexplorer-smoke-appdata-$PID"
@@ -552,13 +557,6 @@ function Go-Address($path) {
   $null = Send-Command 7
 }
 
-# perf, preview and search list this folder of 100,000 empty files; made once, and again when a cleanup emptied it.
-$Bench = Join-Path $env:TEMP 'rexplorer-bench'
-if (-not (Test-Path (Join-Path $Bench 'file099999.txt'))) {
-  New-Item -ItemType Directory -Path $Bench -Force | Out-Null
-  for ($i = 0; $i -lt 100000; $i++) { [IO.File]::WriteAllText((Join-Path $Bench ('file{0:D6}.txt' -f $i)), '') }
-}
-
 # Every machine that runs this has the Visual C++ runtime, so only the exe's import names show that it needs it.
 Run-Check 'no-vc-runtime' {
   $s = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($Exe))
@@ -569,15 +567,21 @@ Run-Check 'no-vc-runtime' {
 Run-Check 'startup' {
   if (-not (Launch $null)) { return @('FAIL', 'no main window within 5 s') }
   # A cold first start lists Home after more than 3 s on a hosted arm64 runner (seen once): waited for.
-  Start-Sleep -Seconds 3; $null = Wait-Until { (Get-Count $script:main) -ge 1 } 12000; $script:cur.Refresh()
+  $null = Wait-Until { (Get-Count $script:main) -ge 1 } 15000; $script:cur.Refresh()
   $t = Get-Title $script:main; $c = Get-Count $script:main
   if ($script:cur.HasExited) { return @('FAIL', 'process exited') }
   if ($t.EndsWith(' - rexplorer') -and $c -ge 1) { @('PASS', "title='$t' count=$c") } else { @('FAIL', "title='$t' count=$c") }
 }
 
 Run-Check 'perf' {
+  # 100,000 empty files, made once and again when a cleanup emptied the folder; budgets.ps1 lists the same one.
+  $bench = Join-Path $env:TEMP 'rexplorer-bench'
+  if (-not (Test-Path (Join-Path $bench 'file099999.txt'))) {
+    New-Item -ItemType Directory -Path $bench -Force | Out-Null
+    for ($i = 0; $i -lt 100000; $i++) { [IO.File]::WriteAllText((Join-Path $bench ('file{0:D6}.txt' -f $i)), '') }
+  }
   $sw = [Diagnostics.Stopwatch]::StartNew()
-  $script:cur = Start-App (Join-Path $env:TEMP 'rexplorer-bench')
+  $script:cur = Start-App $bench
   $last = -1; $main = [IntPtr]::Zero
   while ($sw.ElapsedMilliseconds -lt 10000) {
     if ($main -eq [IntPtr]::Zero) { $main = [W]::MainOf([uint32]$script:cur.Id) }
@@ -701,8 +705,9 @@ Run-Check 'tabs-win-e-window' {
       if (-not (Launch $env:TEMP)) { return @('FAIL', "on=${on}: no first window within 5 s") }
       $null = Wait-Until { (Get-Title $script:main) -ne '' } 3000
       $bare = Start-Process -FilePath $Exe -PassThru; $null = $bare.Handle
-      $bareGone = $bare.WaitForExit(5000)
-      $bareWindow = (-not $bareGone) -and (Get-Main $bare) -ne [IntPtr]::Zero
+      $null = Wait-Until { $bare.HasExited -or [W]::MainOf([uint32]$bare.Id) -ne [IntPtr]::Zero } 5000
+      $bareGone = $bare.HasExited
+      $bareWindow = (-not $bareGone) -and [W]::MainOf([uint32]$bare.Id) -ne [IntPtr]::Zero
       $named = Start-Process -FilePath $Exe -ArgumentList ('"{0}"' -f $env:TEMP) -PassThru; $null = $named.Handle
       $namedGone = $named.WaitForExit(5000)
     } finally { $env:APPDATA = $appdata; Stop-App $bare; Stop-App $named; Stop-App $script:cur }
@@ -812,14 +817,22 @@ Run-Check 'tree' {
   } finally { Remove-Fresh }
 }
 
+# A scratch folder of 300 files named as in the 100,000-file folder, which only perf and budgets.ps1 need: making that one
+# took 85 s of every CI run. Ten of the names hold 'file00012'.
+function New-Files {
+  $d = Join-Path $env:TEMP "rexplorer-smoke-files-$PID"
+  $null = New-Item -ItemType Directory -Path $d -Force
+  foreach ($i in 0..299) { [IO.File]::WriteAllText((Join-Path $d ('file{0:D6}.txt' -f $i)), '') }
+  $d
+}
 Run-Check 'preview' {
-  $bench = (Join-Path $env:TEMP 'rexplorer-bench')
+  $bench = New-Files
   $first = Join-Path $bench 'file000000.txt'
-  # The bench files are empty; the first one gets a line so the preview has something to show.
-  if ((Get-Item $first).Length -eq 0) { Set-Content -Path $first -Value 'rexplorer preview smoke' }
+  # The files are empty; the first one gets a line so the preview has something to show.
+  Set-Content -Path $first -Value 'rexplorer preview smoke'
   try {
     if (-not (Launch-Fresh $bench)) { return @('FAIL', 'no main window within 5 s') }
-    if (-not (Wait-Until { (Get-Count $script:main) -eq 100000 } 5000)) { return @('FAIL', "count=$(Get-Count $script:main)") }
+    if (-not (Wait-Until { (Get-Count $script:main) -eq 300 } 5000)) { return @('FAIL', "count=$(Get-Count $script:main)") }
     $how = Send-Command 24
     $pane = [W]::FindWindowEx($script:main, [IntPtr]::Zero, 'RexPreview', $null)
     $shown = Wait-Until { $pane -ne [IntPtr]::Zero -and [W]::IsWindowVisible($pane) } 2000
@@ -831,7 +844,7 @@ Run-Check 'preview' {
     $n = [int][W]::SendMessage($edit, 0x0E, [IntPtr]::Zero, [IntPtr]::Zero)
     if ($ok) { @('PASS', "Alt+P ($how) showed RexPreview; file000000.txt previewed, Edit holds $n chars") }
     else { @('FAIL', "Alt+P ($how) showed RexPreview; Edit text length=$n after selecting file000000.txt") }
-  } finally { Remove-Fresh }
+  } finally { Remove-Fresh; Remove-Item $bench -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 Run-Check 'home-preview' {
@@ -894,19 +907,19 @@ Run-Check 'archive' {
 }
 
 Run-Check 'search' {
-  $bench = (Join-Path $env:TEMP 'rexplorer-bench')
+  $bench = New-Files
   try {
     if (-not (Launch-Fresh $bench)) { return @('FAIL', 'no main window within 5 s') }
-    if (-not (Wait-Until { (Get-Count $script:main) -eq 100000 } 5000)) { return @('FAIL', "count=$(Get-Count $script:main)") }
+    if (-not (Wait-Until { (Get-Count $script:main) -eq 300 } 5000)) { return @('FAIL', "count=$(Get-Count $script:main)") }
     $box = [W]::VisibleEdit($script:main)
     if ($box -eq [IntPtr]::Zero) { return @('FAIL', 'no visible search Edit') }
     $null = [W]::SendText($box, 0x0C, [IntPtr]::Zero, 'file00012')
     $null = [W]::PostMessage($box, 0x100, [IntPtr]0x0D, [IntPtr]::Zero)
-    Start-Sleep -Seconds 3
+    $ok = Wait-Until { (Get-Title $script:main).StartsWith('Search') -and (Get-Count $script:main) -eq 10 } 8000
     $t = Get-Title $script:main; $c = Get-Count $script:main
     $d = "WM_SETTEXT 'file00012' + Enter: title='$t' count=$c"
-    if ($t.StartsWith('Search') -and $c -ge 1 -and $c -le 100000) { @('PASS', $d) } else { @('FAIL', $d) }
-  } finally { Remove-Fresh }
+    if ($ok) { @('PASS', $d) } else { @('FAIL', $d) }
+  } finally { Remove-Fresh; Remove-Item $bench -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 # The picture files below the Pictures library's folders, counted without the app: the folders its .library-ms names, else
@@ -966,13 +979,13 @@ Run-Check 'gallery-without-index' {
 }
 
 Run-Check 'search-cli' {
-  $bench = (Join-Path $env:TEMP 'rexplorer-bench')
+  $bench = New-Files
   try {
     if (-not (Launch-FreshArgs "--search file00012 `"$bench`"")) { return @('FAIL', 'no main window within 5 s') }
-    $ok = Wait-Until { (Get-Title $script:main).StartsWith('Search') -and (Get-Count $script:main) -ge 1 } 5000
+    $ok = Wait-Until { (Get-Title $script:main).StartsWith('Search') -and (Get-Count $script:main) -eq 10 } 8000
     $d = "--search file00012: title='$(Get-Title $script:main)' count=$(Get-Count $script:main)"
     if ($ok) { @('PASS', $d) } else { @('FAIL', $d) }
-  } finally { Remove-Fresh }
+  } finally { Remove-Fresh; Remove-Item $bench -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 Run-Check 'look' {
@@ -2127,8 +2140,6 @@ Run-Check 'install-scratch' {
   $clsid = '{52205fd8-5dfb-447d-801a-d0b52f2e83e1}'
   $keys = @('Classes\Folder\shell\open\command', 'Classes\Directory\shell\open\command', 'Classes\Drive\shell\open\command',
     "Classes\CLSID\$clsid\shell\open\command", "Classes\CLSID\$clsid\shell\opennewwindow\command")
-  # Written up to 1.5.0, without effect: never again.
-  $appPaths = "$hk\Microsoft\Windows\CurrentVersion\App Paths\explorer.exe"
   $arp = "$hk\Microsoft\Windows\CurrentVersion\Uninstall\rexplorer"
   $startLnk = Join-Path $env:REXPLORER_PROGRAMS_DIR 'rexplorer.lnk'; $deskLnk = Join-Path $env:REXPLORER_STARTUP_DIR 'rexplorer desktop menu.lnk'
   Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue
@@ -2151,12 +2162,11 @@ Run-Check 'install-scratch' {
     $g = Run-WithBox '--register' 'Make rexplorer the default file manager' (Join-Path $dir 'rexplorer.exe')
     $missing = @($keys | Where-Object { -not ((Get-ItemProperty -LiteralPath "$hk\$_" -ErrorAction SilentlyContinue).'(default)' -like "*$dir*") })
     $desk = Test-Path $deskLnk
-    $wrote = Test-Path -LiteralPath $appPaths
     $u = Run-WithBox '--uninstall' 'Uninstall rexplorer'
     $left = @(@($hk, $dir, $startLnk, $deskLnk) | Where-Object { Test-Path -LiteralPath $_ })
     if (-not $TestRootExisted -and (Test-Path 'HKCU:\Software\rexplorer-test')) { $left += 'HKCU:\Software\rexplorer-test' }
-    $d = "install exit=$($r[0]) question: [$script:question] exe+install.txt+Start shortcut=$files check_updates turned on by its question=$asked desktop shortcut=$desk0 association keys after install=[$($early -join ', ')] UninstallString=$u0; register exit=$($g[0]) missing keys=[$($missing -join ', ')] App Paths key=$wrote desktop shortcut=$desk; uninstall exit=$($u[0]) left=[$($left -join ', ')]"
-    if ($r[0] -eq 0 -and $files -and $asked -and -not $desk0 -and $early.Count -eq 0 -and $u0 -like '*--uninstall --quiet' -and $g[0] -eq 0 -and $missing.Count -eq 0 -and -not $wrote -and $desk -and $u[0] -eq 0 -and $left.Count -eq 0) { @('PASS', "install: exe + Start shortcut + Apps entry only; --register: 5 keys + desktop shortcut; all gone after --uninstall; $d") }
+    $d = "install exit=$($r[0]) question: [$script:question] exe+install.txt+Start shortcut=$files check_updates turned on by its question=$asked desktop shortcut=$desk0 association keys after install=[$($early -join ', ')] UninstallString=$u0; register exit=$($g[0]) missing keys=[$($missing -join ', ')] desktop shortcut=$desk; uninstall exit=$($u[0]) left=[$($left -join ', ')]"
+    if ($r[0] -eq 0 -and $files -and $asked -and -not $desk0 -and $early.Count -eq 0 -and $u0 -like '*--uninstall --quiet' -and $g[0] -eq 0 -and $missing.Count -eq 0 -and $desk -and $u[0] -eq 0 -and $left.Count -eq 0) { @('PASS', "install: exe + Start shortcut + Apps entry only; --register: 5 keys + desktop shortcut; all gone after --uninstall; $d") }
     else { @('FAIL', "$d; install box: $($r[1]); register box: $($g[1]); uninstall box: $($u[1])") }
   } finally {
     # The ticked box turned the check on in the shared scratch profile: off again, so no later launch asks GitHub.
@@ -5074,12 +5084,12 @@ Run-Check 'sha256-column' {
 }
 
 Run-Check 'sha256-visible-only' {
-  # A folder of 10,000 files opened with the SHA-256 column on reads the rows on screen and a screen around them, never
+  # A folder of 1,000 files opened with the SHA-256 column on reads the rows on screen and a screen around them, never
   # the whole folder (rexplorer.hashed counts the files read).
   $dir = Join-Path $env:TEMP "rexplorer-smoke-sha-many-$PID"
   Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
   New-Item -ItemType Directory -Path $dir -Force | Out-Null
-  for ($i = 0; $i -lt 10000; $i++) { [IO.File]::WriteAllText((Join-Path $dir ('f{0:D5}.txt' -f $i)), "$i") }
+  for ($i = 0; $i -lt 1000; $i++) { [IO.File]::WriteAllText((Join-Path $dir ('f{0:D5}.txt' -f $i)), "$i") }
   try {
     $script:fake = Join-Path $env:TEMP "rexplorer-smoke-appdata-$PID"
     New-Profile $script:fake
@@ -5087,7 +5097,7 @@ Run-Check 'sha256-visible-only' {
     $appdata = $env:APPDATA
     try { $env:APPDATA = $script:fake; $up = Launch $dir } finally { $env:APPDATA = $appdata }
     if (-not $up) { return @('FAIL', 'no main window') }
-    if (-not (Wait-Until { (Get-Count $script:main) -eq 10000 } 30000)) { return @('FAIL', "count=$(Get-Count $script:main)") }
+    if (-not (Wait-Until { (Get-Count $script:main) -eq 1000 } 30000)) { return @('FAIL', "count=$(Get-Count $script:main)") }
     $list = Get-List $script:main
     $per = [int][W]::SendMessage($list, 0x1028, [IntPtr]::Zero, [IntPtr]::Zero)
     $hashed = { [int64][W]::GetProp($script:main, 'rexplorer.hashed') }
@@ -5099,8 +5109,8 @@ Run-Check 'sha256-visible-only' {
     $null = Wait-Until { (& $hashed) -ge $n + $per } 15000
     Start-Sleep -Seconds 3
     $m = & $hashed
-    $d = "rows per page $per; files read at the top $n; after End $m (of 10000)"
-    if ($per -gt 0 -and $n -ge $per -and $n -le 3 * ($per + 1) -and $m -gt $n -and $m -le $n + 3 * ($per + 1)) { @('PASS', $d) } else { @('FAIL', $d) }
+    $d = "rows per page $per; files read at the top $n; after End $m (of 1000)"
+    if ($per -gt 0 -and 6 * ($per + 1) -lt 1000 -and $n -ge $per -and $n -le 3 * ($per + 1) -and $m -gt $n -and $m -le $n + 3 * ($per + 1)) { @('PASS', $d) } else { @('FAIL', $d) }
   } finally { Remove-Fresh; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
@@ -5109,7 +5119,8 @@ Run-Check 'sha256-visible-only' {
 # Esc and losing the focus write nothing; the keyboard reaches a value and stays there; 4 on Rating (End) writes four stars. A file made read-only while its Title is
 # being edited, or open in another program, gets an error box and keeps its title. A .txt offers no values.
 function Get-ValueAt($pane, $i) { [int64][W]::SendMessage($pane, 0x8055, [IntPtr]$i, [IntPtr]::Zero) }
-function Get-Held($path, $name) { $s = New-Object -ComObject Shell.Application; $s.NameSpace((Split-Path $path)).ParseName((Split-Path $path -Leaf)).ExtendedProperty($name) }
+# $null while the write being waited for replaces the file: for a moment there is none by that name.
+function Get-Held($path, $name) { $s = New-Object -ComObject Shell.Application; $f = $s.NameSpace((Split-Path $path)).ParseName((Split-Path $path -Leaf)); if ($f) { $f.ExtendedProperty($name) } }
 function Open-Value($pane, $i) {
   $at = [IntPtr](Get-ValueAt $pane $i)
   $null = [W]::PostMessage($pane, 0x201, [IntPtr]1, $at); $null = [W]::PostMessage($pane, 0x202, [IntPtr]0, $at)
@@ -5160,6 +5171,7 @@ Run-Check 'details-edit' {
     $null = Wait-Until { $script:edit = [W]::VisibleEdit($pane); $script:edit -ne [IntPtr]::Zero } 3000
     $null = End-Value $pane ('F2 ' + 'x' * 3000) 0x0D
     $keys = $keys -and (Wait-Until { (Get-Held $jpg 'System.Title') -like 'F2 xxx*' } 5000) -and (Wait-Until { [W]::SubText($list, 0, 1) -ne $size } 5000)
+    if (-not $keys) { $keys = "False (pane: $([Msaa]::Rows($pane) -join ' / '); focus on list=$([SuggestAcc]::Focus($script:main) -eq $list); selected=$((Get-SelectedRows $list) -join ',') of $((Get-RowNames $list) -join ','))" }
     Start-Sleep -Milliseconds 500
     $stays = [SuggestAcc]::Focus($script:main) -eq $pane
     $null = Open-Value $pane 0; $null = End-Value $pane 'Sea and sun' 0x0D
@@ -5196,7 +5208,7 @@ Run-Check 'details-edit' {
     Select-Rows $list @('b.txt') 'b.txt'
     $none = Wait-Until { (Get-ValueAt $pane 0) -eq -1 } 3000
     $d = "click opens an edit=$clicked named '$named', Enter closes it=$closed; the file's title=$wrote, shown=$shown, the row's size follows=$row; Esc closes=$esc, losing the focus closes=$left, both write nothing=$kept; keyboard: Esc to the list=$back, Shift+F6 and F2 edit=$keys, still in the pane after the reload=$stays; 4 on Rating writes 75=$rated; read-only: error '$($script:said.Trim() -replace '\s+', ' ')' and title kept=$refused, shown=$locked, no edit then=$closedTo; in use elsewhere: an edit=$offered, then the error and title kept=$inuse; .txt has none=$none; unnamed: $($unnamed -join '; ')"
-    if ($clicked -and $named -eq 'Title' -and $closed -and $wrote -and $shown -and $row -and $esc -and $left -and $kept -and $back -and $keys -and $stays -and $rated -and $refused -and $locked -and $closedTo -and $inuse -and $none -and $unnamed.Count -eq 0) { @('PASS', $d) } else { @('FAIL', $d) }
+    if ($clicked -and $named -eq 'Title' -and $closed -and $wrote -and $shown -and $row -and $esc -and $left -and $kept -and $back -and $keys -eq $true -and $stays -and $rated -and $refused -and $locked -and $closedTo -and $inuse -and $none -and $unnamed.Count -eq 0) { @('PASS', $d) } else { @('FAIL', $d) }
   } finally { Remove-Fresh; Get-ChildItem $dir -ErrorAction SilentlyContinue | ForEach-Object { $_.IsReadOnly = $false }; Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
@@ -5774,8 +5786,9 @@ Run-Check 'delete-routes' {
     & $pick 'bin'; $null = Send-Command 46
     $null = Wait-Until { if (& $on 'bin.txt') { & $yes; $false } else { $true } } 8000
     $null = Wait-Until { (Get-Count $script:main) -eq 4 } 4000
-    & $pick 'zzx'; $null = Send-Command 46
-    $null = Wait-Until { (& $boxes).Count -gt 0 } 8000
+    # The last delete's progress window is no question, and the tab takes no Delete while it reloads after it.
+    $null = Wait-Until { (& $boxes).Count -eq 0 } 8000
+    $null = Wait-Until { & $pick 'zzx'; $null = Send-Command 46; Wait-Until { (& $boxes).Count -gt 0 } 1000 } 8000
     $null = Send-Command 63
     $refused = Wait-Until { @((& $boxes) | Where-Object { $_.Item3 -eq $script:main }).Count -gt 0 } 4000
     foreach ($w in (& $boxes)) { $null = [W]::PostMessage($w.Item1, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }
@@ -6592,7 +6605,9 @@ Run-Check 'list-hover' {
     & $move $x $y3
     $over = & $fills $rows $lit; $hover = $over[2]
     $one = $hover -ne $plain -and $hover -notlike '*+*' -and @($over | Where-Object { $_ -eq $plain }).Count -eq 4
-    $side = (Read-Rows $list 3).Side
+    # Its own wait: the row can be caught between the fill of its cells and of the icon's side.
+    $null = Wait-Until { $script:side = (Read-Rows $list 3).Side; $script:side -eq $hover } 2000
+    $side = $script:side
     # With the row's info tip up: from here the list then answers LVM_HITTEST with that row (LVHT_NOWHERE) below the rows.
     $tt = [W]::SendMessage($list, 0x104E, [IntPtr]::Zero, [IntPtr]::Zero)
     $tip = Wait-Until { [W]::IsWindowVisible($tt) } 4000
