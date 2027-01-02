@@ -8,6 +8,10 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 
 - Ctrl+Z pressed in the instant a delete ends now says that a delete is still running; before, it
   could beep or undo the action before the delete.
+- Editing a file's title, tags or rating in the details pane keeps the file selected; now and then it was
+  deselected.
+- Window, tab and settings changes are saved even when a backup or virus scanner holds the file for up to
+  half a second.
 - A share window that fails to open leaves its reason in `rexplorer.log`.
 
 ## 1.6.1 - 2026-12-31

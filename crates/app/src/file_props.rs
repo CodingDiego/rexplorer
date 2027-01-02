@@ -3,6 +3,8 @@
 use super::*;
 use rexplorer_core::i18n::trf;
 use rexplorer_core::props::{self, Field, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Accessibility::ROLE_SYSTEM_PUSHBUTTON;
 use windows::Win32::UI::Controls::{EM_SETLIMITTEXT, EM_SETSEL};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VIRTUAL_KEY, VK_DOWN, VK_END, VK_ESCAPE, VK_F2, VK_HOME, VK_RETURN, VK_UP};
@@ -110,6 +112,16 @@ pub(super) fn load(hwnd: HWND, path: PathBuf, dims: bool) {
         let values = if here { props::read(&path) } else { Vec::new() };
         let _ = PROPS.post(notify, PV_PROPS, Loaded { path, values, wrote: false });
     });
+}
+
+/// When the write under way began (GetTickCount64), 0 for none.
+static WRITING_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// A value is being written into a file. The shell replaces the file for it: a reload in that moment does not find it
+/// and drops its selection. Only for 3 s, so that a write that hangs (a share gone) does not stop every reload.
+pub(crate) fn writing() -> bool {
+    let since = WRITING_SINCE.load(Ordering::SeqCst);
+    since != 0 && unsafe { GetTickCount64() }.saturating_sub(since) < 3000
 }
 
 unsafe fn on_loaded(hwnd: HWND, s: *mut State) {
@@ -349,6 +361,7 @@ unsafe fn write_to(hwnd: HWND, s: *mut State, path: PathBuf, field: Field, text:
         return;
     }
     p.writing = Some((field, text.clone()));
+    WRITING_SINCE.store(GetTickCount64(), Ordering::SeqCst);
     let (pane, main) = (hwnd.0 as isize, GetAncestor(hwnd, GA_ROOT).0 as isize);
     // The process outlives its window until the file is written.
     let job = crate::source::job_started();
@@ -356,7 +369,9 @@ unsafe fn write_to(hwnd: HWND, s: *mut State, path: PathBuf, field: Field, text:
         let _job = job;
         let (result, values) = {
             let _com = ComInit::sta();
-            (props::write(&path, field, &text), props::read(&path))
+            let written = props::write(&path, field, &text);
+            WRITING_SINCE.store(0, Ordering::SeqCst);
+            (written, props::read(&path))
         };
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let _ = PROPS.post(pane, PV_PROPS, Loaded { path, values, wrote: true });
