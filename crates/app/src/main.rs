@@ -125,6 +125,8 @@ const TIMER_CHANGE: usize = 11;
 const TIMER_COLUMNS: usize = 12;
 /// After a text size change: the layout once more (see WM_SETTINGCHANGE).
 const TIMER_RELAYOUT: usize = 15;
+/// Rows of a running search wait for their sort.
+pub(crate) const TIMER_RESORT: usize = 16;
 const ICON_UNKNOWN: i32 = i32::MIN;
 
 const ID_ADDR: usize = 100;
@@ -1254,6 +1256,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 TIMER_SEARCH => source::on_search_timer(app),
                 TIMER_RELAYOUT => ui::layout(app),
+                TIMER_RESORT => source::on_resort_timer(app),
                 TIMER_SIDEBAR if GetActiveWindow() == hwnd => {
                     if IsWindowVisible((*app).sidebar).as_bool() && !IsIconic(hwnd).as_bool() {
                         panes::refresh_sidebar(app);

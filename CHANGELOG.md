@@ -7,6 +7,8 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 ## Unreleased
 
 - Grouping a big folder by a column with thousands of different values takes less time.
+- Sorted search results keep the window responsive while a search over many folders runs: new rows take their
+  place up to four times a second.
 
 ## 1.6.1 - 2026-12-31
 

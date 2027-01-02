@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::UI::Shell::Common::{ITEMIDLIST, SHCOLSTATE_TYPE_STR};
 use windows::Win32::UI::Shell::{
@@ -87,6 +88,9 @@ pub(crate) struct SearchListing {
     pub icons: Vec<i32>,
     /// Sorted column and whether descending; None is arrival order.
     pub sort: Option<(usize, bool)>,
+    /// When `sort_rows` last ran, and whether rows came since.
+    pub sorted_at: Option<Instant>,
+    pub unsorted: bool,
     pub generation: u64,
     pub running: bool,
     /// "Current folder only": the root folder alone is searched, not what is below it. Kept by every search this tab
@@ -112,6 +116,8 @@ impl SearchListing {
             rows: Vec::new(),
             icons: Vec::new(),
             sort: None,
+            sorted_at: None,
+            unsorted: false,
             generation: 0,
             running: true,
             shallow: false,
@@ -862,6 +868,8 @@ pub(crate) unsafe fn start_search(app: *mut App, t: usize, needle: &str, push: b
         rows: Vec::new(),
         icons: Vec::new(),
         sort,
+        sorted_at: None,
+        unsorted: false,
         generation,
         running: true,
         shallow,
@@ -1126,23 +1134,45 @@ pub(crate) unsafe fn on_search_batch(app: *mut App, batch: Box<SearchBatch>) {
     let Some(t) = found else { return };
     let Some(Source::Search(s)) = &mut (&mut (*app).tabs)[t].source else { return };
     let before = s.rows.len();
+    s.unsorted |= !rows.is_empty();
     s.rows.extend(rows);
     s.icons.resize(s.rows.len(), ICON_UNKNOWN);
     if done {
         s.running = false;
     }
     let count = s.rows.len();
+    // A search over many folders posts thousands of batches: a sort for each took far longer than the search.
+    let wait = !done && s.sorted_at.is_some_and(|at| at.elapsed().as_millis() < SORT_EVERY_MS as u128);
     // The other pane's search fills its own list.
-    if dual::in_other(app, t, |app| show_batch(app, before, count, done)) {
-        return;
+    if !dual::in_other(app, t, |app| show_batch(app, before, count, done)) && t == (*app).active {
+        show_batch(app, before, count, done);
     }
-    if t != (*app).active {
-        if let Some((c, d)) = s.sort {
-            sort_rows(s, c, d);
-        }
-        return;
+    if wait {
+        SetTimer(Some((*app).hwnd), TIMER_RESORT, SORT_EVERY_MS, None);
+    } else {
+        sort_new_rows(app, t);
     }
-    show_batch(app, before, count, done);
+}
+
+/// How often the results of a running search are sorted again.
+const SORT_EVERY_MS: u32 = 250;
+
+/// TIMER_RESORT: no batch came since to sort the last rows.
+pub(crate) unsafe fn on_resort_timer(app: *mut App) {
+    for t in 0..(*app).tabs.len() {
+        sort_new_rows(app, t);
+    }
+}
+
+/// Sorts tab `t`'s search results when they are kept sorted and rows came since.
+unsafe fn sort_new_rows(app: *mut App, t: usize) {
+    let Some(Source::Search(s)) = &mut (&mut (*app).tabs)[t].source else { return };
+    let Some((c, d)) = s.sort.filter(|_| s.unsorted) else { return };
+    if t == (*app).active {
+        sort_search(app, c, d);
+    } else if !dual::in_other(app, t, |app| sort_search(app, c, d)) {
+        sort_rows(s, c, d);
+    }
 }
 
 /// The active tab's search grew from `before` to `count` rows: the list follows.
@@ -1156,10 +1186,6 @@ unsafe fn show_batch(app: *mut App, before: usize, count: usize, done: bool) {
         if before == 0 {
             list::set_item_state(list, 0, LVIS_FOCUSED, LVIS_FOCUSED);
         }
-        if let Some(Source::Search(s)) = source(app)
-            && let Some((c, d)) = s.sort {
-                sort_search(app, c, d);
-            }
     }
     if !dual::lent(app) {
         ui::update_status(app);
@@ -1191,6 +1217,8 @@ pub(crate) fn sort_rows(s: &mut SearchListing, col: usize, desc: bool) {
         a.set.cmp(&b.set).then(if desc { o.reverse() } else { o })
     });
     s.sort = Some((col, desc));
+    s.sorted_at = Some(Instant::now()); // after the sort: a long one is not followed by the next at once
+    s.unsorted = false;
     s.icons.fill(ICON_UNKNOWN);
 }
 
@@ -1744,6 +1772,8 @@ mod tests {
             rows: Vec::new(),
             icons: Vec::new(),
             sort: Some((1, true)),
+            sorted_at: None,
+            unsorted: false,
             generation,
             running: true,
             shallow: false,
