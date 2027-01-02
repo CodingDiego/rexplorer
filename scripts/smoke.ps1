@@ -496,7 +496,7 @@ function Run-Check($name, [scriptblock]$body) {
   if ($Hosted -and $DesktopOnly.ContainsKey($name)) { Out-Check 'SKIP' $name "-Hosted: $($DesktopOnly[$name])"; return }
   foreach ($try in 1, 2) {
     $script:cur = $null; $r = $null
-    try { $r = & $body } catch { $r = @('FAIL', ("exception: " + $_.Exception.Message)) } finally { Stop-App $script:cur }
+    try { $r = & $body } catch { $r = @('FAIL', "exception: $($_.Exception.Message) (smoke.ps1:$($_.InvocationInfo.ScriptLineNumber))") } finally { Stop-App $script:cur }
     if ($r[0] -ne 'FAIL' -or $try -eq 2 -or -not $env:GITHUB_ACTIONS -or $env:GITHUB_REF_TYPE -eq 'tag') { break }
     # A hosted runner stalls now and then, and each time another check pays for it: one more try there, and the first
     # failure shows on the run's page. The same name there again and again is a real fault. A release gets no second try.
@@ -5335,7 +5335,7 @@ Run-Check 'tags-note' {
     foreach ($place in @($zip, 'shell:MyComputerFolder')) {
       $from = Get-Title $script:main
       Go-Address $place
-      $null = Wait-Until { (Get-Count $script:main) -ge 1 -and (Get-Title $script:main) -ne $from } 5000
+      $null = Wait-Until { (Get-Status) -notmatch 'Loading' -and (Get-Count $script:main) -ge 1 -and (Get-Title $script:main) -ne $from } 5000
       Start-Sleep -Milliseconds 800
       $first = (Get-RowNames $list)[0]
       Select-Rows $list @($first) $first
