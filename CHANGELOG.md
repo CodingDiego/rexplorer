@@ -6,6 +6,8 @@ a line under Unreleased. Sections up to 0.1.4 were rebuilt from git history and 
 
 ## Unreleased
 
+- Grouping a big folder by a column with thousands of different values takes less time.
+
 ## 1.6.1 - 2026-12-31
 
 - Drag from the blank space beside a file name to select files in Details, List, and Small icons. Hold the

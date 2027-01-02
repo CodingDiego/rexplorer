@@ -1429,7 +1429,13 @@ fn text_ranks(labels: Vec<String>) -> (Vec<usize>, Vec<String>) {
     let mut table = labels.clone();
     table.sort_by_cached_key(|l| (l == unspecified || l == other, l.to_lowercase()));
     table.dedup();
-    (labels.iter().map(|l| table.iter().position(|t| t == l).unwrap_or(0)).collect(), table)
+    // The first rank of each label: the table can hold one twice, apart (sorted without case, "a", "A", "a").
+    let mut rank = std::collections::HashMap::with_capacity(table.len());
+    for (i, t) in table.iter().enumerate() {
+        rank.entry(t.as_str()).or_insert(i);
+    }
+    let ranks = labels.iter().map(|l| rank.get(l.as_str()).copied().unwrap_or(0)).collect();
+    (ranks, table)
 }
 
 /// Whether the lowest group rank comes first: always, unless the rows are sorted by the group column in the order that
@@ -3285,6 +3291,8 @@ mod tests {
     fn text_ranks_put_unspecified_last() {
         let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(text_ranks(s(&["Text Document", "", "JPEG image", "Text Document"])), (vec![1, 2, 0, 1], s(&["JPEG image", "Text Document", "Unspecified"])));
+        // Equal without case: each label keeps its first place.
+        assert_eq!(text_ranks(s(&["a", "A", "a"])), (vec![0, 1, 0], s(&["a", "A", "a"])));
     }
 
     #[test]
